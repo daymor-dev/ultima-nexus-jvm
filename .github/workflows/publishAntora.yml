@@ -55,7 +55,7 @@ jobs:
 
       - name: Copy index.html to the build directory
         working-directory: ./docs
-        run: cp index.html build/documentation/
+        run: cp index.html ultima-nexus-logo.png build/documentation/
 
       - name: Upload Artifacts
         uses: actions/upload-pages-artifact@v3
