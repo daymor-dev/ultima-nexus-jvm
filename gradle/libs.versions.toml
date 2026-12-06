@@ -2,66 +2,66 @@
 # DEPENDENCY VERSION
 archunit = "1.5.1"
 assertj-core = "3.27.7"
-awaitility = "4.3.0"
-aws-sdk = "2.55.11"
-bouncycastle = "1.85.2"
-bucket4j = "8.21.0"
-byte-buddy-agent = "1.18.14"
-caffeine = "3.3.0"
-dsl-json = "2.0.2"
+awaitility = "4.4.0"
+aws-sdk = "2.59.16"
+bouncycastle = "1.87"
+bucket4j = "8.23.0"
+byte-buddy-agent = "1.18.17"
+caffeine = "3.3.1"
+dsl-json = "2.1.0"
 evo-inflector = "1.3"
-greenmail = "2.1.14"
-hibernate = "7.4.12.Final"
+greenmail = "2.1.16"
+hibernate = "7.4.17.Final"
 hypersistence-utils = "3.15.3"
-jackson = "2.22.3"
-kotlin = "2.4.20"
-ksp = "2.3.12"
-kotlin-compile-testing = "0.14.0"
-ktor = "3.6.0"
-kotlinx-io = "0.9.1"
-kotlinx-serialization = "1.11.0"
+jackson = "2.23.0"
+kotlin = "2.5.0"
+ksp = "2.3.15"
+kotlin-compile-testing = "0.16.0"
+ktor = "3.6.2"
+kotlinx-io = "0.9.3"
+kotlinx-serialization = "1.13.0"
 kotlinx-coroutines = "1.11.0"
 compose-multiplatform = "1.13.0-rc01"
 compose-material3 = "1.13.0-rc01"
-sqldelight = "2.4.0"
-android-gradle-plugin = "9.3.2"
+sqldelight = "2.4.1"
+android-gradle-plugin = "9.5.3"
 javax-activation-api = "1.2.0"
 androidx-navigation-compose = "2.10.0"
 androidx-activity-compose = "1.13.0"
-androidx-biometric = "1.1.0"
-androidx-fragment = "1.9.0"
+androidx-biometric = "1.4.0"
+androidx-fragment = "1.9.1"
 androidx-lifecycle-runtime = "2.11.0"
-androidx-browser = "1.9.0"
+androidx-browser = "1.10.0"
 okio = "3.18.2"
 crayfish = "0.1.1"
-jackson3-datatype-hibernate = "3.2.3"
+jackson3-datatype-hibernate = "3.3.0"
 javapoet = "1.13.0"
 jakarta-validation-api = "3.1.1"
 jmh = "1.37"
-graphql-java-extended-scalars = "24.0"
+graphql-java-extended-scalars = "24.1"
 htmx-spring-boot = "5.2.0"
-jooq = "3.21.9"
-jsoup = "1.23.2"
+jooq = "3.21.10"
+jsoup = "1.24.1"
 jspecify = "1.0.1"
 junit-jupiter = "6.1.3"
 jsr305 = "3.0.2"
 lombok = "1.18.48"
 mapstruct = "1.6.3"
-mockito = "5.24.0"
+mockito = "5.25.0"
 openfeature = "1.23.0"
 openpdf = "3.0.5"
 picocli = "4.7.7"
 poi = "5.5.1"
-shedlock = "7.10.1"
+shedlock = "7.12.0"
 slf4j = "2.0.20"
-spotbugs-annotations = "4.10.4"
-spring-ai = "2.0.1"
+spotbugs-annotations = "4.10.5"
+spring-ai = "2.1.0"
 spring-cloud = "2025.1.3"
-springdoc-openapi-starter = "3.1.1"
-swagger = "2.2.55"
-swagger-parser = "2.1.48"
+springdoc-openapi-starter = "3.2.1"
+swagger = "2.2.56"
+swagger-parser = "2.1.49"
 testcontainers = "2.0.5"
-vaadin = "25.3.1"
+vaadin = "25.3.7"
 
 [libraries]
 # DEPENDENCY
@@ -102,7 +102,7 @@ hibernate-jpamodelgen = { module = "org.hibernate.orm:hibernate-jpamodelgen", ve
 hibernate-validator = { module = "org.hibernate.validator:hibernate-validator" }
 hypersistence-utils = { module = "io.hypersistence:hypersistence-utils-hibernate-70", version.ref = "hypersistence-utils" }
 h2 = { module = "com.h2database:h2" }
-jackson-annotations = { module = "com.fasterxml.jackson.core:jackson-annotations", version = "2.22" }
+jackson-annotations = { module = "com.fasterxml.jackson.core:jackson-annotations", version = "2.23" }
 jackson-core = { module = "com.fasterxml.jackson.core:jackson-core", version.ref = "jackson" }
 jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }
 jackson-datatype-hibernate5-jakarta = { module = "com.fasterxml.jackson.datatype:jackson-datatype-hibernate5-jakarta", version.ref = "jackson" }
@@ -165,7 +165,7 @@ ksp-symbol-processing = { module = "com.google.devtools.ksp:symbol-processing", 
 ksp-symbol-processing-aa-embeddable = { module = "com.google.devtools.ksp:symbol-processing-aa-embeddable", version.ref = "ksp" }
 ksp-symbol-processing-common-deps = { module = "com.google.devtools.ksp:symbol-processing-common-deps", version.ref = "ksp" }
 kotlin-compile-testing = { module = "dev.zacsweers.kctfork:core", version.ref = "kotlin-compile-testing" }
-kotlin-compiler-embeddable = { module = "org.jetbrains.kotlin:kotlin-compiler-embeddable", version = "2.4.20" }
+kotlin-compiler-embeddable = { module = "org.jetbrains.kotlin:kotlin-compiler-embeddable", version = "2.5.0" }
 kotlin-compile-testing-ksp = { module = "dev.zacsweers.kctfork:ksp", version.ref = "kotlin-compile-testing" }
 jsr305 = { module = "com.google.code.findbugs:jsr305", version.ref = "jsr305" }
 junit-jupiter-api = { module = "org.junit.jupiter:junit-jupiter-api", version.ref = "junit-jupiter" }
