@@ -48,7 +48,7 @@ jobs:
         run: ./gradlew publishToMavenLocal
 
       - name: Build UI Bundle
-        run: ./gradlew :docs:antora-ui-ultima-nexus:antoraUIBundle
+        run: ./gradlew :antora-ui-ultima-nexus:antoraUIBundle
 
       - name: Generate Site
         run: ./gradlew :docs:antora
