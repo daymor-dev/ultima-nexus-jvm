@@ -1,0 +1,265 @@
+= Integration Tests
+:description: Integration testing with Ultima Nexus JVM — reusable test interfaces for repositories, services, and MVC controllers.
+
+Integration tests live in `src/integrationTest/java` and verify component interactions within a Spring context slice. The framework provides reusable test interfaces for every layer: repositories, services, and MVC controllers.
+
+== How It Works
+
+Each test interface declares a few template methods that you implement and provides default `@Test` methods with the actual test logic. You compose multiple interfaces in a single test class, and the shared template methods (`createEntity`, `persistEntity`, `getNonExistentId`) only need to be implemented once.
+
+== Repository Tests
+
+Repository integration tests use `@DataJpaTest` to load a JPA slice with an H2 in-memory database.
+
+=== Available Interfaces
+
+[cols="1,2"]
+|===
+| Interface | Tests
+
+| `RepositoryFindByIdTest<I, E>`
+| `shouldReturnEntityWhenIdExists()`, `shouldReturnEmptyWhenIdDoesNotExist()`
+
+| `RepositoryExistsByIdTest<I, E>`
+| `shouldReturnTrueWhenEntityExists()`, `shouldReturnFalseWhenEntityDoesNotExist()`
+
+| `EntityIdentityTest<I, E>`
+| Entity equals/hashCode identity contract
+
+| `RepositorySaveTest<I, E>`
+| `shouldPersistEntityWhenSaving()`
+
+| `RepositoryDeleteByIdTest<I, E>`
+| `shouldDeleteEntityWhenIdExists()`
+|===
+
+=== Example
+
+[source,java]
+----
+import java.util.UUID;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jpa.test.autoconfigure.TestEntityManager;
+import org.springframework.transaction.annotation.Transactional;
+
+@DataJpaTest
+@Transactional
+class CompanyRepositoryIT
+    implements RepositoryFindByIdTest<UUID, Company>,
+               RepositoryExistsByIdTest<UUID, Company>,
+               RepositorySaveTest<UUID, Company> {
+
+    @Autowired
+    private CompanyRepository repository;
+
+    @Autowired
+    private TestEntityManager entityManager;
+
+    @Override
+    public RepositoryFindById<UUID, Company> getRepositoryFindById() {
+        return repository;
+    }
+
+    @Override
+    public RepositoryExistsById<UUID, Company> getRepositoryExistsById() {
+        return repository;
+    }
+
+    @Override
+    public RepositorySave<Company> getRepositorySave() {
+        return repository;
+    }
+
+    @Override
+    public Company createEntity() {
+        return Company.builder().name("Acme").build();
+    }
+
+    @Override
+    public Company persistEntity(final Company entity) {
+        return entityManager.persistFlushFind(entity);
+    }
+
+    @Override
+    public UUID getNonExistentId() {
+        return UUID.fromString("00000000-0000-0000-0000-000000000000");
+    }
+}
+----
+
+=== Key Details
+
+* `@Transactional` must be on the test class explicitly -- `@DataJpaTest` in Spring Boot 4.0 does not propagate its `@Transactional` to test methods.
+* The `RepositoryTestBase` interface is annotated with `@Transactional` so that default test methods inherited from sub-interfaces run inside a rolled-back transaction.
+* `TestEntityManager.persistFlushFind` is the standard way to persist test data and retrieve the managed instance with a generated ID.
+
+== Service Tests
+
+Service integration tests use `@DataJpaTest` with `@Import` to bring in the service and its output port, verifying the full service-to-repository chain.
+
+=== Available Interfaces
+
+[cols="1,2"]
+|===
+| Interface | Tests
+
+| `ServiceFindByIdTest<I, E>`
+| `shouldReturnEntityWhenIdExists()`, `shouldThrowNotFoundWhenIdDoesNotExist()`
+
+| `ServiceExistsByIdTest<I, E>`
+| `shouldReturnTrueWhenEntityExists()`, `shouldReturnFalseWhenEntityDoesNotExist()`
+
+| `ServiceSaveTest<I, E>`
+| `shouldSaveEntitySuccessfully()`
+
+| `ServiceUpdateByIdTest<I, E>`
+| `shouldUpdateEntityWhenIdExists()`, `shouldThrowNotFoundWhenIdDoesNotExistForUpdate()`
+
+| `ServiceDeleteByIdTest<I, E>`
+| `shouldDeleteEntityWhenIdExists()`, `shouldThrowNotFoundWhenIdDoesNotExistForDelete()`
+|===
+
+=== Example
+
+[source,java]
+----
+import java.util.UUID;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jpa.test.autoconfigure.TestEntityManager;
+import org.springframework.context.annotation.Import;
+import org.springframework.transaction.annotation.Transactional;
+
+@DataJpaTest
+@Transactional
+@Import({ CompanyService.class, CompanyOutputPort.class })
+class CompanyServiceIT
+    implements ServiceFindByIdTest<UUID, Company>,
+               ServiceSaveTest<UUID, Company> {
+
+    @Autowired
+    private CompanyService service;
+
+    @Autowired
+    private TestEntityManager entityManager;
+
+    @Override
+    public ServiceFindById<UUID, Company> getServiceFindById() {
+        return service;
+    }
+
+    @Override
+    public ServiceSave<Company> getServiceSave() {
+        return service;
+    }
+
+    @Override
+    public Company createAndPersistEntity() {
+        return entityManager.persistFlushFind(
+            Company.builder().name("Acme").build());
+    }
+
+    @Override
+    public UUID getNonExistentId() {
+        return UUID.fromString("00000000-0000-0000-0000-000000000000");
+    }
+}
+----
+
+== MVC Controller Tests
+
+Controller integration tests use `@WebMvcTest` to load only the web layer. Dependencies (services, input adapters) are replaced with `@MockitoBean` stubs.
+
+=== Available Interfaces
+
+[cols="1,2"]
+|===
+| Interface | Tests
+
+| `MvcControllerFindByIdTest`
+| `shouldReturn200WhenEntityIsFound()`, `shouldReturn404WhenEntityIsNotFound()`
+
+| `MvcControllerExistsByIdTest`
+| `shouldReturn200WhenEntityExists()`, `shouldReturn404WhenEntityDoesNotExist()`
+
+| `MvcControllerSaveTest`
+| `shouldReturn201WhenSaveSucceeds()`
+
+| `MvcControllerUpdateByIdTest`
+| `shouldReturn200WhenUpdateSucceeds()`, `shouldReturn404WhenEntityDoesNotExistForUpdate()`
+
+| `MvcControllerDeleteByIdTest`
+| `shouldReturn204WhenDeleteSucceeds()`, `shouldReturn404WhenEntityDoesNotExistForDelete()`
+
+| `ControllerExceptionHandlerTest`
+| Verifies RFC 9457 problem-detail responses for `NotFoundException` and `InvalidInputException`.
+|===
+
+=== Example
+
+[source,java]
+----
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+@WebMvcTest(CompanyController.class)
+class CompanyControllerIT
+    implements MvcControllerFindByIdTest,
+               MvcControllerSaveTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockitoBean
+    private CompanyInputAdapter inputAdapter;
+
+    @Override
+    public MockMvc getMockMvc() {
+        return mockMvc;
+    }
+
+    @Override
+    public String getBasePath() {
+        return "/companies";
+    }
+
+    @Override
+    public String getValidIdPath() {
+        return UUID.randomUUID().toString();
+    }
+
+    @Override
+    public void stubFindByIdSuccess(final String idPath) {
+        given(inputAdapter.findById(UUID.fromString(idPath)))
+            .willReturn(ResponseEntity.ok(someModel));
+    }
+
+    @Override
+    public void stubFindByIdNotFound(final String idPath) {
+        willThrow(new NotFoundException("not found"))
+            .given(inputAdapter).findById(UUID.fromString(idPath));
+    }
+
+    // ... stub methods for save
+}
+----
+
+=== Key Details
+
+* Controller tests use `MockMvc` to perform requests and assert status codes.
+* The stub methods let you control what the mocked input adapter returns for each scenario.
+* Exception handler tests verify that `NotFoundException` produces a 404 response with `$.status` = 404 and `$.title` = "not_found" in RFC 9457 format.
+
+== Running Integration Tests
+
+[source,bash]
+----
+./gradlew integrationTest    # All integration tests
+----
+
+Integration tests do not require Docker. They use H2 in-memory for data tests and `MockMvc` for controller tests.

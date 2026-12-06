@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.job.worker.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Whether this instance runs the durable job queue's worker; other instances may only enqueue.",
+      "defaultValue": true
+    }
+  ]
+}

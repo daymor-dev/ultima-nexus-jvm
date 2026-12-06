@@ -1,0 +1,222 @@
+body {
+    margin: 0;
+    font-family: var(--un-font-body, system-ui, sans-serif);
+    color: var(--un-color-text, #1a1a1a);
+    background: var(--un-color-surface, #ffffff);
+}
+
+.un-page {
+    max-width: 64rem;
+    margin: 0 auto;
+    padding: var(--un-space-lg, 2rem);
+}
+
+.un-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: var(--un-space-md, 1rem);
+}
+
+.un-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.un-table th,
+.un-table td {
+    padding: var(--un-space-sm, 0.5rem);
+    border-bottom: 1px solid #e2e2e2;
+    text-align: left;
+}
+
+/* A row's picture, drawn from the entity's image renditions. The box is fixed so a row does not jump
+   while its picture loads, and the picture covers it; a record without one leaves its alt text on the
+   muted surface rather than a broken-image glyph on the page's own background. */
+.un-thumbnail-cell {
+    width: 3rem;
+}
+
+.un-thumbnail {
+    display: block;
+    max-width: 3rem;
+    max-height: 3rem;
+    object-fit: cover;
+    border-radius: 0.25rem;
+    background: var(--un-color-surface-variant, #f2f2f2);
+    color: var(--un-color-muted, #6b6b6b);
+    font-size: 0.625rem;
+    overflow: hidden;
+}
+
+/* An empty list would otherwise be a header row above nothing, which reads as a broken page
+   rather than as an empty one. */
+.un-empty {
+    padding: var(--un-space-lg, 2rem);
+    text-align: center;
+    color: var(--un-color-muted, #6b6b6b);
+}
+
+/* A failure reads as a message with a way forward, not as a broken page: centred, in the theme's
+   own colours, and offering a retry only where repeating the request could help. */
+.un-failure {
+    display: flex;
+    flex-direction: column;
+    gap: var(--un-space-md, 1rem);
+    align-items: flex-start;
+    padding: var(--un-space-lg, 2rem);
+    border-radius: var(--un-radius, 0.5rem);
+    background: var(--un-color-surface-variant, #fdf2f2);
+}
+
+.un-failure-message {
+    margin: 0;
+    color: var(--un-color-text, #1a1a1a);
+}
+
+.un-button {
+    display: inline-block;
+    padding: var(--un-space-sm, 0.5rem) var(--un-space-md, 1rem);
+    border: none;
+    border-radius: var(--un-radius, 0.5rem);
+    background: var(--un-color-primary, #3b5bdb);
+    color: #ffffff;
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.un-nav {
+    display: flex;
+    gap: var(--un-space-md, 1rem);
+    padding: var(--un-space-md, 1rem) var(--un-space-lg, 2rem);
+    background: var(--un-color-surface, #ffffff);
+    border-bottom: 1px solid #e2e2e2;
+}
+
+.un-nav a {
+    color: var(--un-color-primary, #3b5bdb);
+    text-decoration: none;
+    font-weight: 600;
+}
+
+.un-appearance {
+    display: flex;
+    align-items: center;
+    gap: var(--un-space-md, 1rem);
+    margin: 0;
+    padding: var(--un-space-sm, 0.5rem) var(--un-space-lg, 2rem);
+    border: 0;
+    border-bottom: 1px solid #e2e2e2;
+    background: var(--un-color-surface, #ffffff);
+}
+
+.un-appearance legend {
+    float: left;
+    padding: 0;
+    margin-right: var(--un-space-md, 1rem);
+    font-weight: 600;
+    color: var(--un-color-text, #1a1a1a);
+}
+
+.un-appearance label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    color: var(--un-color-text, #1a1a1a);
+    cursor: pointer;
+}
+
+.un-index {
+    display: flex;
+    flex-direction: column;
+    gap: var(--un-space-sm, 0.5rem);
+}
+
+.un-form .un-field {
+    display: flex;
+    flex-direction: column;
+    margin-bottom: var(--un-space-md, 1rem);
+}
+
+.un-form input {
+    padding: var(--un-space-sm, 0.5rem);
+    border: 1px solid #cccccc;
+    border-radius: var(--un-radius, 0.5rem);
+}
+
+.un-actions {
+    display: flex;
+    gap: var(--un-space-sm, 0.5rem);
+}
+
+.un-dashboard {
+    display: flex;
+    flex-direction: column;
+    gap: var(--un-space-lg, 2rem);
+}
+
+.un-dashboard-section {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: var(--un-space-sm, 0.5rem);
+    align-items: center;
+}
+
+.un-dashboard-section .un-table {
+    grid-column: 1 / -1;
+}
+
+.un-dashboard-title {
+    margin: 0;
+}
+
+/* List filters: the counted button opens a panel of choices; the chosen values wrap above the rows. */
+.un-filters {
+    margin: 0 0 1rem;
+}
+
+.un-filter-panel > summary {
+    display: inline-block;
+    cursor: pointer;
+    list-style: none;
+}
+
+.un-filter-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    margin-top: 0.5rem;
+    max-width: 40rem;
+}
+
+.un-filter-facet {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+}
+
+.un-filter-facet > legend {
+    font-weight: 600;
+}
+
+.un-filter-facet > input[type="search"] {
+    flex-basis: 100%;
+}
+
+.un-filter-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin: 0.5rem 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.un-filter-chip {
+    display: inline-flex;
+    gap: 0.25rem;
+    padding: 0.125rem 0.75rem;
+    border: 1px solid currentColor;
+    border-radius: 1rem;
+    text-decoration: none;
+}

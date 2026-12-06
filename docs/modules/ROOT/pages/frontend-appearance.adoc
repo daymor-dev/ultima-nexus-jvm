@@ -1,0 +1,140 @@
+= Light and Dark Appearance
+:toc: left
+:toclevels: 3
+
+A person can choose whether a generated frontend is drawn light, dark, or the way their
+device is — on every frontend the framework renders, without an application writing the
+control, the storage, or the system fallback itself.
+
+The choice is the other half of the language preference: appearance and language are the
+two things somebody sets once and expects to be remembered. Left to applications, each one
+re-implements the store, the device fallback and the toggle three times over — once per
+renderer.
+
+== Three states, not a switch
+
+The choice has three values, and "follow the device" is a real one rather than the absence
+of a choice:
+
+[cols="1,3"]
+|===
+| Value | Behaviour
+
+| `SYSTEM` | Follow the device, changing whenever it does. The default.
+| `LIGHT` | Always light, whatever the device says.
+| `DARK` | Always dark, whatever the device says.
+|===
+
+A two-valued preference cannot express `SYSTEM` once either side has been pressed, and it
+cannot be stored honestly: "false" and "never chose" collapse into one value, so the first
+write loses the device setting. Somebody whose device switches at sunset expects the app to
+follow it.
+
+WARNING: What is persisted is the *preference*, never the appearance it resolved to.
+Writing back a resolved light-or-dark silently freezes "follow my device" into whichever
+side happened to be showing, the evening switch stops working, and nothing reports an
+error.
+
+== On the rendered frontends
+
+The rendered pages carry the choice in a cookie, and the server reads it *before* it
+renders anything. That is what makes the first byte correct: browser storage cannot be read
+server-side, so a page that waits for a script renders one appearance and then corrects
+itself — the flash of the wrong theme. With a cookie there is nothing to correct, and no
+pre-paint script is needed.
+
+Nothing is required to switch it on. The framework registers the advice that reads the
+cookie, the endpoint a choice is posted to, and the control in the shared layout.
+
+=== What reaches the page
+
+Three things, each doing what only it can:
+
+`<meta name="color-scheme">`:: Carries the *resolved* scheme, and sits before the
+stylesheets deliberately — a browser honours it before any CSS has loaded, so the page's
+own canvas is painted correctly instead of flashing.
+
+`data-un-appearance` on `<html>`:: Carries the *choice*. The theme stylesheet narrows on
+it, which is what lets one cached stylesheet serve everybody.
+
+`color-scheme` in the stylesheet:: Tells the browser how to draw the scrollbars, the native
+form controls and the canvas. No amount of styling your own elements reaches those.
+
+The theme stylesheet is served with a public cache header and a shared entity tag, so it
+must be identical for every reader. Both overrides therefore ship in the one sheet and the
+choice travels on the document:
+
+[source,css]
+----
+:root { color-scheme: light dark; /* the application's default */ }
+:root[data-un-appearance="light"] { color-scheme: only light; }
+:root[data-un-appearance="dark"]  { color-scheme: only dark; }
+----
+
+`only light` / `only dark` rather than plain `light` / `dark`: the `only` keyword forbids
+the browser applying its own automatic darkening on top of a choice somebody made
+explicitly.
+
+=== The cookie
+
+[cols="1,3"]
+|===
+| Attribute | Value and why
+
+| Name | `un-appearance`, holding the token `system`, `light` or `dark`.
+| `SameSite` | `Lax`, rather than relying on a browser default.
+| `HttpOnly` | *Not* set, so the page's own script can switch without a round trip. Sound for a preference and never for a credential — a script that reads which theme somebody likes learns nothing worth having.
+| `Secure` | Set when the request was secure.
+| `Max-Age` | A year, so the choice outlives the session that made it.
+|===
+
+An unrecognised or absent cookie means `SYSTEM`. A value written by a newer version must
+never break an older one.
+
+=== Posting a choice
+
+The control posts to `/ultima-nexus-frontend/appearance?appearance=dark`. It is a `POST`
+because it changes stored state, which also means the application's CSRF protection covers
+it — a `GET` that wrote a cookie would be triggerable from any other site and would be
+cached. The response asks htmx to reload rather than swapping a fragment, because the
+appearance lives on the document element and in the meta tag, and the browser draws its own
+furniture.
+
+An unrecognised value records `SYSTEM` rather than failing: the worst outcome is following
+the device, which is the default anyway, and an error would leave the page showing a choice
+that was never recorded.
+
+=== The application's own default
+
+`ultima-nexus.frontend.color-scheme` still sets what the application ships, and a person's
+choice overrides it. `SYSTEM` resolves to the application default unchanged, so an
+application shipping `DARK_LIGHT` keeps its dark-first device-following behaviour for
+everybody who has not chosen.
+
+== On the multiplatform screens
+
+See xref:multiplatform-frontend.adoc#_light_dark_or_follow_the_device[Light, Dark, Or
+Follow The Device] for the Compose half: `AppearanceState`, the `PreferenceStore` per
+platform, `ProvideAppearance`, and `AppearanceMenu`.
+
+The two halves share their vocabulary. The words come from the same keys —
+`ultima-nexus.ui.appearance`, `.appearance.system`, `.appearance.light`,
+`.appearance.dark` — so one bundle entry names the control on a rendered page and in the
+app, and the two cannot drift into saying different things.
+
+== Accessibility
+
+The control is a radio group with a name of its own and a name on each option, not a
+toggle: a switch models a binary, and forcing three states into one is the common defect.
+The Compose menu announces which entry is in use rather than only colouring it, because
+colour alone is the one signal a screen reader and a colour-blind reader both miss.
+
+IMPORTANT: Contrast is checked independently in *both* appearances. Offering a dark mode is
+not itself an accessibility accommodation, and there is no exemption for an optional
+appearance — a palette that fails contrast fails it whether or not the reader opted in.
+
+== See Also
+
+* xref:multiplatform-frontend.adoc[Multiplatform Frontend]
+* xref:frontend-messages.adoc[Frontend Messages and Languages]
+* xref:configuration.adoc[Configuration]

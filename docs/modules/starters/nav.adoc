@@ -1,0 +1,5 @@
+.Starters
+* xref:index.adoc[Overview]
+* xref:base-starter.adoc[Base Starter]
+* xref:archetypes.adoc[Archetypes]
+* xref:capability-starters.adoc[Capability Starters]

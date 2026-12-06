@@ -1,0 +1,218 @@
+= DSL-JSON
+:description: High-performance DSL-JSON serializer in Ultima Nexus JVM.
+:toc:
+:toclevels: 3
+
+DSL-JSON is a high-performance JSON serializer that avoids reflection by using compile-time generated descriptors.
+The `dsljson-serializer` module provides the Ultima Nexus `BaseSerializer<byte[]>` implementation backed by DSL-JSON.
+
+== Why DSL-JSON?
+
+* **No reflection** -- Serialization and deserialization use generated code, making it significantly faster than reflection-based libraries.
+* **GraalVM friendly** -- Works natively without additional reflection configuration.
+* **Compile-time safety** -- Missing or invalid descriptors are caught at build time, not runtime.
+* **Thread-safe** -- Uses a `ThreadLocal<JsonWriter>` cache to avoid contention.
+
+== Module
+
+`infrastructure-dsljson-serializer` -- Provides the `DslJsonSerializer` class and the `DslJsonCustomizer` callback interface.
+
+== DslJsonSerializer
+
+`DslJsonSerializer` implements `BaseSerializer<byte[]>` and wraps a `DslJson<Object>` instance.
+
+[source,java]
+----
+@Getter
+public class DslJsonSerializer implements BaseSerializer<byte[]> {
+
+    private final DslJson<Object> dslJson;
+    private final ThreadLocal<JsonWriter> writerCache;
+
+    public DslJsonSerializer() {
+        this(new DslJson<>(Settings.withRuntime()));
+    }
+
+    public DslJsonSerializer(final DslJson<Object> dslJson) {
+        this.dslJson = dslJson;
+        writerCache = ThreadLocal.withInitial(dslJson::newWriter);
+    }
+}
+----
+
+=== Serialization
+
+Objects are serialized to `byte[]`:
+
+[source,java]
+----
+DslJsonSerializer serializer = new DslJsonSerializer();
+
+byte[] json = serializer.serialize(company);
+----
+
+An overloaded method writes directly to an `OutputStream`:
+
+[source,java]
+----
+serializer.serialize(company, outputStream);
+----
+
+Both methods throw `SerializationException` if the operation fails.
+
+=== Deserialization
+
+Byte arrays or input streams are deserialized back into objects:
+
+[source,java]
+----
+Company company = serializer.deserialize(jsonBytes, Company.class);
+
+// Or from an InputStream
+Company company = serializer.deserialize(inputStream, Company.class);
+----
+
+Both methods throw `SerializationException` if the data cannot be parsed.
+
+=== Thread Safety
+
+The serializer uses a `ThreadLocal<JsonWriter>` cache.
+Each thread gets its own `JsonWriter` instance, so the serializer is safe for concurrent use without synchronization.
+
+== DslJsonCustomizer
+
+The `DslJsonCustomizer` functional interface lets you customize the `DslJson` instance before it is used for serialization.
+Register your customizer as a Spring `@Component` to add custom converters, writers, or readers.
+
+[source,java]
+----
+@FunctionalInterface
+public interface DslJsonCustomizer {
+
+    void customize(DslJson<Object> dslJson);
+}
+----
+
+Example -- adding a custom UUID converter:
+
+[source,java]
+----
+@Component
+public class UuidDslJsonCustomizer implements DslJsonCustomizer {
+
+    @Override
+    public void customize(DslJson<Object> dslJson) {
+        dslJson.registerWriter(UUID.class, (writer, value) -> {
+            if (value == null) {
+                writer.writeNull();
+            } else {
+                writer.writeString(value.toString());
+            }
+        });
+    }
+}
+----
+
+== Auto-Configuration
+
+The `configuration-spring-dsljson-serializer` module auto-configures `DslJsonSerializer` when DSL-JSON is on the classpath.
+No starter includes it by default — the starters ship Jackson — so add the module explicitly to opt in.
+
+The auto-configuration:
+
+1. Creates a `DslJson<Object>` bean with runtime settings.
+2. Applies all `DslJsonCustomizer` beans found in the application context.
+3. Creates a `DslJsonSerializer` bean wrapping the customized `DslJson` instance.
+
+You do not need to create these beans manually.
+
+== Framework-Owned Writers
+
+DSL-JSON's `Settings.withRuntime()` analyser cannot synthesise serializers for every record shape in the framework — generic records carrying `List<T>` components (such as `OffsetPage<T>` and `CursorPage<T>`) trip the analyser at runtime with `Unable to serialize provided object. Failed to find serializer for: class OffsetPage`.
+
+The `infrastructure-dsljson-pagination` module ships hand-written writers for both page records, their nested `PageRequest` sealed types, and `KeyValueCursor`. Element values inside `content` are dispatched through the engine's own writer lookup, so the customizer remains agnostic about the concrete entity / DTO classes the page carries.
+
+The matching `configuration-spring-dsljson-pagination` module exposes the writers as a Spring Boot auto-configured `DslJsonCustomizer` bean named `paginationDslJsonCustomizer`. Pull in the configuration starter to get pagination writers without manual wiring.
+
+[source,kotlin]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:configuration-spring-dsljson-pagination:${ultimaNexusVersion}")
+}
+----
+
+== HttpMessageConverter Type Guard
+
+The `DslJsonHttpMessageConverter` deliberately refuses to handle three Spring-standard binary types:
+
+* `byte[]` — Spring's `ByteArrayHttpMessageConverter` already serializes raw bytes; routing them through DSL-JSON would write them as base64 strings.
+* `InputStream` (including `ByteArrayInputStream`) — meant for streaming bodies, not JSON values.
+* `Resource` (including `ByteArrayResource`) — Spring's `ResourceHttpMessageConverter` streams resource bytes; DSL-JSON would also base64-encode them.
+
+For these types `supports(Class<?>)` returns `false`, letting Spring's default converters take precedence. Endpoints such as springdoc's `byte[] openapiJson(...)` therefore continue to return JSON bytes verbatim instead of a base64-encoded string.
+
+== Reactive Stack (WebFlux)
+
+WebFlux does not use `HttpMessageConverter` at all: it reads and writes bodies through `Encoder` and `Decoder` implementations working over Reactor `DataBuffer`. A reactive application therefore gets DSL-JSON through a separate module, `spring-webflux-dsljson-serializer`, which supplies a `DslJsonEncoder` and a `DslJsonDecoder` delegating to the same `DslJsonSerializer` the servlet stack uses.
+
+They are registered as *custom* codecs, which WebFlux consults ahead of its default Jackson ones:
+
+[source,java]
+----
+@Override
+public void configureHttpMessageCodecs(final ServerCodecConfigurer configurer) {
+
+    configurer.customCodecs().register(new DslJsonEncoder(dslJsonSerializer));
+    configurer.customCodecs().register(new DslJsonDecoder(dslJsonSerializer));
+}
+----
+
+Adding `configuration-spring-webflux-dsljson-serializer` — or the `starter-spring-serialization-dsljson-reactive` starter that bundles it — is the whole configuration. The codecs apply the same type guard as the servlet converter, so byte arrays, input streams and resources still travel through their own codecs, and `ProblemDetail` is registered explicitly so an error response serialises rather than failing as a 500.
+
+One difference matters for entities. On the servlet stack a DTO is what goes on the wire, so `@CompiledJson` lands on the generated DTO records. The reactive stack carries the entity itself end to end — its service, ports and controller all bind the entity, and the generated controller's body mappers are identities — so the generated entity is the type that carries the compile-time converter. It is emitted with a private no-arg constructor and a package-private all-args constructor marked `@PersistenceCreator`: DSL-JSON binds through the all-args constructor (it would otherwise pick a "no-arg constructor plus setters" strategy the entity does not support), and Spring Data is told explicitly which constructor maps a row.
+
+== When to Use
+
+Choose DSL-JSON when:
+
+* **Performance is critical** -- DSL-JSON is one of the fastest JSON libraries on the JVM.
+* **Building for GraalVM native** -- No reflection configuration needed.
+* **DTOs are simple** -- Standard POJOs without polymorphism or complex inheritance.
+
+Choose Jackson instead when:
+
+* You need polymorphic type handling (`@JsonTypeInfo`).
+* You use Spring HATEOAS, Swagger, or other libraries that depend on Jackson.
+* You need custom deserializers with complex logic.
+* Third-party libraries expect a Jackson `ObjectMapper`.
+
+== Comparison with Jackson
+
+[cols="1,2,2"]
+|===
+| Feature | DSL-JSON | Jackson
+
+| Wire type
+| `byte[]`
+| `String`
+
+| Reflection
+| None (compile-time descriptors)
+| Uses reflection by default
+
+| GraalVM support
+| Native
+| Requires reflection config
+
+| Polymorphism
+| Limited
+| Full support
+
+| Ecosystem
+| Standalone
+| Wide integration (Spring HATEOAS, Swagger, etc.)
+
+| Performance
+| Faster
+| Slower
+|===

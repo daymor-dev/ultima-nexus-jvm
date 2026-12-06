@@ -1,0 +1,59 @@
+<header class="header">
+  <nav class="navbar">
+    <div class="navbar-brand">
+      <a class="navbar-item" href="{{{or site.url siteRootPath}}}">
+        <img src="{{{uiRootPath}}}/img/logo.png" style="height: 3rem" alt="{{site.title}} logo">
+      </a>
+      <h1 class="navbar-item navbar-title">{{site.title}}</h1>
+      {{#if page.componentVersion.displayVersion}}
+      <span class="version-badge">{{page.componentVersion.displayVersion}}</span>
+      {{/if}}
+
+      <button class="navbar-burger" aria-controls="topbar-nav" aria-expanded="false" aria-label="Toggle main menu">
+        <span></span>
+        <span></span>
+        <span></span>
+      </button>
+    </div>
+    <div id="topbar-nav" class="navbar-menu">
+      <div class="navbar-end">
+        <hr class="navbar-divider">
+        <div class="navbar-item">
+          <span class="control">
+            <a class="button is-primary" href="https://www.javadoc.io/doc/dev.daymor.ultima-nexus-jvm" target="_blank">Javadoc</a>
+          </span>
+        </div>
+        <hr class="navbar-divider">
+        <div class="navbar-item search hide-for-print">
+          <div id="search-field" class="field">
+            <input id="search-input" type="text" placeholder="Search the docs"{{#if page.home}} autofocus{{/if}}>
+            <kbd class="search-shortcut-hint">/</kbd>
+            <label class="filter checkbox" style="display: none">
+              <input type="checkbox" data-facet-filter="component:{{page.component.name}}" checked> In this project
+            </label>
+          </div>
+        </div>
+        <hr class="navbar-divider">
+        <div class="navbar-item">
+          <span class="control">
+            <a class="button is-primary" href="{{{siteRootPath}}}/site.zip" download="documentation.zip">Download</a>
+          </span>
+        </div>
+        <hr class="navbar-divider">
+        <div class="navbar-item">
+          <a class="navbar-icon-link" href="https://github.com/daymor-dev/ultima-nexus-jvm" target="_blank" aria-label="GitHub">
+            <img class="icon-github" src="{{{uiRootPath}}}/img/github-white.svg" alt="GitHub">
+          </a>
+        </div>
+        <hr class="navbar-divider">
+        <div class="navbar-item">
+          <button id="theme-toggle-btn" class="theme-toggle" type="button" aria-label="Toggle theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+          </button>
+        </div>
+        <hr class="navbar-divider">
+      </div>
+    </div>
+  </nav>
+</header>

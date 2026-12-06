@@ -1,0 +1,20 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_vessel id uuid not null, name varchar not null, berth_id uuid, search_vector tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(name, ''))) STORED, PRIMARY KEY (id), INDEX idx_vessel_berth_id (berth_id)
+002 create_berth id uuid not null, name varchar not null, capacity integer not null, search_vector tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(name, ''))) STORED, PRIMARY KEY (id)
+003 add_foreign_keys fk_vessel_berth_id FOREIGN KEY (berth_id) REFERENCES berth (id) ON DELETE SET NULL
+004 create_dock id uuid not null, name varchar not null, search_vector tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(name, ''))) STORED, PRIMARY KEY (id)
+005 create_mooring id uuid not null, name varchar not null, dock_id uuid, search_vector tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(name, ''))) STORED, PRIMARY KEY (id), INDEX idx_mooring_dock_id (dock_id)
+006 add_foreign_keys fk_mooring_dock_id FOREIGN KEY (dock_id) REFERENCES dock (id) ON DELETE SET NULL
+007 create_voucher id uuid not null, code varchar not null, PRIMARY KEY (id)
+008 create_parcel id uuid not null, label varchar not null, deleted boolean not null, PRIMARY KEY (id)
+009 create_crate id uuid not null, name varchar not null, deleted boolean not null, PRIMARY KEY (id)
+010 create_manifest id uuid not null, title varchar not null, version bigint not null, PRIMARY KEY (id)
+011 create_waybill id uuid not null, number varchar not null, version bigint not null, created_at timestamptz, last_modified_at timestamptz, created_by varchar, last_modified_by varchar, PRIMARY KEY (id)
+012 create_pallet id uuid not null, code varchar not null, note varchar not null, deleted boolean not null, PRIMARY KEY (id), UNIQUE (code)
+013 create_hoist id uuid not null, name varchar not null, PRIMARY KEY (id)
+014 create_harbor id uuid not null, name varchar not null, PRIMARY KEY (id)
+015 create_pier id uuid not null, label varchar not null, harbor_id uuid, PRIMARY KEY (id), INDEX idx_pier_harbor_id (harbor_id)
+016 create_crane id uuid not null, label varchar not null, PRIMARY KEY (id)
+017 create_crane_hoist crane_id uuid not null, hoist_id uuid not null, PRIMARY KEY (crane_id, hoist_id), INDEX idx_crane_hoist_hoist_id (hoist_id)
+018 add_foreign_keys fk_pier_harbor_id FOREIGN KEY (harbor_id) REFERENCES harbor (id) ON DELETE SET NULL, fk_crane_hoist_crane_id FOREIGN KEY (crane_id) REFERENCES crane (id) ON DELETE CASCADE, fk_crane_hoist_hoist_id FOREIGN KEY (hoist_id) REFERENCES hoist (id) ON DELETE CASCADE

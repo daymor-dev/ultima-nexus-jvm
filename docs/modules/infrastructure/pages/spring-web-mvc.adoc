@@ -1,0 +1,349 @@
+= Spring Web MVC
+:description: MVC controller implementations and exception handling in Ultima Nexus JVM.
+:toc:
+:toclevels: 3
+
+The Spring Web MVC modules provide base controller interfaces that expose RESTful endpoints.
+Your `@RestController` classes implement these interfaces and provide the required input adapter beans -- the default methods handle HTTP mapping, content negotiation, and delegation automatically.
+
+== Overview
+
+Three modules provide MVC controller infrastructure:
+
+* `spring-web-mvc-readable` -- Read-only endpoint interfaces (`MvcControllerFindById`, `MvcControllerExistsById`)
+* `spring-web-mvc-writable` -- Write endpoint interfaces (`MvcControllerSave`, `MvcControllerUpdateById`, `MvcControllerPatchByIdMultiStrategy`, `MvcControllerDeleteById`)
+* `spring-web-mvc-exception` -- Global exception handler (`ControllerExceptionHandler`)
+
+== Readable Controllers
+
+=== MvcControllerFindById
+
+Exposes a `GET /\{id}` endpoint that retrieves a single entity by its identifier.
+Delegates to an `InputAdapterFindById` for entity retrieval and response building.
+
+[source,java]
+----
+public interface MvcControllerFindById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    M extends Identifiable<I_ADAPTED>> {
+
+    InputAdapterFindById<I, I_ADAPTED, M, ResponseEntity<?>>
+        getInputAdapterFindById();
+
+    @GetMapping("/{id}")
+    default ResponseEntity<?> findById(@PathVariable("id") final I id) {
+        return getInputAdapterFindById().findById(id);
+    }
+}
+----
+
+=== MvcControllerExistsById
+
+Exposes a `HEAD /\{id}` endpoint that checks whether an entity exists.
+Using `HEAD` instead of `GET` is more RESTful -- it avoids the overhead of fetching and serializing the full entity.
+
+[source,java]
+----
+public interface MvcControllerExistsById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    M extends Identifiable<I_ADAPTED>> {
+
+    InputAdapterExistsById<I, I_ADAPTED, ResponseEntity<?>>
+        getInputAdapterExistsById();
+
+    @RequestMapping(value = "/{id}", method = RequestMethod.HEAD)
+    default ResponseEntity<?> existsById(@PathVariable("id") final I id) {
+        return getInputAdapterExistsById().existsById(id);
+    }
+}
+----
+
+NOTE: This explicitly overrides Spring MVC's auto-generated `HEAD` handler (which would delegate to `GET` and strip the body) with an optimized path that uses `existsById` instead of `findById`.
+
+== Writable Controllers
+
+=== MvcControllerSave
+
+Exposes a `POST /` endpoint that creates a new entity.
+Accepts JSON input and delegates to an `InputAdapterSave`.
+
+[source,java]
+----
+public interface MvcControllerSave<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    IN,
+    M extends Identifiable<I_ADAPTED>> {
+
+    InputAdapterSave<I, I_ADAPTED, IN, M, ResponseEntity<?>>
+        getInputAdapterSave();
+
+    @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
+    default ResponseEntity<?> save(@RequestBody final IN object) {
+        return getInputAdapterSave().save(object);
+    }
+}
+----
+
+=== MvcControllerUpdateById
+
+Exposes a `PUT /\{id}` endpoint that fully replaces an existing entity. The path id is authoritative: a body may omit its own id, and a body that carries another id is refused with `400 Bad Request` (`InvalidInputException`). The reactive `ReactiveControllerUpdateById` applies the same rule.
+
+[source,java]
+----
+public interface MvcControllerUpdateById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    IN,
+    M extends Identifiable<I_ADAPTED>> {
+
+    InputAdapterUpdateById<I, I_ADAPTED, IN, M, ResponseEntity<?>>
+        getInputAdapterUpdateById();
+
+    @PutMapping(value = "/{id}", consumes = MediaType.APPLICATION_JSON_VALUE)
+    default ResponseEntity<?> updateById(
+        @PathVariable("id") final I id,
+        @RequestBody final IN object) {
+
+        return getInputAdapterUpdateById().updateById(id, object);
+    }
+}
+----
+
+=== MvcControllerPatchByIdMultiStrategy
+
+Exposes a `PATCH /\{id}` endpoint that partially updates an existing entity under any of the three RFC-anchored wire formats: `application/json` (partial DTO), `application/merge-patch+json` (RFC 7396), or `application/json-patch+json` (RFC 6902). The single endpoint binds the raw HTTP body as `byte[]` (no up-front `HttpMessageConverter` invocation) so the strategy-typed parser can decide the deserialization shape, then dispatches via the shared `PatchPayloadParser` façade.
+
+The per-entity allow-list declared by `@Patch(allowed = ...)` narrows the formats the controller will actually accept; entities that opt into a single strategy still use this same controller surface -- the negotiator rejects unsupported `Content-Type` values before the parser dispatch fires. RFC 7232 conditional updates are wired through the `If-Match` and `If-Unmodified-Since` request headers.
+
+[source,java]
+----
+public interface MvcControllerPatchByIdMultiStrategy<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    M extends Identifiable<I_ADAPTED>> {
+
+    PatchPayloadParser getPatchPayloadParser();
+
+    Set<PatchStrategy> getAllowedStrategies();
+
+    @Nullable
+    MergeDtoPatchParser<?> getMergeDtoPatchParser();
+
+    InputAdapterPatchById<I, I_ADAPTED, M, ResponseEntity<?>> getInputAdapterPatchById();
+
+    default Predicate<M> buildPrecondition(@Nullable String ifMatch, @Nullable String ifUnmodifiedSince);
+
+    @PatchMapping(
+        value = "/{id}",
+        consumes = {
+            MediaType.APPLICATION_JSON_VALUE,
+            "application/merge-patch+json",
+            "application/json-patch+json"
+        })
+    default ResponseEntity<?> patchById(
+        @PathVariable("id") final I id,
+        @RequestBody final byte[] body,
+        @RequestHeader(name = "Content-Type", required = false) @Nullable final String contentType,
+        @RequestHeader(name = "If-Match", required = false) @Nullable final String ifMatch,
+        @RequestHeader(name = "If-Unmodified-Since", required = false) @Nullable final String ifUnmodifiedSince);
+}
+----
+
+=== MvcControllerDeleteById
+
+Exposes a `DELETE /\{id}` endpoint that removes an entity by its identifier.
+
+[source,java]
+----
+public interface MvcControllerDeleteById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    IN,
+    M extends Identifiable<I_ADAPTED>> {
+
+    InputAdapterDeleteById<I, I_ADAPTED, ResponseEntity<?>>
+        getInputAdapterDeleteById();
+
+    @DeleteMapping("/{id}")
+    default ResponseEntity<?> deleteById(
+        @PathVariable("id") final I id) {
+
+        return getInputAdapterDeleteById().deleteById(id);
+    }
+}
+----
+
+== Usage Example
+
+Your controller implements the interfaces it needs and injects the corresponding input adapter beans:
+
+[source,java]
+----
+@RestController
+@RequestMapping("/api/companies")
+public class CompanyController
+    implements MvcControllerFindById<UUID, UUID, Company>,
+               MvcControllerExistsById<UUID, UUID, Company>,
+               MvcControllerSave<UUID, UUID, Company, Company>,
+               MvcControllerUpdateById<UUID, UUID, Company, Company>,
+               MvcControllerPatchByIdMultiStrategy<UUID, UUID, Company>,
+               MvcControllerDeleteById<UUID, UUID, Company, Company> {
+
+    private final InputAdapterFindById<UUID, UUID, Company, ResponseEntity<?>>
+        findByIdAdapter;
+    private final InputAdapterExistsById<UUID, UUID, ResponseEntity<?>>
+        existsByIdAdapter;
+    private final InputAdapterSave<UUID, UUID, Company, Company, ResponseEntity<?>>
+        saveAdapter;
+    // ... other adapters
+
+    @Override
+    public InputAdapterFindById<UUID, UUID, Company, ResponseEntity<?>>
+        getInputAdapterFindById() {
+        return findByIdAdapter;
+    }
+
+    @Override
+    public InputAdapterExistsById<UUID, UUID, ResponseEntity<?>>
+        getInputAdapterExistsById() {
+        return existsByIdAdapter;
+    }
+
+    @Override
+    public InputAdapterSave<UUID, UUID, Company, Company, ResponseEntity<?>>
+        getInputAdapterSave() {
+        return saveAdapter;
+    }
+
+    // ... other getter implementations
+}
+----
+
+The default methods handle all HTTP mapping.
+You write no request-handling code -- just wire the adapters.
+
+== Exception Handling
+
+The `spring-web-mvc-exception` module provides `ControllerExceptionHandler`, a global exception handler that converts `BaseException` subclasses into RFC 9457 problem-detail responses.
+
+[source,java]
+----
+@RestControllerAdvice
+public class ControllerExceptionHandler
+    extends ResponseEntityExceptionHandler
+    implements BaseControllerExceptionHandler {
+
+    @Override
+    public ResponseEntity<Object> handleException(
+        Exception ex, Object body, HttpHeaders headers,
+        HttpStatusCode statusCode, WebRequest request) {
+
+        return handleExceptionInternal(
+            ex, body, headers, statusCode, request);
+    }
+}
+----
+
+=== How It Works
+
+1. When a `BaseException` is thrown (e.g., `NotFoundException`, `InvalidInputException`), the `@ExceptionHandler(BaseException.class)` method in `BaseControllerExceptionHandler` catches it.
+2. The exception is adapted into an `ErrorResponseException` using `adaptBaseException()`.
+3. The error response is rendered through Spring's standard `handleExceptionInternal()`.
+
+=== Exception-to-HTTP Mapping
+
+[cols="2,1,2"]
+|===
+| Exception | HTTP Status | Error Code
+
+| `NotFoundException`
+| 404 Not Found
+| `not_found`
+
+| `InvalidInputException`
+| 400 Bad Request
+| `invalid_input`
+
+| `SerializationException`
+| 500 Internal Server Error
+| `serialization_error`
+|===
+
+=== Overriding the Exception Handler
+
+For custom exception handling, see xref:application:exceptions.adoc#custom-exceptions[Creating Custom Exceptions].
+
+== Response Conventions
+
+Controllers return `ResponseEntity<?>` with appropriate HTTP status codes:
+
+[cols="1,1,2"]
+|===
+| HTTP Method | Status | Description
+
+| `GET /\{id}`
+| 200 OK
+| Entity found and returned
+
+| `HEAD /\{id}`
+| 200 OK / 404 Not Found
+| Existence check result
+
+| `POST /`
+| 201 Created
+| Entity created (with `Location` header)
+
+| `PUT /\{id}`
+| 200 OK
+| Entity fully updated
+
+| `PATCH /\{id}`
+| 200 OK
+| Entity partially updated
+
+| `DELETE /\{id}`
+| 204 No Content
+| Entity deleted
+
+| Any
+| 404 Not Found
+| Entity does not exist
+
+| Any
+| 400 Bad Request
+| Invalid input data
+|===
+
+== Summary
+
+[cols="2,1,2"]
+|===
+| Interface | HTTP Endpoint | Content Type
+
+| `MvcControllerFindById`
+| `GET /\{id}`
+| Produces JSON
+
+| `MvcControllerExistsById`
+| `HEAD /\{id}`
+| No body
+
+| `MvcControllerSave`
+| `POST /`
+| Consumes + Produces JSON
+
+| `MvcControllerUpdateById`
+| `PUT /\{id}`
+| Consumes + Produces JSON
+
+| `MvcControllerPatchByIdMultiStrategy`
+| `PATCH /\{id}`
+| Consumes JSON / merge-patch+json / json-patch+json, Produces JSON; honors `If-Match` and `If-Unmodified-Since` (RFC 7232)
+
+| `MvcControllerDeleteById`
+| `DELETE /\{id}`
+| Produces JSON
+|===

@@ -1,0 +1,65 @@
+= Spring Data
+:description: Spring Data JPA repository implementations in Ultima Nexus JVM.
+
+The Spring Data modules implement application output ports with JPA repositories.
+
+== Repository Interfaces
+
+=== Readable Repositories
+
+[cols="1,2"]
+|===
+| Interface | Description
+
+| `RepositoryFindById<I, E>`
+| Find entity by ID -- implements `OutputPortFindById`
+
+| `RepositoryFindAll<I, E>`
+| Find all entities -- implements `OutputPortFindAll`
+
+| `RepositoryExistsById<I, E>`
+| Check if entity exists by ID -- implements `OutputPortExistsById`
+|===
+
+=== Writable Repositories
+
+[cols="1,2"]
+|===
+| Interface | Description
+
+| `RepositorySave<I, E>`
+| Save entity -- implements `OutputPortSave`
+
+| `RepositoryDeleteById<I, E>`
+| Delete entity by ID -- implements `OutputPortDeleteById`
+|===
+
+== Usage
+
+Your entity's repository automatically extends these interfaces:
+
+[source,java]
+----
+public interface CompanyRepository
+    extends RepositoryFindById<UUID, Company>,
+            RepositoryFindAll<UUID, Company>,
+            RepositoryExistsById<UUID, Company>,
+            RepositorySave<UUID, Company>,
+            RepositoryDeleteById<UUID, Company> {
+
+    // Add custom query methods here
+    List<Company> findByNameContaining(String fragment);
+}
+----
+
+== Custom Queries
+
+Add Spring Data query methods to your repository interface:
+
+[source,java]
+----
+@Query("SELECT c FROM Company c WHERE c.name LIKE %:name%")
+List<Company> searchByName(@Param("name") String name);
+----
+
+NOTE: All repositories are annotated with `@NoRepositoryBean` in the framework. Your concrete repository interfaces do not need this annotation.

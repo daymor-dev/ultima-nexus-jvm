@@ -1,0 +1,383 @@
+= Scheduling
+:description: Transport-neutral contracts for running a use case on a schedule, with the Spring TaskScheduler backend and the operator-tunable `ultima-nexus.schedule.*` surface.
+:toc:
+:toclevels: 3
+
+A schedule is an input transport, a peer of REST, messaging, and CLI: the clock triggers the same use case those transports do.
+The contracts describe *when* a task runs and *what* it runs in JDK types only, so the same declaration drives a thread-pool scheduler, a virtual-thread scheduler, or a test harness that fires ticks by hand.
+
+== The neutral contract
+
+`ScheduleDefinition` is an immutable cadence declaration carrying exactly one of a cron expression, a fixed rate, or a fixed delay, selected by its `ScheduleKind`:
+
+[source,java]
+----
+ScheduleDefinition nightly
+    = ScheduleDefinition.cron("nightly-expiry", "0 0 2 * * *", ZoneId.of("UTC"), Duration.ZERO);
+
+ScheduleDefinition poll = ScheduleDefinition.fixedDelay("inbox-poll", Duration.ofSeconds(30), Duration.ZERO);
+----
+
+`name()` is the stable identity: an operator retunes the cadence by it, and it must be unique within an application.
+
+A cron expression written on a `@Schedule` declaration is checked while the project compiles: a malformed expression — the wrong number of fields, or a value outside its field's range — fails the build with the specific problem and the offending expression, rather than compiling cleanly and then never firing.
+Expressions supplied through configuration are validated by the scheduler at startup instead, since they are not visible to the compiler.
+
+`ScheduledTaskPort` is the seam between the clock and the application:
+
+[source,java]
+----
+scheduledTaskPort.register(nightly, () -> expiryUseCase.expireStale());
+scheduledTaskPort.registerReactive(poll, () -> inboxUseCase.drain());
+
+List<ScheduleDefinition> live = scheduledTaskPort.schedules();
+Optional<Instant> next = scheduledTaskPort.nextFireTime("nightly-expiry");
+Optional<ScheduleRun> last = scheduledTaskPort.lastRun("nightly-expiry");
+Optional<ScheduleRun> forced = scheduledTaskPort.runNow("nightly-expiry");
+----
+
+Registration is idempotent by name: registering a name that is already live replaces the previous definition and task, which is what lets a cadence be retuned without a restart.
+No scheduling library appears anywhere in this interface.
+
+=== Fixed rate versus fixed delay
+
+The distinction matters whenever a run can take longer than its interval.
+A fixed *rate* measures the period from one start to the next; a fixed *delay* measures it from a run ending to the next starting, so only a fixed delay guarantees a gap between runs.
+
+== Overrun protection
+
+`OverrunPolicy` decides what happens when a run comes due while the previous one is still going.
+
+[cols="1,3"]
+|===
+| Policy | Effect
+
+| `SKIP`
+| The due run is dropped and recorded as `SKIPPED`. The cadence is preserved — the run after it fires at its normal time. This is the default for cron and fixed-rate schedules.
+
+| `CONCURRENT`
+| The due run starts regardless, so two runs of the same schedule can overlap. This is the default for fixed-delay schedules, where runs cannot overlap by construction.
+|===
+
+The guard is explicit rather than inherited from the thread pool.
+That matters on Java 21 and later: with `spring.threads.virtual.enabled=true`, Spring Boot runs each due task on its own virtual thread, so a task that regularly outlives its interval would otherwise pile up runs.
+Declaring the policy keeps behaviour identical on a pooled and on a virtual-thread scheduler.
+
+`runNow` is subject to the same policy as a scheduled firing, so triggering a task that is already running under `SKIP` yields `SKIPPED` rather than a second concurrent run.
+It does not, however, contend for the cluster lock: a due moment is reached by every instance at once and so must be claimed, whereas an explicit request is aimed at the instance receiving it.
+Answering a deliberate "run this now" with `NOT_OWNED` because another node happened to hold the lease would make the operation unreliable for the operator.
+
+== Run records
+
+Every firing produces a `ScheduleRun` carrying when it started, how long it took, and how it ended:
+
+[cols="1,3"]
+|===
+| Outcome | Meaning
+
+| `SUCCEEDED` | The task ran to completion without throwing.
+| `FAILED` | The task ran and threw; the failure description is carried on the run.
+| `SKIPPED` | The run was passed over because the previous one was still going.
+| `NOT_OWNED` | The run was passed over because another instance held the cluster lock for this schedule.
+|===
+
+A run that never started still produces a record, with a zero duration, because "it was passed over" is the answer to "why did nothing happen at 02:00".
+A failing task never cancels its trigger — the failure is recorded and the schedule keeps firing.
+That holds for any throwable the task raises, `Error` included: one task exhausting a stack or a heap is recorded as a failed run rather than silently ending the schedule for the lifetime of the process.
+
+[#run-detail]
+=== What a run did
+
+`SUCCEEDED` only says nothing threw.
+A sweep that found nothing to do and one that queued forty rows both end `SUCCEEDED`, so an operator who clicks Run now and sees only that cannot tell whether anything happened.
+A task therefore may say what it did, through a small contract whose default is to say nothing:
+
+* `RunReporting` is any value with `runDetail()`; `ScheduleRunDetail` is one.
+* A blocking task registers with `registerReporting(definition, () -> detail)` instead of `register`. A `null` answer, or `register`, reports nothing, exactly as before.
+* A publisher task (`registerReactive`) emits values that implement `RunReporting`; every other value is dropped. A run that emits several (one sweep per tenant) has them merged: counts are added, the reason that matters most wins (`NOTHING_PENDING` < `COMPLETED` < `PARTIAL` < `PAUSED` < `QUOTA_EXHAUSTED`) and the earliest `resumeAt` is kept.
+* The detail is recorded on the `ScheduleRun` (`run.detail()`, `null` when none) of a succeeded run, returned by run-now and kept with `lastRun`.
+
+[cols="1,3"]
+|===
+| Reason | Meaning
+
+| `NOTHING_PENDING` | The run looked and found nothing to do.
+| `COMPLETED` | The run did its work; the counts say how much.
+| `PARTIAL` | The run did part of its work and stopped at a limit, so the next run continues.
+| `PAUSED` | The work is switched off, so nothing was read or changed.
+| `QUOTA_EXHAUSTED` | A quota is spent; `resumeAt` says when it opens again.
+|===
+
+The machine-readable part is the reason and the counts (at most 16, each named by a short alphanumeric key, never negative: `queued`, `batches`, `removed`, `deleted`...).
+The human part is a message key, `ultima-nexus.schedule.run.<reason>` by default, whose English, French and Japanese wording ships with the framework (`ultima-nexus-messages*.properties`, and the generated `FrameworkTranslations` of `kmp-frontend`); a task with its own wording passes its own key, such as `sample.tags.all-tagged`.
+A detail carries no row, identifier or value of the application's data.
+
+[source,java]
+----
+scheduledTaskPort.registerReporting(
+    ScheduleDefinition.fixedDelay("tag-sweep", Duration.ofMinutes(15), Duration.ofMinutes(1)),
+    () -> {
+        int queued = tagger.queuePending();
+        return ScheduleRunDetail.of(
+            queued == 0 ? ScheduleRunDetail.Reason.NOTHING_PENDING : ScheduleRunDetail.Reason.COMPLETED,
+            Map.of("queued", (long) queued));
+    });
+----
+
+Reported by the framework itself: the enrichment sweeps (`ai-enrichment-sweep:<source>`: `batches` and `queued`, `NOTHING_PENDING`, `QUOTA_EXHAUSTED` with `resumeAt`), the embedding sweeps (`ai-embedding-sweep:<collection>`: the same plus `removed` and `PAUSED`) and every `@Expires` purge and account purge (`deleted` and `batches`: `NOTHING_PENDING` when nothing expired, `COMPLETED`, `PARTIAL` when the batch limit stopped the run with rows left).
+A `@Schedule` business action reports nothing by default: its use case is application code with no neutral count, so an application that wants one registers the schedule itself with `registerReporting`.
+The decision follows the shape structured job systems report a result in: the status says whether it worked, and a separate typed detail says what it did (the Kubernetes Job's status conditions and Spring Batch's `ExitStatus` description were the references checked in November 2026).
+
+== The Spring backend
+
+`SpringScheduledTaskAdapter` is the default backend.
+It turns each registration into a Spring `Trigger` — a `CronTrigger` for a cron cadence, a `PeriodicTrigger` for a rate or a delay — submitted to a `TaskScheduler`.
+Because the cadence is evaluated by the scheduler rather than fixed by a `@Scheduled` attribute resolved once at startup, a schedule can be registered from configuration, replaced while the application runs, and cancelled.
+
+The scheduling port is created only once the database is initialized (Flyway, Liquibase or a SQL script has run), and the generated `@Schedule` and `@Expires` registrars take the port, so no schedule is registered, and none can fire, before the tables its task and its cluster lock read exist; see xref:processors:migrations.adoc#startup-schema[Start-up creation and ordering].
+
+The auto-configuration contributes the port when scheduling is enabled and a `TaskScheduler` is available.
+Supplying a `ScheduledTaskPort` bean of your own — a clustered backend, or a test double that fires ticks by hand — replaces it.
+
+[#configuration]
+== Configuration
+
+A schedule is declared in code, which fixes that it runs and gives it a name; the cadence belongs to the environment, so it lives under `ultima-nexus.schedule.*` keyed by that name.
+The same build then runs a task nightly in production and every few seconds in a test with no code change.
+
+[source,properties]
+----
+ultima-nexus.schedule.enabled=true
+ultima-nexus.schedule.tasks.nightly-expiry.cron=0 0 3 * * *
+ultima-nexus.schedule.tasks.nightly-expiry.zone=Europe/Paris
+ultima-nexus.schedule.tasks.inbox-poll.fixed-delay=15s
+ultima-nexus.schedule.tasks.inbox-poll.overrun-policy=concurrent
+----
+
+[cols="2,3"]
+|===
+| Property | Effect
+
+| `ultima-nexus.schedule.enabled`
+| Whether any schedule is registered at all. Defaults to `true`.
+
+| `…tasks.<name>.enabled`
+| Whether this schedule is registered. Set to `false` for an environment that must not run the task.
+
+| `…tasks.<name>.cron`
+| The cron expression to fire on, replacing the declared cadence.
+
+| `…tasks.<name>.fixed-rate`
+| The period between successive starts, replacing the declared cadence.
+
+| `…tasks.<name>.fixed-delay`
+| The pause between a run ending and the next starting, replacing the declared cadence.
+
+| `…tasks.<name>.initial-delay`
+| The pause before the first run.
+
+| `…tasks.<name>.zone`
+| The zone a cron expression is evaluated in.
+
+| `…tasks.<name>.overrun-policy`
+| `skip` or `concurrent`.
+|===
+
+A configured value always wins over the declared one.
+
+The purge generated for an `@Expires` entity is a schedule like any other, so these keys apply to it too; it adds `retention`, `spent-retention`, `batch-size` and `max-batches`, described in xref:expires.adoc[Row retention with @Expires].
+
+=== The principal a run acts as
+
+A run is started by the clock, so there is no signed-in user. Each run acts as the principal named by `ultima-nexus.schedule.principal.name` and `…principal.roles`, bound into the security context for the run's duration and restored afterwards, so a task reaching an `@OwnedBy` entity owns what it files and reaches only the rows that principal owns.
+Unconfigured, the principal holds no role and owns nothing: the task reaches only what the ownership policy shares, and every other write to an owned entity is refused.
+See xref:processors:security.adoc#scheduled-tasks-and-ownership[Scheduled tasks and ownership].
+A configured cadence replaces the declared cadence wholesale rather than merging component by component, which keeps the result unambiguous: a name configured with a cron expression is cron-based even if it was declared with a fixed rate.
+Setting only `initial-delay`, `zone`, or `overrun-policy` leaves the declared cadence in place.
+
+[#run-follow]
+=== Following a run
+
+A sweep schedule finishes quickly by queueing batches that a worker runs later.
+The run-now answer therefore names the run (`run`) and, through a `RunFollower` bean, the work it queued (`follows`); the operator routes follow either by polling, see xref:admin-routes.adoc#run-progress[Following a run].
+
+== Cron expressions
+
+Expressions use the six-field form — second, minute, hour, day-of-month, month, day-of-week:
+
+[source]
+----
+0 0 2 * * *          # 02:00 every day
+*/15 * * * * *       # every 15 seconds
+0 30 9-17 * * MON-FRI  # half past every hour from 09:30 to 17:30, weekdays
+0 0 12 ? * WED       # noon every Wednesday
+0 0 0 L * *          # midnight on the last day of the month
+0 0 0 ? * 6#3        # midnight on the third Friday of the month
+----
+
+Day-of-week accepts `0`–`7` (both `0` and `7` being Sunday) or the three-letter English day names; month accepts `1`–`12` or the three-letter English month names.
+The special characters `*`, `?`, `-`, `/`, `,`, `L`, `W`, and `#` are supported, as are the macros `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, and `@hourly`.
+
+A malformed expression is reported when the schedule is registered, so it surfaces at startup rather than at the first due moment.
+
+The `ultima-nexus.schedule.tasks.<name>.*` keys are applied to every registration the auto-configured port accepts, whether the schedule is declared by a generated registrar or registered by hand. A `ScheduledTaskPort` bean of your own replaces the port and the configuration with it.
+
+[#running-on-more-than-one-instance]
+== Running on more than one instance
+
+A due moment is reached by every instance at once, so without coordination a schedule runs once _per instance_ rather than once.
+`ScheduleLockPort` is the seam that fixes this: the default backend asks it for the right to run each due schedule, and an instance that is refused records `NOT_OWNED` instead of repeating the work.
+
+Supplying a `ScheduleLockPort` bean is the whole change — the backend, the schedules, and the application code stay as they are:
+
+[source,java]
+----
+@Bean
+ScheduleLockPort scheduleLockPort(ClusterLocks locks) {
+
+    return definition -> locks.tryClaim(definition.name(), Duration.ofMinutes(5))
+        .map(claim -> (ScheduleLock) claim::release);
+}
+----
+
+Without such a bean every run belongs to the instance that reaches it, which is what a single-node application wants; nothing needs to be configured to get that.
+
+=== The ShedLock backend
+
+A ready backend is provided so you rarely write the bean above yourself. Put ShedLock and one of its providers on the classpath, declare a `LockProvider` bean against the store the application already runs — a database table, a cache key, whatever fits — and the framework contributes the `ScheduleLockPort` for you:
+
+[source,java]
+----
+@Bean
+LockProvider lockProvider(DataSource dataSource) {
+
+    return new JdbcTemplateLockProvider(dataSource);
+}
+----
+
+With a `LockProvider` present the schedule fires once across the cluster; with none present the application stays single-node, so nothing is pulled in until you choose a store. The safety lease is operator-tunable and the backend can be switched off without removing the provider:
+
+[source,properties]
+----
+ultima-nexus.schedule.lock.lock-at-most-for=10m
+ultima-nexus.schedule.lock.enabled=false
+----
+
+Supplying your own `ScheduleLockPort` bean replaces the ShedLock one, exactly as supplying your own `ScheduledTaskPort` replaces the Spring backend.
+
+A lock is taken for a bounded lease rather than held until released, so an instance that dies mid-run cannot wedge the schedule forever — the lease expires and the next due moment is claimable again.
+The lease should sit slightly above the worst-case execution time: too short and a second instance starts while the first is still working, too long and a crash costs a skipped run.
+
+`ScheduleLock` is `AutoCloseable` and released on the way out of every run, including a failing one.
+Releasing never throws: a backend failing to release has no bearing on whether the task succeeded, and surfacing it would mask the task's own outcome.
+
+An explicit `runNow` does not take the lock — see <<Overrun protection>> above for why.
+
+== What a schedule can drive
+
+A scheduled run arrives with no request, so it has no entity to act on.
+Only a business action that already runs without a target can therefore be scheduled:
+
+* a `static` action — a factory or a computation that needs no row, and
+* a bulk action (`@Action(bulk = true)`) — one that applies across the matching set.
+
+Scheduling an action that acts on a single entity is reported as a build error rather than accepted into a registration that could never run, and the message names the two shapes that do work.
+A bulk action additionally needs `@Queryable(filterable = true)` on the entity, because the filter is what selects the rows it mutates.
+
+[source,java]
+----
+@Action(bulk = true)
+@Schedule(name = "nightly-expiry", cron = "0 0 2 * * *", zone = "UTC")
+public StaleSession expire() {
+
+    return new StaleSession(id, token, true);
+}
+----
+
+The framework generates an `\{Entity}ScheduleRegistrar` that binds the action's use case to the scheduling port, so the clock drives exactly the use case a REST or messaging request would.
+A cron expression that could never fire is rejected while the project compiles.
+
+[#tenant-scoped-schedules]
+=== On a tenant-scoped entity
+
+A schedule fires with no tenant, and the store of a `@TenantScoped` entity refuses to run without one.
+The registrar of a tenant-scoped entity therefore runs the use case once for every tenant the application's `TenantDirectory` bean lists, one tenant after the other, with that tenant bound on the thread and in the logging context around its run and cleared after it.
+Each run reaches only its own tenant's rows; a tenant the directory does not list is not run at all.
+The directory is read on every firing, so a tenant the application adds is picked up by the next run.
+
+[source,java]
+----
+@Bean
+TenantDirectory tenantDirectory(final TenantRepository tenants) {
+
+    return tenants::findAllActiveIds;
+}
+----
+
+* *Failure isolation.* A tenant whose run fails is logged with the schedule and the tenant, and the next tenant still runs. Once every tenant had its run, the firing fails with each tenant's failure attached, so its run record says `FAILED` and names the tenants that failed.
+* *Metrics per tenant.* Each tenant's run is the observation `ultima.nexus.schedule.tenant`, tagged `schedule.name` and `tenant` (and `error` when it failed), which Micrometer turns into one timer per schedule and tenant.
+* *One claim per firing.* The cluster lock, the overrun policy and the run record apply to the firing as a whole: one instance runs every tenant of a firing.
+* *Refused at startup.* A tenant-scoped schedule without a `TenantDirectory` bean, or without the tenancy runtime (`ultima-nexus.tenancy.enabled`), stops the application from starting with a message naming the schedule, rather than registering a task that would fail on every firing.
+
+A schedule on an entity that is not tenant-scoped runs once, with no tenant.
+On a reactive entity the registrar hands the scheduler the publisher of the use case, and the per-tenant runner (`ReactiveTenantScheduledTasks`) subscribes it once for every listed tenant, one after the other, writing that tenant into the Reactor context of its run, so every statement of the run reaches that tenant's rows whichever thread executes it. The directory is read when the schedule fires, on a scheduler that may block; a tenant whose run fails is logged with the schedule and the tenant, the next tenant still runs, and the firing fails with every failure attached once the last tenant had its run. The same refusal at startup applies: without a `TenantDirectory` bean or the reactive tenancy runtime the application does not start. `example-spring-tenancy-reactive` shows it on `Notice`, and `NoticeExpiryTenantFT` proves the nightly expiry runs for the listed tenants and leaves an unlisted tenant's notices alone.
+See xref:processors:multi-tenancy.adoc[Multi-tenancy].
+
+Registering against the port by hand remains supported, and is the way to schedule work that is not expressed as a business action:
+
+[source,java]
+----
+scheduledTaskPort.register(
+    ScheduleDefinition.cron("nightly-expiry", "0 0 2 * * *", ZoneId.of("UTC"), Duration.ZERO),
+    () -> expiryUseCase.expireStale());
+----
+
+[#reactive-schedules]
+== Scheduling on the reactive stack
+
+A reactive entity's `@Schedule` is generated like a blocking one, except that the registrar hands the port the use case's publisher:
+
+[source,java]
+----
+scheduledTaskPort.registerReactive(
+    ScheduleDefinition.fixedDelay("token-purge", Duration.ofMinutes(5), Duration.ZERO),
+    () -> tokenUseCase.purgeExpired());
+----
+
+The task is a `Supplier<Flow.Publisher<?>>`: each firing asks it for a fresh publisher and subscribes with unbounded demand, discarding the values. Nothing blocks a thread for the duration of the run:
+
+* The run is recorded when the publisher terminates, so `lastRun`, `nextFireTime` and `OverrunPolicy` mean what they mean for a blocking task. A `SKIP` schedule is skipped while the previous publisher is still subscribed.
+* A publisher that never terminates cannot hold the overrun guard or the cluster lock forever. After `ultima-nexus.schedule.run-timeout` (ten minutes by default) its subscription is cancelled and the run is recorded as `FAILED`.
+* A publisher that fails, or a supplier that throws, is a `FAILED` run. The schedule keeps firing.
+* The cluster lock is claimed on the scheduler thread that fires the run, and released on a scheduler thread once the publisher has terminated. The release is never made on the thread that delivers the terminal signal, which can be an event loop, because the ShedLock providers call a store through blocking I/O.
+* `runNowAsync(name)` answers a stage instead of holding the caller. `runNow(name)` waits for the publisher, for at most the run timeout plus a few seconds; do not call it from an event-loop thread.
+* A configured `ultima-nexus.schedule.principal` is carried into the publisher through the Reactor context by the `ReactiveInboundPrincipalBinder` that the reactive security runtime contributes, so the run acts as that principal wherever its operators are scheduled.
+
+`starter-spring-reactive` brings `configuration-spring-schedule`, so the `ScheduledTaskPort`, the `ultima-nexus.schedule.*` keys and Spring's scheduling support are present without an `@EnableScheduling` in the application. Every key of the configuration section above applies to a publisher task as it does to a blocking one, and `ultima-nexus.schedule.enabled=false` or `…tasks.<name>.enabled=false` registers nothing while leaving the port in place, so the generated registrars still start.
+
+[cols="2,3"]
+|===
+| Property | Effect
+
+| `ultima-nexus.schedule.run-timeout`
+| The longest a publisher task may run before its subscription is cancelled and the run is recorded as failed. Defaults to `10m`.
+|===
+
+Spring Framework supports a reactive `@Scheduled` method since 6.1 and ShedLock has no reactive scheduler integration; its `LockProvider` is a blocking contract (checked 2026-10-23: the Spring `@Scheduled` Javadoc and the ShedLock README). That is why the lock is held across the publisher's lifetime and released off the signal thread, rather than wrapping the publisher in a lock the library cannot give.
+
+The `\{Entity}ScheduleRegistrar` of a reactive entity fires the action's reactive use case, so the schedule and a request run the same code. A scheduled action on an `@OwnedBy` entity is refused at build time: see xref:processors:reactive.adoc#reactive-actions[Business actions on the reactive stack].
+
+== Deleting expired rows
+
+The most common clock-driven work is not a business action at all but a retention rule: delete the tokens, attempts or states that are past their time.
+`@Expires` generates that purge, scheduled and cluster-locked through the machinery above, with a bounded batch delete; see xref:expires.adoc[Row retention with @Expires].
+
+== Listing and running schedules over HTTP
+
+The list of schedules with their last run and run-now are also available as opt-in, role-gated HTTP routes: see xref:admin-routes.adoc[Operator routes].
+
+== Non-goals
+
+A full job-orchestration product is deliberately out of scope.
+The contracts surface a schedule, its next fire time, its last result, and a way to run it now; they do not model job dependency graphs, historical run archives, or misfire-replay semantics.
+An application that needs persistent, misfire-aware scheduling should keep those semantics in a dedicated scheduler and drive it through the same port.

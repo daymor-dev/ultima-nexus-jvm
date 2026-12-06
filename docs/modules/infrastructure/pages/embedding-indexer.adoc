@@ -1,0 +1,340 @@
+= Embedding Indexer
+:description: Keeps the vectors of a collection in step with its rows: new, changed and missing rows are embedded in bounded batches on the job queue within the embedding quota, the vectors of deleted rows are removed, a text or model change re-embeds everything, and the status counts only live rows.
+:toc:
+:toclevels: 3
+
+The pgvector store holds vectors and the semantic-search endpoint ranks them, but something has to keep the vectors current: embed a row when it is created, again when its text changes, again for every row when the text format or the embedding model changes, and drop the vector of a row that is gone.
+The embedding indexer does that bookkeeping.
+You write the part that is yours: which rows exist, the version of each row's text, how the text is built and which metadata travels beside the vector.
+
+It is a *base capability*: it adds no entity, no table and no screen, and it contains no provider code.
+It is built on ports the framework already has: the reactive vector store and its catalog (xref:pgvector.adoc[Vector Search (pgvector)]), which embed through the governed embedding port, `AiQuotaGovernor`, the durable job queue (xref:application:background-jobs.adoc[Background jobs]), `ScheduledTaskPort` (xref:application:scheduling.adoc[Scheduling]) and the operator-route conventions (xref:application:admin-routes.adoc[Operator routes]).
+Its structure is the one of xref:ai-enrichment.adoc[Background AI Enrichment].
+
+NOTE: The indexer is on the reactive stack (Reactor, the R2DBC job queue and the R2DBC pgvector store).
+A blocking application (JPA, jOOQ, JDBC) has no `ReactiveJobQueuePort`; it keeps the vectors current with `VectorStorePort` and its own `JobHandler`, and its `VectorCatalogPort` offers the same paged listing and metadata reading the indexer uses.
+
+== What was checked
+
+[cols="2,3,1"]
+|===
+| Source | What it settles | Checked
+
+| LangChain indexing API (`langchain_core/indexing/api.py`) and its `full`/`incremental` cleanup modes
+| Change detection stores a mark of what each vector was made from beside it and compares it on every run; a run removes the vectors whose source is gone. The indexer stores `textVersion:rowVersion` and removes the vectors of rows the source no longer lists.
+| 2026-11-13
+
+| pgai Vectorizer (`docs/vectorizer/overview.md`) and Supabase automatic embeddings (`supabase.com/docs/guides/ai/automatic-embeddings`)
+| Embeddings are kept in step asynchronously by a worker over a durable queue, retried until they succeed, with a pending count as status. The indexer uses the framework's job queue and reports the pending rows.
+| 2026-11-13
+
+| Use The Index, Luke: "We need tell the database, where do I stop" (`use-the-index-luke.com/no-offset`)
+| A scan of a large table pages by key (`WHERE id > :last ORDER BY id LIMIT n`), never by `OFFSET`, so it neither skips nor repeats rows. Both the source and the catalog are read that way.
+| 2026-11-13
+
+| Provider request limits (OpenAI embeddings: 2,048 inputs and about 300,000 tokens per request, from secondary sources; Gemini embedding models: 2,048 to 8,192 input tokens, longer inputs truncated)
+| One batch is one request of at most 100 texts of at most 8,000 characters, inside every common provider's per-request limit; a text is cut by the indexer, not silently by the provider.
+| 2026-11-13
+|===
+
+== Declaring a collection
+
+An application declares one bean per embedded collection: an `EmbeddingSource<I>`, where `I` is the row or a projection of it.
+
+[source,java]
+----
+@Component
+public class NoteEmbeddings implements EmbeddingSource<NoteText> {
+
+    @Override
+    public EmbeddingDefinition definition() {
+
+        return EmbeddingDefinition.of("notes", 1)       // collection name, text version
+            .withBatchSize(20)                         // texts per embedding request
+            .withMaxTextChars(1000);
+    }
+
+    @Override
+    public Flow.Publisher<RowVersion> versions(@Nullable String after, int limit) { /* live rows with a text, by id, after `after` */ }
+
+    @Override
+    public Flow.Publisher<NoteText> rows(List<String> ids) { /* the rows that still exist */ }
+
+    @Override
+    public Flow.Publisher<String> existing(List<String> ids) { /* which ids are still live rows with a text */ }
+
+    @Override
+    public String idOf(NoteText row) { return row.id(); }
+
+    @Override
+    public String versionOf(NoteText row) { return row.version(); }
+
+    @Override
+    public String text(NoteText row) { return row.text(); }
+
+    @Override
+    public Map<String, String> metadata(NoteText row) { return Map.of("owner", row.owner()); }
+}
+----
+
+[cols="1,3"]
+|===
+| Member | Contract
+
+| `definition()`
+| `name` (`[A-Za-z0-9._-]{1,64}`: the collection key stored beside every vector, the schedule name and the route segment), `textVersion` (bump it when the way the text is built changes, and every row is embedded again), `batchSize` (texts per embedding request, default 50, at most 100), `maxBatchesPerRun` (default 5, at most 50), `maxTextChars` (default 2,000, at most 8,000), `pageSize` (rows per scan page, default 500, at most 1,000). A value outside its range fails the startup, never clamps.
+
+| `versions(after, limit)`
+| One page of the live rows that have a text, as `RowVersion(id, version)`, ordered by identifier and after `after` (keyset paging). The version is whatever changes when the text would: an update timestamp, a counter, or a hash of the inputs (the example uses `md5(text \|\| owner)` in SQL). A source that lists a row again on the next page fails the scan instead of looping.
+
+| `rows(ids)`
+| The rows among `ids` that still exist. The text is read when a batch runs, never copied into the job.
+
+| `existing(ids)`
+| Which of `ids` are still live rows with a text; the vectors of the others are removed.
+
+| `idOf`, `versionOf`, `text`
+| The identifier (`[A-Za-z0-9._:@-]{1,100}`, the vector's identifier, so the semantic search's `visible` loader receives it), the version, and the text that is embedded. The text is sent to the embedding provider: include only what may leave the system.
+
+| `metadata(row)`
+| Stored beside the vector, for example the `owner` a `SemanticCollection` scopes the ranking to. Keys `[A-Za-z][A-Za-z0-9_]{0,63}`, values at most 200 characters; the indexer's own keys (`indexCollection`, `indexVersion`, `indexedAt`) are refused.
+|===
+
+The declaration is a bean, not an annotation, for the same reason as the enrichment's: the text often joins several tables (a track's artist, album and tags) and lives in JPA, R2DBC or jOOQ, and a generated query would have to guess.
+
+== Switching a collection off at run time
+
+`EmbeddingSource.enabled()` (default `true`) is read at every sweep, every `index(name, ids)` call and every batch run.
+Return `false` from a feature flag, a plan check or a maintenance window and the collection pauses without removing the source: a sweep, the scheduled one and the run-now route alike, answers reason `PAUSED` with zero batches, items and removals and no `resumeAt`; `index` answers `PAUSED` and queues nothing; a batch queued earlier ends without an embedding request and its rows stay pending; the stored vectors stay as they are.
+When `enabled()` is `true` again the next sweep carries on from what the vector store says.
+`GET /api/admin/embeddings` shows `"enabled": false` for a paused collection, and the `ultima.nexus.ai.embedding.sweeps` counter counts the reason `PAUSED`.
+It is independent of the quota: a quota spent is `QUOTA_EXHAUSTED` with a `resumeAt`, a switched-off collection is `PAUSED`, so an application no longer needs to replace the `EmbeddingBudget` to stop the indexing.
+The indexer runs on the reactive job queue and the reactive vector store in servlet and reactive applications alike, so the hook and the routes behave the same in both.
+
+== How it works
+
+[source]
+----
+sweep(name):
+  source.enabled() is false                            -> stop, report PAUSED (nothing read, queued, embedded or removed)
+  for each page of stored ids of the collection        -> existing(page): delete the vectors of the others
+  allowance = quota status of the embedding model      -> batches = min(maxBatchesPerRun, requests left - reserve)
+  none left?                                           -> stop, report QUOTA_EXHAUSTED with resumeAt
+  for each page of versions(after, pageSize)           -> catalog.metadata(tenant, page ids): missing, stale, current, foreign
+      until batches * batchSize pending rows are found
+  for each batch of batchSize ids                      -> enqueue job (kind ai.embedding, key name, dedupe name:version:hash(ids))
+
+job(name, textVersion, ids):
+  textVersion is not the current one                   -> done (a newer sweep queues the rows again)
+  source.enabled() is false                            -> done, rows stay pending (counted as outcome paused)
+  rows = rows(ids); stored = catalog.metadata(tenant, ids)
+                                                       -> keep the rows still missing or stale, with a text
+  store.add(documents)                                 -> ONE embedding request through the governed port, one transaction
+----
+
+* *A vector is current* when its metadata holds this collection and `indexVersion` equals `textVersion:rowVersion`.
+  A changed row, a new text version and a vector stored before the indexer managed the collection are all *stale*; a row without a vector is *missing*.
+* *Model change.* The pgvector table is keyed by model, tenant and id, and the catalog reads only the rows of the configured model.
+  When `ultima-nexus.ai.pgvector.embedding-model` changes, every row shows as missing and is embedded again under the new model; the old model's vectors are never read or compared, and stay in the table until the operator drops them (`DELETE FROM <table> WHERE model = '<old>'`), which keeps a rollback to the old model instant.
+* *Restart safety.* Progress is the vector store itself, not a cursor.
+  A job is re-read at run time, so a batch that runs twice, late or after a restart embeds only the rows still not current, with their newest text, and skips a row deleted meanwhile.
+  A row changed while its batch ran is stale again at the next sweep.
+* *Shared store.* Several collections may share one pgvector table; each only ever lists, compares and removes vectors under its own collection key.
+  An identifier that already holds another collection's vector is never overwritten; the status counts it under `conflicts`.
+  Give the rows of different collections distinct identifiers (UUIDs, or a prefix in `idOf`).
+* *On demand.* `EmbeddingIndexer.index(name, ids)` queues given rows right away, for example from the listener of a creation event, instead of waiting for the next sweep; it is bounded by `batchSize * maxBatchesPerRun` ids and refuses an identifier outside its pattern.
+
+[[tenants]]
+== Tenant-scoped collections
+
+A batch is a background job, so it runs under the tenant it was queued under (see xref:application:background-jobs.adoc#tenant[Under which tenant a handler runs]).
+A collection whose rows each belong to a tenant declares it with `withTenantScope()`:
+
+[source,java]
+----
+EmbeddingDefinition.of("notes", 1).withTenantScope();
+----
+
+Such a collection is swept, scanned and indexed only under a tenant, and never decides anything about another tenant's vectors:
+
+* every vector it stores is stored under the tenant it was made under (the store identifies a vector by its tenant and its id, see xref:pgvector.adoc#_tenants[Tenants]), and a xref:semantic-search.adoc#_tenant_scoped_collections[tenant-scoped semantic-search collection] ranks inside the caller's tenant only;
+* a scan, a status and a batch read only that tenant's vectors, and a sweep removes only that tenant's vectors whose rows are gone, never a vector of another tenant's row it cannot see;
+* two tenants may use the same row identifier: each has its own vector, neither is a conflict, and neither is replaced by the other's;
+* without a tenant a sweep, a status or an enqueue signals `TenantRequiredException`, and a batch queued with no tenant is given up without being run.
+
+The scheduled sweep runs once for every tenant the application's `TenantDirectory` bean lists, each with that tenant carried; a tenant-scoped collection without a `TenantDirectory` refuses to start. A collection that is not tenant-scoped is swept once, with no tenant, and its vectors carry no tenant.
+
+== Quota
+
+The vector store embeds through the embedding port the pgvector configuration chose, which the quota governor wraps when `ultima-nexus.ai.quota.enabled=true`, so every batch is admitted and settled as one embedding request.
+On top of it:
+
+. *Before enqueuing*, the sweep reads the governor's embedding model status.
+  It allows no more batches than the requests left minus `ultima-nexus.ai.embedding-indexer.reserve-requests` (default 10, kept for the search queries users type), and stops when none is left, reporting `resumeAt` (the end of a spacing block, or the daily reset).
+  Removing the vectors of deleted rows costs no request and still happens.
+* *During a job*, a `QuotaExhausted` becomes a `JobRetryAtException(resumeAt)`, and a provider's `429` with `Retry-After` a retry after that delay: the batch runs again when the quota opens, and the rows embedded by the batches before it stay current.
+  A batch whose attempts are spent is `FAILED`; its rows are still pending in the store, so the next sweep queues them again (the dedupe scope is `WHILE_ACTIVE`).
+* *No model.* An `AiUnavailable` (no provider configured) ends the batch without error; its rows stay pending and are counted, and a warning names how many.
+
+Without the quota configuration the indexer still works; only `maxBatchesPerRun` bounds a sweep.
+
+== Status, counting only live rows
+
+`EmbeddingIndexer.status(name)` and `GET /api/admin/embeddings/\{name}` answer `IndexStatus(source, rows, current, pending, conflicts)`.
+The counts come from a scan of the rows the source lists, joined page by page with the stored versions, never from the vector store alone: a vector whose row is gone is not counted, and a row is counted once.
+The scan reads one page at a time, calls no model, and costs one read of the rows and one of the stored metadata per page.
+
+== What a scheduled sweep reports
+
+The schedule `ai-embedding-sweep:<name>` reports what each run did in the `detail` of the schedule routes (`POST /api/admin/schedules/\{name}/run` and `lastRun` of the listing): `COMPLETED` with `batches`, `queued` and `removed` (a run that only removed the vectors of deleted rows is `COMPLETED`, not nothing), `NOTHING_PENDING` when every live row has a current vector, `PAUSED` for a collection switched off (nothing read, queued or removed), and `QUOTA_EXHAUSTED` with `resumeAt`.
+A tenant-scoped collection reports the sum over its tenants. See xref:application:scheduling.adoc#run-detail[What a run did].
+
+== The operator routes
+
+[source]
+----
+GET  /api/admin/embeddings              -> 200 {"collections": [{"name": "notes", "textVersion": 1, "batchSize": 20, ...}]}
+GET  /api/admin/embeddings/{name}       -> 200 {"source": "notes", "rows": 120, "current": 118, "pending": 2, "conflicts": 0}
+POST /api/admin/embeddings/{name}/run   -> 200 {"name": "notes", "reason": "QUEUED", "batches": 1, "items": 2, "removed": 0, "resumeAt": null,
+                                                "run": {"id": "MXxFTUJFRERJTkd8bm90ZXN8...", "kind": "EMBEDDING", "name": "notes"}}
+POST /api/admin/embeddings/{name}/reprocess {"ids": ["42"]}
+                                        -> 200 {"reason": "QUEUED", "batches": 1, "queued": 1, "skipped": 0, "deferred": 0, "nextAfter": null, "resumeAt": null,
+                                                "run": {"id": "...", "kind": "EMBEDDING", "name": "notes"}}
+GET  /api/admin/embeddings/{name}/runs/{id}
+                                        -> 200 {"run": {"id": "...", "kind": "EMBEDDING", "name": "notes"}, "state": "RUNNING",
+                                                "messageKey": "ultima-nexus.run.state.running",
+                                                "batches": {"planned": 4, "done": 1, "failed": 0}, "rows": {"planned": 80, "done": 20, "failed": 0},
+                                                "timing": {"startedAt": "2026-11-18T10:00:00Z", "finishedAt": null, "elapsedMillis": 8200}, "detail": null}
+----
+
+The routes exist on the servlet stack (`ServletEmbeddingAdminController`, answered as `CompletionStage`, the thread-local tenant carried into the work) and on the reactive stack (`EmbeddingAdminController`) with the same rules and answers.
+
+* *Closed by default*, like every operator route: the group exists only when `ultima-nexus.ai.embedding-indexer.admin.role` names the role; a blank role fails the startup. The path follows `ultima-nexus.admin.path`.
+* The decision is made from the authenticated caller alone (`401` without a caller, `403` without the authority), before the name is looked at and before anything is read or queued.
+* The name is matched against `[A-Za-z0-9._-]{1,64}` and the declared collections (`404 {"code": "collection-not-found"}` otherwise).
+* Run-now is the same bounded sweep as the schedule: same allowance, same limits, same dedupe; calling it twice queues the same batches once.
+* Reprocess is the explicit redo of rows whatever their vector says (see <<reprocess>>): `400 {"code": "invalid-reprocess"}` for a body that names no rows, names both ids and `all`, or cannot be queued (an invalid id, too many ids), `404` for an unknown collection.
+  It spends embedding requests, so it is the operator's alone and the decision is made before the body is read.
+* Answers carry fixed reasons and counts, never a text, a vector or an exception message; a failure is `500 {"code": "run-failed"}` with the cause in the server log.
+
+[[progress]]
+== Following a run
+
+Run now, the enqueue-style start routes and reprocess queue batches that a worker embeds later, so their answer is only the start.
+Each of them names the run in `run`; the client follows it with `GET /api/admin/embeddings/\{name}/runs/\{id}` until `state` is `DONE`, `FAILED` or `NOT_NEEDED` (`QUEUED` and `RUNNING` are not terminal).
+The multiplatform client is `KmpRunProgress`, the typed Java one `RunProgressClient` (`read`, and `await` with a bounded wait); `EmbeddingReprocessClient` answers `EmbeddingReprocessStarted`, the result with its `run`.
+
+* *Derived, not stored.* The identifier is a URL-safe handle (collection, start of the run, batches queued).
+  The batches of the run are the collection's jobs of the queue enqueued since that start, so progress is read from the job store itself (JDBC and R2DBC alike), from any instance and after a restart, and no table was added.
+  `EmbeddingIndexer.progress(RunHandle)` is the same read for an application.
+* *States.* `QUEUED` while no batch has started; `RUNNING` once one runs, waits for a retry or finished and others remain; `DONE` when every batch succeeded; `FAILED` when every batch ended and at least one was given up or withdrawn (`failed` counts them and their rows); `NOT_NEEDED` when the run queued nothing of its own (nothing pending, the quota left no room, the collection is switched off, or every batch was already queued by an earlier run).
+  `finishedAt` is the last batch's finish time and `elapsedMillis` runs to the read while the run goes on.
+* *Rows* are the identifiers in the batch payloads; a payload that cannot be read counts none.
+* *Bounded.* The identifier is accepted for `ultima-nexus.admin.run-retention` after the start (24 hours by default, at most 7 days) and follows at most 1000 batches; text that is not an identifier is `400 {"code": "invalid-run-id"}`, another collection's identifier, an identifier of another kind of work or an expired one is `404 {"code": "run-not-found"}`, so a caller learns nothing about runs it did not start.
+* *Tenants.* The read goes through the job queue under the caller's tenant, so a tenant-scoped collection is followed only under a tenant and never shows another tenant's batches; the identifier carries no tenant.
+* *Roles.* The route is the collection routes' own: the same role, `401` and `403`.
+* *Schedules.* The sweep schedule `ai-embedding-sweep:<name>` finishes as soon as it has queued its batches; its run-now answer and the schedule listing carry `follows`, the reference of the run of those batches (`EmbeddingSweepFollower`, a `RunFollower` bean), which is followed through this route.
+
+`IndexProgressTest`, `EmbeddingRunRoutesTest`, `EmbeddingSweepFollowerTest` and `DslJsonEmbeddingViewsTest` prove it.
+
+[[reprocess]]
+== Embedding rows again
+
+The sweep embeds only rows whose vector is missing or stale, so a row with a current vector is never embedded again by it.
+`reprocess` is the explicit, authorised way to make the vector of chosen rows again (for example after the provider fixed an embedding fault that the model name did not reveal).
+
+[source,java]
+----
+Flow.Publisher<EmbeddingReprocessResult> now = reprocess.reprocess("notes", EmbeddingReprocessRequest.ofIds(List.of("42")));
+
+Flow.Publisher<EmbeddingReprocessResult> page = reprocess.reprocess("notes", EmbeddingReprocessRequest.all(null));
+----
+
+`ReactiveEmbeddingReprocessPort` (bean `EngineEmbeddingReprocess`) is the application's port, `EmbeddingIndexer.reprocess` the indexer's.
+
+* *The vector is ignored.* The queued batch (payload `textVersion` + `f`) embeds its rows whatever the stored vector says, through the same governed vector store, and the new vector replaces the old one.
+  Needs nothing from the source beyond what the sweep needs: named rows are read with `rows(ids)` and "all rows" are listed with `versions(after, limit)`.
+  There is no "reverted" mark on a vector, so nothing to include.
+* *Cost-aware and paused.* The answer says what was queued before anything is embedded: `batches` (one embedding request each), `queued` rows, `skipped` (named rows the collection does not have), `deferred` (rows the quota had no room for, never queued) and `resumeAt`.
+  A collection whose `enabled()` is `false` answers `PAUSED` and reads and queues nothing; the embedding allowance applies as for a sweep (`QUOTA_EXHAUSTED` when none is left).
+* *Bounded.* At most `batchSize * maxBatchesPerRun` rows per request; "all rows" is one page of that size after `after`, and `nextAfter` is the cursor of the next page (`null` at the end; with deferred rows it stops before them).
+* *Idempotent.* A forced batch has its own dedupe key (`name:textVersion` + `f` + hash of the ids): repeating the request while its batch waits queues nothing new, and it never collides with the sweep's batch of the same rows.
+* *Tenants.* A tenant-scoped collection is reprocessed only under a tenant, like a sweep.
+
+The route is `POST /api/admin/embeddings/\{name}/reprocess` (body `{"ids": [...]}` or `{"all": true, "after": "..."}`), the typed Java client `EmbeddingReprocessClient`, the multiplatform one `KmpReprocessAdmin.reprocessEmbedding`.
+`ultima.nexus.ai.embedding.reprocesses` counts the requests by reason.
+`IndexReprocessTest`, `EmbeddingReprocessRouteTest` and `ServletEmbeddingAdminControllerTest` prove it.
+
+== Failure and retry
+
+[cols="1,3"]
+|===
+| Failure | Result
+
+| `QuotaExhausted`, a `429` with `Retry-After`
+| Retried at the instant the quota opens or the provider named.
+
+| Another provider or store error
+| A failed attempt, retried with the job's backoff (default 3 attempts, 5 minutes doubling, at most 1 hour).
+
+| `AiUnavailable`
+| The batch ends; its rows stay pending until a model is configured.
+
+| An identifier, a version or metadata outside the contract, an unknown collection, a payload no sweep wrote
+| `NonRetryableJobException`, nothing is sent.
+|===
+
+== Privacy and bounded work
+
+* The text is the only thing sent to the embedding provider, cut to `maxTextChars`; the job payload holds the text version and identifiers only, never a text.
+* Texts, vectors and metadata values are never logged, counted or returned by a route.
+* Every read is bounded: a scan page (`pageSize`, at most 1,000), a catalog read (at most 1,000 ids, `VectorCatalogPort.MAX_PAGE`), a batch (`batchSize`, at most 100), a sweep (`maxBatchesPerRun`, at most 50, and the quota allowance), an on-demand request (`batchSize * maxBatchesPerRun` ids).
+* One batch of a collection runs at a time (the job key is the collection name); collections run side by side.
+
+== Observability
+
+Each batch is one `ultima.nexus.job` observation of the job queue.
+With Micrometer, the counters `ultima.nexus.ai.embedding.rows` tagged `source` and `outcome` (`embedded`, `removed`, `unavailable`, `paused`) and `ultima.nexus.ai.embedding.sweeps` tagged `source` and `reason` are added.
+
+== Wiring and configuration
+
+Add `configuration-spring-ai-embedding-indexer` next to the R2DBC pgvector store (`configuration-spring-ai-pgvector`, which `configuration-spring-ai-semantic-search` brings, with `ultima-nexus.ai.pgvector.enabled=true`) and the R2DBC job queue (in `starter-spring-reactive`), declare an `EmbeddingSource` bean, and switch it on:
+
+[source,properties]
+----
+ultima-nexus.ai.embedding-indexer.enabled=true
+ultima-nexus.ai.embedding-indexer.reserve-requests=10
+ultima-nexus.ai.embedding-indexer.deadline=5m
+ultima-nexus.ai.embedding-indexer.retry.max-attempts=3
+ultima-nexus.ai.embedding-indexer.retry.delay=5m
+ultima-nexus.ai.embedding-indexer.retry.max-delay=1h
+ultima-nexus.ai.embedding-indexer.sweep.interval=10m
+ultima-nexus.ai.embedding-indexer.sweep.initial-delay=1m
+ultima-nexus.ai.embedding-indexer.admin.role=ADMIN
+----
+
+[cols="2,1,3"]
+|===
+| Property | Default | Effect
+
+| `enabled` | `false` | Wires the indexer, the batch handler and the sweep schedules. Needs an `EmbeddingSource` and the reactive vector store and catalog; without any of them nothing is wired. Its batch handler is what opens the R2DBC job queue, so an application with no job handler of its own gets the queue too.
+| `reserve-requests` | `10` | Embedding requests a sweep leaves for search queries, read from the governor.
+| `deadline`, `retry.*` | `5m`, `3`, `5m`, `1h` | The batch job's attempt deadline and retry schedule.
+| `sweep.interval`, `sweep.initial-delay` | `10m`, `1m` | The fixed-delay schedule `ai-embedding-sweep:<name>` of each collection, registered when a `ScheduledTaskPort` exists; the `ultima-nexus.schedule.tasks.<name>.*` keys retune or disable it.
+| `admin.role` | unset | The role of the operator routes. Unset means they do not exist; blank fails the startup.
+|===
+
+Supplying your own `EmbeddingBudget`, `EmbeddingIndexer` or `EmbeddingJobHandler` bean replaces the framework's.
+
+== Test strategy and example
+
+The engine is proved with in-memory fakes (`IndexSweepTest`, `IndexRunTest`, `IndexGuardTest`, `QuotaEmbeddingBudgetTest`): batching and identifier-only payloads, the same rows swept twice, new, changed and deleted rows, a text version and a model change, the quota stop, a switched-off source (`PAUSED` sweep, requested index and queued batch) and a quota refusal mid-run that resumes, a batch run twice, a row deleted after it was queued, no model, a provider's `Retry-After`, another collection's vector left alone, reserved metadata refused, cut and blank texts, malformed payloads, and paging across pages.
+`EmbeddingIndexerIT` runs the same against PostgreSQL with pgvector, a table read with SQL and the R2DBC store and catalog.
+
+`example-spring-semantic-search-reactive` declares `NoteEmbeddings` over the generated `note` table with a fake keyword embedding model; the semantic search ranks the notes it keeps embedded.
+`NoteIndexingFT` proves through the routes and the real job queue: `401`, `403` and `404`, new notes embedded in the background and found by meaning, a changed note embedded again and a deleted note's vector removed while the counts follow only live notes, and a quota spent mid-run that resumes by itself when it opens.
+
+== What stays in the application
+
+Which rows exist and their version, the text and its format version, the metadata a search is scoped by, and what may be sent to the provider.
+The indexer contains none of it.

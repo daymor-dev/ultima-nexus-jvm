@@ -1,0 +1,7 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_playlist id uuid not null, name varchar not null, plays integer not null, archived boolean not null, PRIMARY KEY (id)
+002 create_login_attempt id uuid not null, address varchar not null, attempted_at timestamptz not null, PRIMARY KEY (id), INDEX idx_login_attempt_attempted_at (attempted_at)
+003 create_refresh_token id uuid not null, hash varchar not null, expires_at timestamptz not null, consumed_at timestamptz, session_id uuid not null, PRIMARY KEY (id), INDEX idx_refresh_token_expires_at (expires_at), INDEX idx_refresh_token_consumed_at (consumed_at), INDEX idx_refresh_token_session_id (session_id)
+004 create_sign_in_session id uuid not null, subject varchar not null, created_at timestamptz not null, PRIMARY KEY (id), INDEX idx_sign_in_session_created_at (created_at)
+005 add_foreign_keys fk_refresh_token_session_id FOREIGN KEY (session_id) REFERENCES sign_in_session (id) ON DELETE RESTRICT

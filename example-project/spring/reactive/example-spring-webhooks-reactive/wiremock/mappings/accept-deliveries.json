@@ -1,0 +1,9 @@
+{
+  "request": {
+    "urlPath": "/hooks",
+    "method": "POST"
+  },
+  "response": {
+    "status": 204
+  }
+}

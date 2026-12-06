@@ -1,0 +1,327 @@
+= Data Privacy (`@PersonalData`)
+:description: Subject access and erasure from one annotation. Marking which fields are personal data generates the endpoints that answer a person's request to see what you hold about them and to have it removed — across every entity that reaches them.
+:toc:
+:toclevels: 3
+
+Two requests arrive at almost every application that stores information about people: "show me everything you hold about me," and "delete it." Answering either by hand means knowing every table a person's data reaches — the one thing that is easy to get wrong and impossible to notice when you do, because a missed table produces no error, just an incomplete answer.
+
+`@PersonalData` makes the entity model itself the answer. You mark which entity represents the person and which fields hold their data; the framework resolves the rest of the graph at compile time and generates the endpoints that answer both requests.
+
+== One annotation, two rights
+
+Mark the entity representing the person as the *data subject*, and mark the fields that hold personal data:
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+@PersonalData(subject = true)
+public record Customer(
+    @Nullable UUID id,
+    @PersonalData(anonymizedAs = "REDACTED") String name,
+    @PersonalData(anonymizedAs = "redacted@example.invalid") String email,
+    @PersonalData @Nullable String phone) {}
+----
+
+This generates two endpoints:
+
+[cols="1,3"]
+|===
+| Endpoint | Answers
+
+| `GET /privacy/subjects/\{id}/export`
+| Everything the application holds about the subject, across every entity that reaches them.
+
+| `POST /privacy/subjects/\{id}/erase`
+| Removes the subject's personal data, honouring any retention obligation.
+|===
+
+Exactly one entity in an application may be the subject. A privacy request names a person, not a row of some particular table, so a second `subject = true` is a compile error rather than an ambiguity resolved at runtime.
+
+== The graph is resolved, not configured
+
+An entity does not have to be the subject to hold data about them. An order holds a delivery address; a support ticket holds the text a person wrote. Mark those fields and nothing else:
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+public record Order(
+    @Nullable UUID id,
+    String reference,
+    BigDecimal total,
+    @PersonalData @Nullable String deliveryAddress,
+    @Relationship(type = RelationshipType.MANY_TO_ONE) @Nullable Customer customer) {}
+----
+
+At compile time the framework walks outward from the subject and finds every entity that can reach them, recording how many hops away each one sits. Both rights then span the whole graph: the export reads each entity, and the erasure clears each one — furthest first, so a row is always cleared before the row it references.
+
+Note what the order does *not* declare. It names no path to the subject, no ordering, and nothing about privacy beyond which of its own fields are personal. The relationship it already has is the path.
+
+=== An unreachable entity fails the build
+
+If an entity declares `@PersonalData` fields but holds no reference that reaches the subject, compilation fails and names the entity.
+
+That is deliberate. An entity missing from the graph is data an export omits and an erasure leaves in place — a gap that produces no error, no failing test, and no symptom until someone asks. A compile error is the only point at which it is cheap to notice.
+
+The same applies in reverse: declaring `@PersonalData` fields with no `subject = true` entity anywhere fails too, because there is no person for those fields to be about.
+
+== What an erasure does
+
+The strategy is chosen per request, not declared on the entity — the same application legitimately erases different subjects differently:
+
+[source,json]
+----
+POST /privacy/subjects/019f94e3-.../erase
+{ "strategy": "ANONYMIZE" }
+----
+
+[cols="1,3"]
+|===
+| Strategy | Effect
+
+| `ANONYMIZE`
+| Overwrites each personal field with its declared replacement, or clears it to `null` when none is given. The rows stay, so records that reference them stay countable.
+
+| `HARD_DELETE`
+| Removes the subject's rows outright.
+
+| `CRYPTO_SHRED`
+| Destroys the subject's encryption key. Fields stored under it become permanently unreadable while the rows remain.
+|===
+
+`ANONYMIZE` is the default and usually the right one: a customer with invoices under a tax-retention obligation cannot have their order rows deleted, but the person behind them can still be made unidentifiable. `HARD_DELETE` fits a subject who never transacted — a lead, an abandoned signup — where nothing references the rows.
+
+=== Anonymize, not soft-delete
+
+Soft-deleting a subject is not erasure. The row is still there and an administrator can still read it; the data has been hidden, not removed. `ANONYMIZE` overwrites the values in place, so what is gone is gone even for someone with full database access.
+
+=== Crypto-shredding
+
+Mark a field `encrypted` and it is stored under a key belonging to that subject alone:
+
+[source,java]
+----
+@PersonalData(encrypted = true) String nationalId
+----
+
+A `CRYPTO_SHRED` erasure destroys that key. The ciphertext remains in the row and in every backup taken before the erasure, and none of it is readable again. That last part is why the strategy exists: a backup written last month cannot be reached by an `UPDATE`, but it can be made meaningless.
+
+== Retention obligations
+
+Not all data can lawfully be erased on request. Tax rules require invoices to be kept for years; a litigation hold freezes records until a case closes. Declare a `LegalHoldPort` bean and the erasure consults it:
+
+[source,java]
+----
+@Component
+public class TaxRetentionHolds implements LegalHoldPort {
+
+    @Override
+    public List<LegalHold> holdsFor(SubjectRef subject) {
+
+        return List.of(LegalHold.until("Invoice", "statutory tax retention", taxRetentionEnd()));
+    }
+}
+----
+
+An erasure covered by a hold still runs for everything the hold does not cover, and answers `409 Conflict` naming each retained entity and the stated reason. Reporting it as success would tell the requester their data is gone when some of it lawfully is not — the one outcome worse than refusing.
+
+A hold must state *why* the retention is lawful; a blank reason is rejected when the hold is constructed. "We kept it" is not an answer a regulator accepts, so it is not one the framework lets you give.
+
+== Who may ask
+
+The two routes act on a person's whole data, so they refuse by default. Before anything is read or changed the generated controller asks a `SubjectAccessPolicy`, and the framework's default admits exactly two kinds of caller:
+
+* the *subject themself*: the caller's principal identifier equals the `\{id}` in the path;
+* a caller holding a role the subject entity names.
+
+Everyone else is refused: a caller who is not signed in is answered `401`, and a signed-in caller who is neither the subject nor holds an admitted role is answered `403`. The refusal reveals neither the subject nor the roles that would have admitted the caller. An application with no security context at all answers `401` to every request rather than serving the data to all.
+
+Name the roles on the subject entity. The default is none, so only the subject can reach their own data until you say who acts for others:
+
+[source,java]
+----
+@PersonalData(subject = true, accessRoles = {"ADMIN", "DPO"})
+public record Customer( /* ... */ ) {}
+----
+
+This follows the OWASP API Security Top 10 guidance on broken object-level authorization (API1): the object identifier in the path is never trusted on its own, and every request is checked against the caller. It is also what Article 12(6) GDPR asks of a controller answering a request: be satisfied the requester is the person concerned, or someone entitled to act for them.
+
+A rule that is not "the subject, or one of these roles" (a guardian, a support desk scoped to one tenant) is a bean of your own; it replaces the default and receives the same roles:
+
+[source,java]
+----
+@Bean
+SubjectAccessPolicy guardianPolicy(Guardians guardians) {
+
+    return (subject, roles) -> guardians.mayActFor(subject) ? SubjectAccess.ALLOWED : SubjectAccess.FORBIDDEN;
+}
+----
+
+On the reactive stack the decision is taken inside the reactive chain, where the signed-in principal lives, and a refused request never reaches the port.
+
+=== Every caller of the port is held to it
+
+The generated controller is only one caller of the subject-data port. A privacy page, a GraphQL resolver, a gRPC service, a message listener or a job all reach the same data in-process, so the rule is enforced at the port itself and not only at the route. The `SubjectDataPort` (and `ReactiveSubjectDataPort`) you inject is an authorizing wrapper: it asks the same `SubjectAccessPolicy`, with the roles the subject entity names, before it reads or erases anything, and refuses with the same `SubjectAuthenticationRequiredException` and `SubjectAccessDeniedException` that the web layer renders as `401` and `403`. Every transport therefore answers a stranger the same way, and a new transport cannot be the one that forgot the check.
+
+[source,java]
+----
+@Component
+class CustomerPrivacyAccessor implements FrontendPrivacyAccessor {
+
+    private final SubjectDataPort port;
+
+    // The injected port refuses a stranger; this class has no check of its own to forget.
+    CustomerPrivacyAccessor(SubjectDataPort port) { this.port = port; }
+
+    @Override
+    public List<SubjectRowView> findSubjectData(String subjectId) {
+
+        return port.export(SubjectRef.of("Customer", subjectId)).records().stream().map(this::toRow).toList();
+    }
+}
+----
+
+A job with no signed-in user (a retention sweep, a migration) cannot pass a policy that asks who is calling. It injects the undisclosed port by name, which is a visible, reviewable decision in the code that makes it:
+
+[source,java]
+----
+CustomerRetentionJob(@Qualifier(PrivacyPortBeans.RAW_SUBJECT_DATA_PORT) SubjectDataPort port) { /* ... */ }
+----
+
+The reactive peer is `PrivacyPortBeans.RAW_REACTIVE_SUBJECT_DATA_PORT`. The raw port also skips field-restriction disclosure, so use it only where no person receives the result.
+
+== Taking part in an erasure
+
+Declare beans implementing `SubjectErasureListener` (`ReactiveSubjectErasureListener` on the reactive stack) to take part:
+
+[source,java]
+----
+@Component
+class LastAdminGuard implements SubjectErasureListener {
+
+    @Override
+    public void beforeErase(SubjectRef subject, ErasureStrategy strategy) {
+
+        if (admins.isLastAdmin(subject.subjectId())) {
+
+            throw new DomainInvariantException("The last administrator cannot be erased");
+        }
+    }
+
+    @Override
+    public void afterErase(SubjectRef subject, ErasureStrategy strategy, ErasureReport report) {
+
+        sessions.forgetAllOf(subject.subjectId());
+    }
+}
+----
+
+`beforeErase` runs before any row is touched, so throwing leaves nothing changed and the exception reaches the caller with its usual status. `afterErase` runs once the rows, the audit trail and the key are done and receives the report.
+
+Both run *inside the erasure's transaction*, and that transaction *joins the caller's*. An application that erases the subject inside its own transaction, with the data it owns and the tokens it keeps alongside, commits or rolls back as one; a hook that fails rolls the whole erasure back instead of leaving the data gone and the follow-up undone. On the reactive stack the erasure runs in the application's `TransactionalOperator` with the same join semantics. Several listeners are consulted in bean order.
+
+== A table that references the subject by a plain identifier
+
+Some tables hold only the subject's identifier: a session or refresh-token table keyed by an account `UUID`, a row written by another service. There is no relationship to declare, and the reference scan would fail the build for its personal fields. Mark the column instead:
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+public record RefreshToken(
+    @Nullable UUID id, @SubjectId @Indexed UUID accountId, @PersonalData(anonymizedAs = "unknown") String deviceName) {}
+----
+
+The entity then joins the subject's graph one hop away: the export reads the rows whose column equals the subject's identifier and the erasure clears them. The column must be of the subject's identifier type and the entity must declare at least one `@PersonalData` field, or the build fails and says why. Index the column: both rights look rows up by it.
+
+== The export
+
+The export is JSON, which satisfies both the right of access and the right to data portability — the latter requires a structured, machine-readable format:
+
+[source,json]
+----
+{
+  "subject": { "subjectType": "Customer", "subjectId": "019f94e3-..." },
+  "generatedAt": "2026-08-01T07:12:46Z",
+  "records": [
+    {
+      "entityType": "Customer",
+      "entityId": "019f94e3-...",
+      "values": { "name": "Ada Lovelace", "email": "ada@example.com" }
+    },
+    {
+      "entityType": "Order",
+      "entityId": "019f94e5-...",
+      "values": { "deliveryAddress": "12 Rue de la Paix" }
+    }
+  ]
+}
+----
+
+An unknown subject returns an empty export rather than `404`. "We hold nothing about this person" is a valid — and often correct — answer to an access request.
+
+Field values are recorded as a plain name-to-value map rather than a serialized entity, so an export stays readable after the entity class changes, and every persistence backend produces the same shape.
+
+=== Field restrictions still apply
+
+When the application restricts fields with `@RestrictedField`, the export honours the caller's restrictions. An export that bypassed them would be a way to read around every restriction in the application, so the disclosing behaviour is the default and the unfiltered port is not what an ordinary injection resolves to.
+
+== Reactive and blocking
+
+Both stacks are supported, and a subject is erased identically on either. The reactive peer drives reactive contributions through reactive operators rather than wrapping blocking work, so no step of an erasure occupies the event loop.
+
+The erasure runs entities one after another rather than concurrently. That is a correctness constraint, not a performance choice: a row must be cleared before the row it references, and running the graph in parallel would violate exactly the ordering that keeps a hard delete from failing on its constraints.
+
+== The typed client
+
+An entity marked as the data subject also gains two methods on its generated typed client, so a separate service or a multi-repo frontend answers a privacy request the same way the application does:
+
+[source,java]
+----
+SubjectExport export = customerClient.exportSubject(subjectId);
+
+ErasureReport report = customerClient.eraseSubject(subjectId, new ErasureRequest(ErasureStrategy.ANONYMIZE));
+----
+
+Only the subject entity gets them, because that is the only entity the endpoints are mounted on.
+
+== The privacy page
+
+A person handling a request needs to see what is held before deciding. The framework ships the page for that on both renderers — Vaadin as a full page, htmx as a fragment — reading through one neutral accessor:
+
+[source,java]
+----
+@FunctionalInterface
+public interface FrontendPrivacyAccessor {
+
+    List<SubjectRowView> findSubjectData(String subjectId);
+}
+----
+
+Because the accessor is neutral, the same page works whether the data comes from an in-process port (mono-repo) or the typed client over HTTP (multi-repo). Each row names the entity holding the data and the values it holds, so the page shows the shape of the graph rather than a flattened blob.
+
+The page chooses the subject from its route, so it enforces nothing itself: the accessor reads through the injected, authorizing port, and a signed-in visitor who is neither the subject nor holds an admitted role is refused there, before any row is read (see <<Every caller of the port is held to it>>).
+
+== Auditing an erasure
+
+When the application records an audit trail, an erasure clears the subject's recorded values too — a trail that still held the old name would preserve exactly what the erasure removed.
+
+The one exception is a subject covered by a legal hold. There the trail is the evidence that the retention is lawful, so clearing the subject's revisions wholesale would erase that alongside the rest, and the trail is left intact.
+
+== What you get by default
+
+Adding `@PersonalData` to an entity is enough. The framework generates:
+
+* one contribution per entity holding personal data, each knowing its own path to the subject;
+* the privacy controller on the subject entity — blocking or reactive, matching the entity's stack;
+* the endpoints, the strategies, and the retention handling;
+* the typed-client methods, when the entity also declares `@GenerateClient`.
+
+The per-subject key store and the audit-trail eraser are wired automatically when the application has a database. An application that needs different behaviour for one entity supplies its own contribution bean for that entity, and it replaces the generated one.
+
+== See also
+
+* xref:security.adoc[Security (`@Secured` / `@RestrictedField`)] — the field restrictions an export honours
+* xref:history.adoc[Audit History (`@History`)] — the trail an erasure clears
+* xref:multi-tenancy.adoc[Multi-Tenancy (`@TenantScoped`)] — scoping a privacy request to one tenant

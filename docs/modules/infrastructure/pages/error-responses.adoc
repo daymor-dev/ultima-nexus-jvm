@@ -1,0 +1,593 @@
+= Error Responses (RFC 9457)
+:toc: left
+:toclevels: 3
+
+Every error reply from a generated controller is a
+https://www.rfc-editor.org/rfc/rfc9457.html[RFC 9457
+`application/problem+json`] body. The framework's global exception
+handler maps known failures — `BaseException` subclasses,
+JPA optimistic-lock conflicts, bean-validation rejections — onto
+problem-detail responses with stable `status`, `title`, and `detail`
+members, and enriches validation rejections with a per-field
+`errors` extension array.
+
+== Bean-Validation Rejections
+
+When a `@RequestBody` argument fails Jakarta Bean Validation,
+Spring throws `MethodArgumentNotValidException` and the framework
+renders it as:
+
+[source,http]
+----
+HTTP/1.1 400 Bad Request
+Content-Type: application/problem+json
+
+{
+  "status" : 400,
+  "title"  : "Validation Failed",
+  "detail" : "Validation failed for the request body",
+  "errors" : [
+    { "field" : "name",  "message" : "must not be blank", "code" : "NotBlank" },
+    { "field" : "price", "message" : "must be greater than 0", "code" : "Positive" }
+  ]
+}
+----
+
+The `errors` array is a non-standard extension members
+adopters can match against without parsing the free-text
+`detail`. Each entry carries:
+
+[cols="1,3"]
+|===
+| Field   | Description
+
+| `field`
+| The offending field name, or the global object name for
+  class-level violations.
+
+| `message`
+| The human-readable validation message (the
+  `@NotBlank(message = "...")` value or the default).
+
+| `code`
+| The Jakarta constraint code (`NotBlank`, `Size`, `Positive`,
+  ...) or `null` when the source does not expose one.
+|===
+
+Method-level validation on path/query/header parameters —
+`@PathVariable @Min(1) Long id`, for example — throws
+`HandlerMethodValidationException` and renders the same shape with
+title `Constraint Violation`.
+
+== Opting In to the `type` URI
+
+RFC 9457 reserves the `type` field for a URI that uniquely
+identifies the problem category. The framework **omits the
+member by default** — RFC 9457 treats that as
+`about:blank` ("no additional type information available") — and
+gives adopters two opt-in mechanisms.
+
+=== 1. Configure a base URI
+
+Setting `ultima-nexus.errors.base-uri` enables `type` emission
+across every problem-detail response that resolves a slug:
+
+[source,properties]
+----
+# application.properties
+ultima-nexus.errors.base-uri = https://docs.acme.example/errors/
+----
+
+=== 2. Declare the slug per type
+
+Annotate the request body class (or any class the framework can
+resolve from a failing request) with `@ProblemType`:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.ProblemType;
+
+@ProblemType("widget-validation")
+public record WidgetCreateRequest(@NotBlank String name, @Positive Double price) { }
+----
+
+With both in place, the same rejection body now carries:
+
+[source,json]
+----
+{
+  "type"   : "https://docs.acme.example/errors/widget-validation",
+  "status" : 400,
+  "title"  : "Validation Failed",
+  ...
+}
+----
+
+The slug is appended to the base URI with at most one separator;
+trailing `/` on the base and leading `/` on the slug are tolerated.
+The URI need not resolve — RFC 9457 explicitly allows
+non-resolvable type URIs — but pointing it at a human-readable
+documentation page tends to make troubleshooting easier for
+clients.
+
+[NOTE]
+====
+`@ProblemType` is propagated automatically. Place it on the
+`@GenerateDto`-spec record and the framework lifts it onto every
+generated DTO record (SINGLE, REQUEST, RESPONSE, PATCH_REQUEST).
+Plain controllers consuming the spec record (NONE mode) pick the
+annotation up directly from the record.
+====
+
+=== `type` URI on `BaseException`-derived responses
+
+The same {`base-uri` + `@ProblemType`} pair also drives the `type`
+URI on responses raised by `BaseException` subclasses (the
+framework's domain-error hierarchy that surfaces as 4xx via
+{@code WebAdapterException}). Annotate a custom
+`BaseException` subclass with `@ProblemType("its-slug")` and the
+configured base URI is composed onto the response. Without the
+annotation the framework still emits the correct status, title,
+and detail — only the `type` member is omitted (per RFC 9457
+that defaults to `about:blank`).
+
+`OptimisticLockException` and other vendor exceptions do not
+carry `@ProblemType` and currently do not resolve a `type`. If
+you need one, write a small `@ExceptionHandler` of your own that
+builds the desired `ProblemDetail`.
+
+== Unique-Constraint Violations → 409
+
+A write that collides with a row already holding the same unique value
+is a statement about the request, not a server fault. Spring Data's
+`DuplicateKeyException` is mapped to `409 Conflict` with an RFC 9457
+body on both web stacks — a servlet application through
+`ControllerExceptionHandler`, a reactive one through
+`ReactiveControllerExceptionHandler` — so the same declaration answers
+identically whichever stack the application runs on.
+
+The body names no column, constraint, or value:
+
+[source,json]
+----
+{
+  "type": "about:blank",
+  "title": "Conflicting record",
+  "status": 409,
+  "detail": "A record with these values already exists."
+}
+----
+
+Those details describe the schema rather than anything the caller can
+act on, and echoing the value back would tell an unauthenticated caller
+which values are already taken. When a caller does need to know *which*
+field collided, expose that as a domain rule — a `BaseException`
+subclass raised after an explicit availability check — rather than by
+widening this body.
+
+[#store-integrity-violations]
+== Store Integrity Violations → 400 / 409
+
+A create endpoint validates the fields a client must supply before the
+write (see xref:processors:validation.adoc#fields-required-on-create[Fields a create must carry]),
+so a missing required field normally answers `400` with the field named
+in `errors`. A write can still reach the database without a value its
+column requires — through a transport that validates no body, or a
+field no validation covers — and the database then refuses it. The
+framework classifies that refusal by the SQLSTATE the database reports,
+which the SQL standard fixes across databases, and answers it as a
+client error on every transport:
+
+[cols="1,1,1,1,1"]
+|===
+| SQLSTATE | Meaning | Servlet & reactive web | gRPC | GraphQL
+
+| `23502`
+| a required column left without a value
+| `400 Bad Request`
+| `INVALID_ARGUMENT`
+| `BAD_REQUEST`
+
+| `23503`, `23001`
+| a reference to a record that does not exist, or the removal of a record others still refer to
+| `409 Conflict`
+| `FAILED_PRECONDITION`
+| `CONFLICT`
+
+| `23505`
+| a value a unique constraint already holds
+| `409 Conflict`
+| `ALREADY_EXISTS`
+| `CONFLICT`
+
+| `23514`
+| a value a check constraint does not allow
+| `400 Bad Request`
+| `INVALID_ARGUMENT`
+| `BAD_REQUEST`
+|===
+
+The state is read from the JDBC failure on a blocking store and from the
+R2DBC failure on a reactive one. The body names no column, constraint or
+SQL:
+
+[source,json]
+----
+{
+  "type": "about:blank",
+  "title": "Missing required value",
+  "status": 400,
+  "detail": "A required value is missing."
+}
+----
+
+The refusal is still logged at `WARN` with the full exception: a
+missing value the server itself should have set is a server defect that
+only the log reveals. A broken reference answers `409` because the
+request is valid in itself and can pass once the related records change
+— create the referenced record, or remove the dependents first; a
+disallowed value answers `400`, like the Bean Validation failure that
+would have rejected the same value before the write. Any other integrity
+failure — an exclusion-constraint refusal, for example — is not
+classified and answers the generic `500`.
+
+[#downstream-http-failures]
+== Downstream HTTP Failures → 502
+
+An entity whose writes call another service (`@CallHttp`,
+`@CallHttpReactive`) fails the request when that call fails: the service
+answered a non-success status, or could not be reached. The client raises
+an `HttpClientException`, and every transport answers it as a failed
+dependency rather than a defect of the application — the request itself
+was sound and may be retried unchanged:
+
+[cols="1,1,1"]
+|===
+| Servlet & reactive web | gRPC | GraphQL
+
+| `502 Bad Gateway`
+| `UNAVAILABLE`
+| `UNAVAILABLE`
+|===
+
+The exception is recognised anywhere in the cause chain, so a call failure
+wrapped by a proxy, a reactive operator or a transaction is classified the
+same. The body names neither the service nor its answer — the downstream
+status and error text describe the deployment, not anything the caller can
+act on:
+
+[source,json]
+----
+{
+  "type": "about:blank",
+  "title": "bad_gateway",
+  "status": 502,
+  "detail": "A service this request depends on did not respond as expected. Please try again."
+}
+----
+
+The failure is logged at `WARN` with the full exception, downstream answer
+included.
+
+When the entity also keeps its own rows (`@PersistJpa` together with
+`@CallHttp`), the call runs after the write commits, so a slow or failing
+service never holds the database transaction open. The caller still receives
+the `502`; the committed row stays, and retrying the request is the caller's
+decision.
+
+The generated functional tests prove this on both stacks: a `@CallHttp` or
+`@CallHttpReactive` entity's suite sends its creates to a real downstream
+server, then makes that server answer `503` and reset the connection, and
+asserts each create answers `502` with this body — see
+xref:processors:test-generation.adoc[Test Generation].
+
+[#call-timeout]
+== Exceeded Call-Time Bound → 504
+
+A blocking bridge waits for a reactive call for at most `ultima-nexus.call.timeout` (see xref:ROOT:configuration.adoc#bounded-calls[Bounded Blocking Calls]). When the wait runs out it raises `CallBlockingException`, and a route that does not catch it answers `504 Gateway Timeout` on the servlet and the reactive stack alike. The auto-configuration registers the advice that does this; supply your own `CallBlockingAdvice` bean to replace it.
+
+[source,json]
+----
+{
+  "type": "about:blank",
+  "title": "The call timed out",
+  "status": 504,
+  "detail": "Gave up waiting for the embedding: no answer within 120000ms.",
+  "code": "call_timeout",
+  "awaited": "the embedding",
+  "limitMillis": 120000
+}
+----
+
+The body names what the server waited for and the limit that passed. It carries no stack trace, no property name and no exception text.
+
+[#missing-stored-object]
+== Refused AI Calls → 503
+
+A governed AI port (see xref:processors:ai-output.adoc[AI output, quota governor]) refuses a call without sending it when the model quota is spent or no model can serve it. Both refusals answer `503 Service Unavailable` with a stable `code` property on the servlet and the reactive stack alike:
+
+[cols="2,2,3"]
+|===
+| Exception | `code` | Extras
+
+| `QuotaExhausted`
+| `ai_quota_exhausted`
+| `Retry-After` in seconds and a `resumeAt` property (ISO-8601 instant)
+
+| `AiUnavailable`
+| `ai_unavailable`
+| none
+|===
+
+The body names no model and no limit.
+
+[#ai-provider-failures]
+=== A failing provider → 503, 429 or 502, never 500
+
+A call that reached the provider and failed raises a typed `AiClientException` (the Spring AI client translates the vendor's exception, so no vendor type ever leaves the port). The same advice answers it on the servlet and the reactive stack, so an outage is never a `500` with a stack trace:
+
+[cols="2,1,2,3"]
+|===
+| Exception | Status | `code` | When
+
+| `AiProviderUnavailableException`
+| `503` with `Retry-After`
+| `ai_provider_unavailable`
+| the provider is overloaded or down (HTTP 503, 504, 502 or 529; for example Gemini's "This model is currently experiencing high demand")
+
+| `AiRateLimitedException`
+| `429` with `Retry-After`
+| `ai_rate_limited`
+| the provider limits requests (HTTP 429), after the governor has tried the next models of the chain
+
+| `AiUpstreamErrorException` and a plain `AiClientException`
+| `502`
+| `ai_upstream_error`
+| any other provider error, and a transport or parse failure
+|===
+
+`Retry-After` is the provider's own hint when it gave one, else 30 seconds for an outage and 60 for a rate limit. The body carries only the framework's wording and the `code`; never the provider's words, the model or the status. The handler logs one line at `WARN` (`The AI provider failed (ai_provider_unavailable, status 503): ...`) with the provider's sentence, sanitized (`key=`/`token=` values, bearer tokens, API keys by shape and URL query strings removed, one line of at most 200 characters) and no stack trace.
+
+== Missing Stored Files → 404
+
+A `@StoreFile` row can outlive its object: the database and the file store
+were restored from different points in time, or the object was removed
+behind the application's back. The store raises `StoredObjectNotFoundException`
+(a `FileStorageException`), and the servlet and reactive web stacks answer it
+exactly as they answer a row that does not exist: `404 Not Found` with the
+framework's not-found body, on every generated file endpoint (by id,
+`/current` and `/variants/\{variant}`), over JPA, jOOQ and R2DBC. The caller
+cannot act on the difference, so the body names neither the bucket nor the key:
+
+[source,json]
+----
+{
+  "type": "about:blank",
+  "title": "not_found",
+  "status": 404,
+  "detail": "The requested resource was not found."
+}
+----
+
+The exception is recognised anywhere in the cause chain. Any other
+`FileStorageException` -- an I/O failure reading or writing the store -- is
+still a server fault and answers `500`. The functional tests delete the
+object behind an existing row and assert the `404`; see
+`RecordingMissingObjectFT` and `ManifestFileFT`.
+
+== Domain Invariants → 422
+
+Bean Validation covers what a value *looks like*; domain invariants
+cover what the values *mean together*. When a domain type's
+canonical constructor rejects a syntactically-valid request because
+the resulting object would be ill-formed, the framework returns
+HTTP **422 Unprocessable Entity** with an RFC 9457 ProblemDetail
+body — distinct from the 400 used for malformed input.
+
+[source,java]
+----
+public record Widget(UUID id, String name, double price) {
+
+    public Widget {
+
+        if (price < name.length()) {
+
+            throw new IllegalArgumentException(
+                "price (" + price + ") must be at least name.length() (" + name.length() + ")");
+        }
+    }
+}
+----
+
+A request that violates this invariant produces:
+
+[source,http]
+----
+HTTP/1.1 422 Unprocessable Entity
+Content-Type: application/problem+json
+
+{
+  "status" : 422,
+  "title"  : "domain_invariant",
+  "detail" : "price (1.0) must be at least name.length() (8)"
+}
+----
+
+=== How it works
+
+In SINGLE and SPLIT DTO modes the generated input adapter wraps
+the `Domain ↔ DTO` mapper invocation in a `try / catch`:
+
+[source,java]
+----
+return Adaptable.from(dto -> {
+
+    try {
+
+        return dtoMapper.toDomain(dto);
+    } catch (final IllegalArgumentException ex) {
+
+        throw new DomainInvariantException(ex.getMessage(), ex);
+    }
+});
+----
+
+For spec records (a `record` that does not itself implement
+`Identifiable` — see
+xref:processors:dto-topology.adoc[DTO topology] for when this
+applies), the generated `*Model` class delegates to the spec
+record's canonical constructor in its own all-args constructor
+— running any `throw new IllegalArgumentException(…)` the spec
+author placed in the record's compact constructor on every model
+construction. The result of the spec-record call is discarded;
+only the side-effect (the invariant check) matters. Combined with
+the `try / catch` above, an invariant violation surfaces
+end-to-end as an HTTP 422 with no extra adopter wiring.
+
+`DomainInvariantException` is a framework `BaseException` whose
+stable identifier `domain_invariant` is rendered into the response
+body's RFC 9457 `title` member; the adapter-layer
+`WebAdapterException` maps it to HTTP 422 automatically. Adopters
+who prefer the explicit form can throw it by hand from a domain
+service:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.application.exception.DomainInvariantException;
+
+if (!order.hasInventory()) {
+
+    throw new DomainInvariantException("order references out-of-stock items");
+}
+----
+
+=== Mode and trigger reference
+
+[cols="1,2,2"]
+|===
+| DTO mode | Trigger | Auto-wrap
+
+| NONE
+| Jackson deserialisation calls the spec record's canonical
+  constructor (or, more generally, any constructor an embedded
+  value object exposes to Jackson).
+| Yes — the framework's `ControllerExceptionHandler` unwraps
+  `HttpMessageNotReadableException` and, when the root cause is
+  `IllegalArgumentException`, returns HTTP 422 with the IAE
+  message in the response `detail`. Deserialisation failures with
+  a different root cause (malformed JSON, unknown property, type
+  mismatch) keep their default HTTP 400.
+
+| SINGLE
+| The generated `*DtoMapper.toDomain(dto)` builds the
+  framework-emitted model.
+| Yes — the codegen-emitted `try / catch` around the mapper
+  invocation lifts `IllegalArgumentException` to
+  `DomainInvariantException` → 422.
+
+| SPLIT
+| The generated `*DtoMapper.toDomain(request)` builds the
+  user-written domain class.
+| Yes — same codegen `try / catch` path as SINGLE.
+|===
+
+== Conflict and Constraint Mappings
+
+The same handler also maps:
+
+[cols="1,1,3"]
+|===
+| Exception | Status | Notes
+
+| `BaseException` (and subclasses)
+| as declared by the subclass
+| Drives the `code`/`message` carried by
+  `BaseError` — see xref:application:exceptions.adoc[the
+  application-layer exception hierarchy] for the full taxonomy.
+
+| `OptimisticLockException`
+| 409 Conflict
+| Surfaces JPA `@Version` violations and Hibernate
+  `StaleObjectStateException` cleanly to the client. Pair with
+  the conditional-request `If-Match` header to prevent lost
+  updates — see
+  xref:infrastructure:spring-web-mvc.adoc[Conditional Requests].
+|===
+
+== Slice-Test Integration
+
+The framework's auto-configuration registers the handler as a
+Spring bean. Full-stack tests
+(`@SpringBootTest`) pick it up automatically; focused slices
+(`@WebMvcTest`, `@DataJpaTest`) must opt in:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.configuration.spring.web.mvc.exception.ErrorResponseAutoConfig;
+
+@WebMvcTest(WidgetController.class)
+@Import(ErrorResponseAutoConfig.class) // brings the handler + factory + resolver
+class WidgetControllerIT { /* ... */ }
+----
+
+Importing the auto-config (rather than the handler class
+directly) keeps the slice in sync with the production wiring —
+when the framework adds a future collaborator the slice picks it
+up without further changes.
+
+[#error-mapping]
+== Declaring the Answer on the Exception: `@ErrorMapping`
+
+A failure that is the application's own does not need a `@RestControllerAdvice`. Put `@ErrorMapping` on the exception class (any exception, thrown from any layer) and every transport answers it:
+
+[source,java]
+----
+@ErrorMapping(status = 422, code = "no_matching_tracks", message = "No tracks in your library matched this request.")
+public class NoMatchingTracks extends RuntimeException {
+
+    public NoMatchingTracks() {
+
+        super("The model chose too few tracks that exist in the library.");
+    }
+}
+----
+
+[cols="1,3"]
+|===
+| Transport | Answer
+
+| Spring MVC and WebFlux
+| `422` with an `application/problem+json` body: `status`, `title` and the `code` member are the code, `detail` is the message. `code` is the member clients branch on; `title` keeps the same value for consumers that read it. The same body on both stacks, because both read the mapping through `MappedErrorProblems`.
+
+| gRPC
+| The status nearest to the HTTP status (`401` UNAUTHENTICATED, `403` PERMISSION_DENIED, `404` NOT_FOUND, `409`/`412`/`422` FAILED_PRECONDITION, `429` RESOURCE_EXHAUSTED, `408`/`504` DEADLINE_EXCEEDED, `501` UNIMPLEMENTED, `502`/`503` UNAVAILABLE, other `4xx` INVALID_ARGUMENT, other `5xx` INTERNAL), the message as description, the code in the `x-ultima-nexus-code` trailer. The table is the inverse of the gRPC canonical-code to HTTP table (Google API design guide, "Errors"), with conflicts reported as FAILED_PRECONDITION like the framework's own exceptions.
+
+| GraphQL
+| The nearest error type (`CONFLICT` for `409`/`412`/`422`, `BAD_REQUEST` for other `4xx`, `UNAVAILABLE` for `429`/`502`/`503`/`504`, and so on), the message, the code as the `code` extension.
+|===
+
+Rules that keep it safe:
+
+* `status` must be 400 to 599 and `code` 1 to 64 of letters, digits, `_`, `-`, `.`, `:` (it travels in a JSON title, a gRPC header and a log line). A mapping outside that is ignored and the failure is answered as any unclassified one: `500` with no detail.
+* The exception's own message is never sent, because it may carry SQL, hosts or identifiers. The caller reads `message` from the annotation; without one a plain exception answers "The request could not be completed". A `BaseException`, whose messages are written for the caller, answers its own message when `message` is empty.
+* The annotation is inherited: a subclass answers like its parent unless it has its own. Only the class of the thrown exception is read, not its causes, so wrapping an annotated exception in another is a decision to hide it.
+* Every `BaseException` body, mapped or not, carries the `code` member too (equal to its `title`), so a client reads the code from one place for all typed errors.
+* On a `BaseException` the annotation overrides the status, code and message the framework would use, on every transport.
+* A deliberate mapping is not logged as a server fault. Other handlers keep their precedence: a `@ExceptionHandler` of the application for the same class answers first, as Spring dispatches the most specific one.
+
+== Customisation
+
+The auto-configuration registers three beans, each backing off if
+the application supplies its own:
+
+* `ErrorResponseConfigurationProperties` — Spring-binding wrapper
+  for `ultima-nexus.errors.*`.
+* `ProblemTypeResolver` — composes a `type` URI from the base URI
+  plus a slug (annotation-derived or string-derived).
+* `ValidationProblemDetailFactory` — builds the `ProblemDetail`
+  bodies for the two validation paths.
+
+To override any of them, declare a bean with the same type. The
+factory in particular is the natural extension point when an
+application wants to add custom extension members (e.g. a
+correlation ID, a localisation envelope).

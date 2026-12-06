@@ -1,0 +1,14 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_pallet id uuid not null, barcode varchar not null, depot_id uuid, tenant_id varchar(255) not null, PRIMARY KEY (id), UNIQUE (tenant_id, barcode), INDEX idx_pallet_depot_id (depot_id)
+002 create_pallet_note_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_pallet_note_file_owner_source (owner_id, source_id)
+003 create_lane id uuid not null, name varchar not null, tenant_id varchar(255) not null, PRIMARY KEY (id), UNIQUE (tenant_id, name)
+004 create_notice id uuid not null, text varchar not null, expired boolean not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+005 create_docket id uuid not null, reference varchar not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+006 create_docket_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, content_hash varchar, PRIMARY KEY (id), INDEX idx_docket_file_owner_source (owner_id, source_id)
+007 create_docket_file_blob tenant_id varchar(255) not null, content_hash varchar not null, storage_key varchar not null, refs integer not null, PRIMARY KEY (tenant_id, content_hash)
+008 create_depot id uuid not null, code varchar not null, capacity integer not null, deleted boolean not null, tenant_id varchar(255) not null, PRIMARY KEY (id), UNIQUE (tenant_id, code)
+009 create_carrier id uuid not null, name varchar not null, tenant_id varchar(255) not null, PRIMARY KEY (id), UNIQUE (tenant_id, name)
+010 create_carrier_lane carrier_id uuid not null, lane_id uuid not null, PRIMARY KEY (carrier_id, lane_id), INDEX idx_carrier_lane_lane_id (lane_id)
+011 add_foreign_keys fk_pallet_depot_id FOREIGN KEY (depot_id) REFERENCES depot (id) ON DELETE SET NULL, fk_carrier_lane_carrier_id FOREIGN KEY (carrier_id) REFERENCES carrier (id) ON DELETE CASCADE, fk_carrier_lane_lane_id FOREIGN KEY (lane_id) REFERENCES lane (id) ON DELETE CASCADE
+012 create_berth id uuid not null, code varchar not null, label varchar not null, tenant_id varchar(255) not null, PRIMARY KEY (id), UNIQUE (tenant_id, code)

@@ -1,5 +1,0 @@
-= Quickstart
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot — mapper test module — quickstart page documentation
-
-The quickstart documentation will be updated soon.

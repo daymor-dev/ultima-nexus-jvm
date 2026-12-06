@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::privacyContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Subject data</h1>
+    <a class="un-button" th:href="@{${basePath}}" th:text="#{ultima-nexus.ui.back}">Back</a>
+</th:block>
+<th:block th:fragment="privacyContent">
+    <table class="un-table" th:fragment="privacy">
+        <thead>
+        <tr>
+            <th th:text="#{ultima-nexus.ui.held.by}">Held by</th>
+            <th th:text="#{ultima-nexus.ui.record}">Record</th>
+            <th th:text="#{ultima-nexus.ui.values}">Values</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="row : ${rows}">
+            <td th:text="${row.entityType}">Customer</td>
+            <td th:text="${row.entityId}">id</td>
+            <td th:text="${row.values}">values</td>
+        </tr>
+        </tbody>
+    </table>
+</th:block>
+</body>
+</html>

@@ -1,0 +1,100 @@
+= Identifiable
+:description: The foundational interface for all domain entities in Ultima Nexus JVM.
+
+`Identifiable<I>` is the core interface that every domain entity must implement.
+It defines the identity contract at the heart of the hexagonal architecture.
+
+== Interface Definition
+
+[source,java]
+----
+public interface Identifiable<I extends Comparable<? super I> & Serializable>
+    extends Serializable, Comparable<Identifiable<I>> {
+
+    @Nullable
+    default I getId() { return id(); }
+
+    @Nullable
+    default I id() { return getId(); }
+
+    @Override
+    default int compareTo(final Identifiable<I> other) {
+
+        return Objects.compare(getId(), other.getId(), Comparator.nullsFirst(Comparator.naturalOrder()));
+    }
+}
+----
+
+== Type Parameter
+
+The ID type `I` must implement both:
+
+* `Comparable` — enables natural ordering and sorted collections
+* `Serializable` — allows cross-boundary transfer
+
+Common choices: `UUID`, `Long`, `String`.
+
+== Usage
+
+[source,java]
+----
+@Entity
+@GenerateEntity
+@Builder(toBuilder = true)
+@NoArgsConstructor(access = AccessLevel.PACKAGE)
+@AllArgsConstructor(access = AccessLevel.PRIVATE)
+public class Company implements Identifiable<UUID> {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.UUID)
+    @Getter
+    private UUID id;
+
+    @Getter
+    private String name;
+}
+----
+
+
+== A Record Implements This By Existing
+
+Every method on the interface is a default, so there is usually nothing to
+write at all.
+
+`id()` and `getId()` are defined in terms of each other. A **record** with an
+`id` component already generates an `id()` accessor, and that accessor *is* the
+implementation — declare the component and write no method:
+
+[source,java]
+----
+@GenerateStack
+public record Company(@Nullable UUID id, String name) implements Identifiable<UUID> {}
+----
+
+A **class** overrides `getId()` instead, which reads naturally on a bean and is
+what a JPA entity or a Lombok `@Getter` already produces.
+
+`compareTo` is likewise a default: it orders by identifier, with unsaved
+instances (a `null` identifier) sorting first, so a mixed collection sorts
+without throwing. Override it only when a type genuinely orders by something
+other than its identity — a generated entity does exactly that, to compare in a
+way that tolerates a lazy persistence proxy.
+
+WARNING: Overriding *neither* `id()` nor `getId()` compiles cleanly and then
+recurses until the stack overflows on the first call. The annotation processor
+rejects that at compile time, naming the offending type — but a hand-written
+type outside the processor's reach has no such guard.
+
+== equals, hashCode, and compareTo
+
+The `@GenerateEntity` annotation processor generates **Hibernate-proxy-aware** implementations:
+
+* `equals()` compares by ID, handling lazy-loaded proxies correctly
+* `hashCode()` is based on the entity class (not the ID) to work with JPA `Set` collections before persistence
+* `compareTo()` overrides the interface default with a proxy-aware comparison
+
+WARNING: Do not use Lombok's `@Data` or `@EqualsAndHashCode` on JPA entities. They break Hibernate proxy handling. Use `@GenerateEntity` instead.
+
+== @NullMarked
+
+All domain packages use `@NullMarked` from JSpecify. The `getId()` method is `@Nullable` because entities may not have an ID before persistence (before `@GeneratedValue` assigns one).

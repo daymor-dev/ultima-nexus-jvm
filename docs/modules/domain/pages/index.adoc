@@ -1,0 +1,55 @@
+= Domain Layer
+:description: The innermost layer of hexagonal architecture — pure business logic with zero dependencies.
+
+The domain layer is the **heart** of your application. It contains core business logic and domain models with **zero external dependencies** — no Spring, no Jakarta, no framework annotations.
+
+== What Belongs Here
+
+* **Domain entities** — Business objects like `Company`, `Department`, `Employee`
+* **Value objects** — Immutable concepts like `Money`, `Address`, `EmailAddress`
+* **Domain exceptions** — Business rule violations like `DuplicateNameException`
+* **Business rules** — Core logic and constraints
+
+== What Does NOT Belong Here
+
+* Spring annotations (`@Service`, `@Component`, `@Repository`)
+* Jakarta annotations (`@Entity`, `@Id`, `@Table`)
+* Persistence logic
+* HTTP / REST concerns
+* External service calls
+
+NOTE: For pragmatic reasons, JPA annotations like `@Entity` are allowed on domain models in Ultima Nexus. The framework treats the domain model as conceptually pure even when annotated for persistence.
+
+== Dependency Rule
+
+The domain layer has **no dependencies** on any other layer:
+
+[cols="1,1"]
+|===
+| Allowed imports | `java.*`, `org.jspecify`
+| Forbidden imports | Spring, Jakarta, other layers
+|===
+
+== Modules
+
+[cols="1,3"]
+|===
+| Module | Description
+
+| `domain-identifiable`
+| Base `Identifiable<I>` interface that all domain entities implement. Provides the identity contract with `Comparable` and `Serializable` bounds.
+|===
+
+== Testing
+
+Domain logic should be tested with pure **unit tests** — no Spring context, no mocking framework needed. Domain objects are plain Java, so tests are fast and simple.
+
+[source,java]
+----
+@Test
+void shouldCompareEntitiesById() {
+    Company a = Company.builder().id(uuid1).name("A").build();
+    Company b = Company.builder().id(uuid2).name("B").build();
+    assertThat(a.compareTo(b)).isNotEqualTo(0);
+}
+----

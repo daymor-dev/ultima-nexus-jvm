@@ -1,0 +1,126 @@
+= Schema Documentation (Mermaid ER + DBML)
+:description: The annotation processor emits a Mermaid entity-relationship diagram (.mmd) and a DBML schema file (.dbml) for every generated entity, plus one combined whole-schema diagram. The opt-in generateSchemaDocs Gradle task collects them for embedding in Antora pages or uploading to dbdocs.io.
+:toc:
+:toclevels: 3
+
+Every entity the framework generates already carries a rich relational model — table name, columns, primary key, foreign keys, and the relationships between entities. The processor turns that model into ready-to-read schema documentation, so the data model stays documented automatically, in lock-step with the code, with no hand-drawn diagrams to keep in sync.
+
+Two industry-standard formats are emitted:
+
+* https://mermaid.js.org/syntax/entityRelationshipDiagram.html[*Mermaid* ER diagrams] (`.mmd`) — render inline in Antora, GitHub, and most Markdown/AsciiDoc viewers.
+* https://dbml.dbdiagram.io/docs/[*DBML*] (`.dbml`) — the Database Markup Language consumed by https://dbdiagram.io[dbdiagram.io] and https://dbdocs.io[dbdocs.io].
+
+== What is generated
+
+During compilation, the annotation processor writes the following files to `build/classes/java/main/META-INF/schema-docs/`:
+
+[cols="2m,3",options="header"]
+|===
+| File | Contents
+
+| <Entity>.mmd
+| A Mermaid ER diagram of one entity — its table and any secondary tables it declares — and the relationships it declares to other generated entities.
+
+| <Entity>.dbml
+| The DBML table definitions of one entity's table and secondary tables, with the `Ref` lines for its foreign keys.
+
+| schema-*.mmd
+| A combined Mermaid ER diagram of *every* entity from one generation entrypoint and the relationships between them.
+
+| schema-*.dbml
+| The matching combined DBML document of every table and every `Ref`.
+|===
+
+The files are produced for entities driven by `@GenerateStack` and by the inner entities of a `@GenerateApplication` class. Each entrypoint writes its own combined file — `schema-generate-crud.{mmd,dbml}` for `@GenerateStack` entities and `schema-generate-application.{mmd,dbml}` for a `@GenerateApplication` class — so the two never collide when an application mixes both. Generation is automatic and free: the documentation is always up to date the moment the code compiles.
+
+== Collecting the files
+
+A Gradle task, `generateSchemaDocs`, copies the generated `.mmd` and `.dbml` files out of the compiler output into `build/schema-docs/`:
+
+[source,bash]
+----
+./gradlew generateSchemaDocs
+----
+
+The task is *opt-in*: it is not wired into `build` or `check`, so a normal build never produces a `schema-docs/` directory. Run it explicitly when you want to refresh the documentation. It depends on `compileJava`, so the processor is guaranteed to have run first.
+
+The task is provided automatically by the application bundle plugin (`dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application`); no extra configuration is required.
+
+== Example output
+
+For a `Company` entity with a `name` column and a `Department` entity that references it through a `@ManyToOne company` (both declared inside a `@GenerateApplication` class), the combined `schema-generate-application.mmd` reads:
+
+[source,mermaid]
+----
+erDiagram
+  COMPANY {
+    uuid id PK
+    varchar name
+  }
+  DEPARTMENT {
+    uuid id PK
+    uuid company_id FK
+  }
+  DEPARTMENT }o--|| COMPANY : company
+----
+
+and `schema-generate-application.dbml`:
+
+[source]
+----
+Table companies {
+  id uuid [pk]
+  name varchar [not null]
+}
+
+Table departments {
+  id uuid [pk]
+  company_id uuid
+}
+
+Ref: departments.company_id > companies.id
+----
+
+== How the model is derived
+
+[cols="1,3",options="header"]
+|===
+| Aspect | Behaviour
+
+| Primary key
+| The key the persistence backend declares, marked `PK`: one `id` column typed from the entity's id type (`uuid`, `bigint`, `varchar`, …); for a strongly-typed id, one column of the wrapped value's type — never the wrapper class; for a composite key, its component columns. A generated identity key is shown with its plain type.
+
+| Scalar columns
+| One column per scalar / enum field. The SQL type is a portable, database-agnostic name (`varchar`, `integer`, `timestamp`, `numeric`, …); a `@Nullable` field renders as nullable.
+
+| To-one relationships
+| `@ManyToOne` / `@OneToOne` add a foreign-key column (`<field>_id`, marked `FK`) whose type matches the referenced entity's primary key — the wrapped value's type for a strongly-typed id — plus a relationship edge. Crow's-foot cardinality reflects whether the association is optional.
+
+| To-many relationships
+| `@OneToMany` / `@ManyToMany` add a relationship edge but no column on this table — the foreign key lives on the owning side or in a join table.
+
+| Secondary tables
+| A field marked `@InSecondaryTable` is documented in its secondary table, keyed by the declared `pkJoinColumn` (or the owner's key column) — the same split the generated migration creates.
+
+| Cross-entity edges
+| A relationship is only drawn when its target entity is part of the generated set, so a per-entity diagram never dangles a reference it does not declare.
+|===
+
+An embedded `@ValueObject` is expanded into one column per member, as the migration creates it.
+
+== Embedding in Antora
+
+Mermaid diagrams render directly in an AsciiDoc page. Copy a collected `.mmd` file (per-entity or combined) into a module's `examples/` directory and reference it from a `[source,mermaid]` block via an `include::example$schema-generate-application.mmd[]` directive, or paste the diagram text directly into the block.
+
+For dbdocs.io, upload a collected `.dbml`:
+
+[source,bash]
+----
+./gradlew generateSchemaDocs
+dbdocs build build/schema-docs/schema-generate-application.dbml
+----
+
+== Notes
+
+* The SQL types are deliberately lossy — schema docs communicate *shape*, not the exact vendor column definition. Use them to understand and review the model, not as a migration source of truth.
+* Because generation is tied to compilation, the diagrams can never drift from the generated code: every build that compiles the entities refreshes them.

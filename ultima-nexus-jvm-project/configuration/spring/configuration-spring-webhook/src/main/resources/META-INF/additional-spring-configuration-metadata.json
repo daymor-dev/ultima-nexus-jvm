@@ -1,0 +1,16 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.webhook.poll-interval",
+      "type": "java.time.Duration",
+      "description": "The delay between two passes of the webhook delivery drain.",
+      "defaultValue": "PT5S"
+    },
+    {
+      "name": "ultima-nexus.webhook.initialize-schema",
+      "type": "java.lang.Boolean",
+      "description": "Whether the webhook registry and delivery tables are created at startup when missing. Set to false when the generated migration chain (webhooks) owns the table.",
+      "defaultValue": true
+    }
+  ]
+}

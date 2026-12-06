@@ -1,0 +1,277 @@
+= Exceptions
+:description: Application-level exception handling in Ultima Nexus JVM.
+:toc:
+:toclevels: 3
+
+The `application-exception` module provides a structured exception hierarchy for business logic errors.
+All exceptions extend `BaseException`, which carries a machine-readable error code alongside the human-readable message.
+
+== Exception Hierarchy
+
+[source]
+----
+RuntimeException
+  └── BaseException              (code + message)
+        ├── NotFoundException    (code: "not_found")
+        └── InvalidInputException (code: "invalid_input")
+----
+
+The adapter layer's `ControllerExceptionHandler` catches `BaseException` subclasses and translates them into proper HTTP responses using RFC 9457 problem-detail format.
+
+== BaseException
+
+`BaseException` is the root exception class for the Ultima Nexus application layer.
+It extends `RuntimeException` and adds a machine-readable `code` field.
+
+[source,java]
+----
+@Getter
+public class BaseException extends RuntimeException {
+
+    private final String code;
+
+    protected BaseException(final String code, final String message) {
+        this(code, message, null);
+    }
+
+    protected BaseException(
+        final String code,
+        final String message,
+        @Nullable final Throwable cause) {
+
+        super(message, cause);
+        this.code = code;
+    }
+
+    public BaseError toError() {
+        return BaseError.builder()
+            .code(getCode())
+            .message(getMessage())
+            .build();
+    }
+}
+----
+
+Key features:
+
+* **Error code** -- A short, stable string like `"not_found"` or `"invalid_input"` that clients can use for programmatic error handling.
+* **toError()** -- Converts the exception into a `BaseError` DTO, enabling clean separation between the thrown exception and the serialized error response.
+
+== BaseError
+
+`BaseError` is an immutable data transfer object that represents an error response.
+It carries the error `code` and a human-readable `message`.
+
+[source,java]
+----
+@Getter
+@RequiredArgsConstructor
+@SuperBuilder(toBuilder = true)
+public class BaseError implements Serializable {
+
+    private final String code;
+
+    private final String message;
+}
+----
+
+Create instances using the Lombok builder:
+
+[source,java]
+----
+BaseError error = BaseError.builder()
+    .code("not_found")
+    .message("Company not found with ID: 123")
+    .build();
+----
+
+Or convert from any `BaseException`:
+
+[source,java]
+----
+try {
+    companyService.findById(id);
+} catch (BaseException e) {
+    BaseError error = e.toError();
+    // error.getCode()    -> "not_found"
+    // error.getMessage() -> "Company not found with ID : 123"
+}
+----
+
+== NotFoundException
+
+Thrown when a requested entity could not be found.
+Carries the fixed error code `"not_found"` and is translated into an HTTP 404 response by the adapter layer.
+
+[source,java]
+----
+public class NotFoundException extends BaseException {
+
+    public NotFoundException(final String objectName) {
+        super("not_found", objectName + " not found");
+    }
+
+    public NotFoundException(final String objectName, final Object id) {
+        super("not_found", objectName + " not found with ID : " + id);
+    }
+
+    public NotFoundException(final Class<?> objectClass, final Object id) {
+        this(objectClass.getSimpleName(), id);
+    }
+}
+----
+
+This exception is thrown automatically by input ports such as `InputPortFindById` and `InputPortDeleteById` when the entity does not exist:
+
+[source,java]
+----
+// InputPortFindById default implementation:
+default M findById(final I id) {
+    return getOutputPortFindById()
+        .findById(id)
+        .orElseThrow(() -> new NotFoundException(getModelClass(), id));
+}
+----
+
+You can also throw it manually in your own code:
+
+[source,java]
+----
+public Company findByName(String name) {
+    return repository.findByName(name)
+        .orElseThrow(() -> new NotFoundException("Company"));
+}
+----
+
+== InvalidInputException
+
+Thrown when a request fails validation rules enforced by the application layer.
+Carries the fixed error code `"invalid_input"` and is translated into an HTTP 400 Bad Request by the adapter layer.
+
+[source,java]
+----
+public class InvalidInputException extends BaseException {
+
+    public InvalidInputException(final String message) {
+        this(message, null);
+    }
+
+    public InvalidInputException(
+        final String message,
+        @Nullable final Throwable cause) {
+
+        super("invalid_input", message, cause);
+    }
+}
+----
+
+This exception is thrown automatically by input ports in several situations:
+
+* `InputPortSave` -- when the entity already has an ID
+* `InputPortUpdateById` -- when the entity has no ID, or the path ID does not match the body ID
+
+You can also throw it in your own validation logic:
+
+[source,java]
+----
+public Company save(Company company) {
+    if (company.getName() == null || company.getName().isBlank()) {
+        throw new InvalidInputException("Company name is required");
+    }
+    return repository.save(company);
+}
+----
+
+== SerializationException
+
+Located in the `adapter-serializer` module (not in `application-exception`), `SerializationException` extends `BaseException` with the error code `"serialization_error"`.
+It is thrown by serializer implementations when JSON encoding or decoding fails.
+
+[source,java]
+----
+public class SerializationException extends BaseException {
+
+    public SerializationException(final String message) {
+        super("serialization_error", message);
+    }
+
+    public SerializationException(final String message, final Throwable cause) {
+        super("serialization_error", message, cause);
+    }
+}
+----
+
+== HTTP Status Mapping
+
+The infrastructure layer's `ControllerExceptionHandler` maps exceptions to HTTP responses:
+
+[cols="2,1,2"]
+|===
+| Exception | HTTP Status | Error Code
+
+| `NotFoundException`
+| 404 Not Found
+| `not_found`
+
+| `InvalidInputException`
+| 400 Bad Request
+| `invalid_input`
+
+| `SerializationException`
+| 500 Internal Server Error
+| `serialization_error`
+|===
+
+The exception handler uses RFC 9457 problem-detail format for all error responses.
+
+A write the store refuses is not a `BaseException` — it arrives wrapped in whatever the driver and its framework
+integration throw. `IntegrityViolation` classifies it by the SQLSTATE in its cause chain (`MISSING_VALUE` for
+`23502`, `BROKEN_REFERENCE` for `23503` and `23001` (a `RESTRICT` foreign key, the rule a generated migration gives a required reference), `DUPLICATE_VALUE` for `23505`, `DISALLOWED_VALUE` for `23514`), so every transport answers it as a client error with the `SafeMessage`
+wording and nothing of the schema; see
+xref:infrastructure:error-responses.adoc#store-integrity-violations[Store integrity violations].
+
+[#custom-exceptions]
+== Creating Custom Exceptions
+
+Extend `BaseException` with your own error code:
+
+[source,java]
+----
+public class DuplicateNameException extends BaseException {
+
+    public DuplicateNameException(final String name) {
+        super("duplicate_name",
+            "Entity with name already exists: " + name);
+    }
+}
+----
+
+Custom exceptions are automatically handled by `ControllerExceptionHandler` because it catches all `BaseException` subclasses.
+The error code and message are carried through to the client in the response body.
+
+=== Without extending `BaseException`
+
+An exception that is only the application's own needs neither the base class nor a handler: annotate it with `@ErrorMapping(status = ..., code = "...", message = "...")` and the REST, gRPC and GraphQL transports answer the framework's error body. See xref:infrastructure:error-responses.adoc#error-mapping[Declaring the answer on the exception].
+
+== Overriding Exception Handling
+
+To customize how exceptions are translated into HTTP responses, define your own `@RestControllerAdvice` class.
+Spring's bean resolution will prefer your implementation over the default `ControllerExceptionHandler`.
+
+[source,java]
+----
+@RestControllerAdvice
+public class CustomExceptionHandler
+    extends ResponseEntityExceptionHandler
+    implements BaseControllerExceptionHandler {
+
+    @Override
+    public ResponseEntity<Object> handleException(
+        Exception ex, Object body, HttpHeaders headers,
+        HttpStatusCode statusCode, WebRequest request) {
+
+        // Your custom error response logic
+        return handleExceptionInternal(ex, body, headers, statusCode, request);
+    }
+}
+----

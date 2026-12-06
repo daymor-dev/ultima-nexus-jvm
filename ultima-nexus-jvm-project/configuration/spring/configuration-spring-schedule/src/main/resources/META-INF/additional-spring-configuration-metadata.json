@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.schedule.lock.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Whether scheduled tasks take a distributed lock, so one instance runs each firing.",
+      "defaultValue": true
+    }
+  ]
+}

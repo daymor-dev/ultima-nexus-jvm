@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS feature_flag_override (name VARCHAR(200) PRIMARY KEY, enabled BOOLEAN NOT NULL, updated_at TIMESTAMP NOT NULL);

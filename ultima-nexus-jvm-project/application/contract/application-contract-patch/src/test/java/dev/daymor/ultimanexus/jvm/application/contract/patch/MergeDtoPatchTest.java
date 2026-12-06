@@ -1,0 +1,76 @@
+/*
+ * Copyright (C) 2025 daymor.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package dev.daymor.ultimanexus.jvm.application.contract.patch;
+
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+import dev.daymor.ultimanexus.jvm.annotation.PatchStrategy;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatNullPointerException;
+
+/**
+ * Unit tests for {@link MergeDtoPatch} verifying null-validation,
+ * factory behaviour, and {@link Patch} sealed-contract overrides.
+ *
+ * @author Malcolm Rozé
+ * @since  0.9.0
+ */
+class MergeDtoPatchTest {
+
+    /** Sample partial-model payload used across tests. */
+    private static final String PARTIAL_NAME = "Acme Renamed";
+
+    @Nested
+    class CanonicalConstructorTests {
+
+        @Test
+        void shouldRejectNullPartial() {
+
+            assertThatNullPointerException().isThrownBy(() -> new MergeDtoPatch<>(null)).withMessage("partial");
+        }
+    }
+
+    @Nested
+    class FactoryTests {
+
+        @Test
+        void shouldWrapPartialModel() {
+
+            final MergeDtoPatch<String> patch = MergeDtoPatch.of(PARTIAL_NAME);
+
+            assertThat(patch.partial()).isEqualTo(PARTIAL_NAME);
+        }
+    }
+
+    @Nested
+    class PatchContractTests {
+
+        @Test
+        void shouldExposeMergeDtoStrategy() {
+
+            assertThat(MergeDtoPatch.of(PARTIAL_NAME).strategy()).isEqualTo(PatchStrategy.MERGE_DTO);
+        }
+
+        @Test
+        void shouldNotConsiderItselfEmpty() {
+
+            assertThat(MergeDtoPatch.of(PARTIAL_NAME).isEmpty()).isFalse();
+        }
+    }
+}

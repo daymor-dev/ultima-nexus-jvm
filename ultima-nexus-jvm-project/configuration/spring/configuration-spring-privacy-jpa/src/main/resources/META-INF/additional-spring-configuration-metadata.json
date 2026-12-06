@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.privacy.initialize-schema",
+      "type": "java.lang.Boolean",
+      "description": "Whether the per-subject key table is created at startup when missing. Set to false when the generated migration chain (subject-keys) owns the table.",
+      "defaultValue": true
+    }
+  ]
+}

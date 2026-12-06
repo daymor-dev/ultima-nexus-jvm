@@ -1,0 +1,88 @@
+= Bill of Materials
+:description: Align the versions of every Ultima Nexus JVM module with one platform dependency.
+
+Ultima Nexus JVM consists of many modules that share one version. The bill of materials `ultima-nexus-jvm-bom` manages the version of every one of them, so you declare the version once and name each module without a version.
+
+It manages only the versions of this framework's modules (group `dev.daymor.ultimanexus.jvm`). It does not manage Spring Boot, Spring Cloud or any other third-party library.
+
+== Gradle
+
+.build.gradle.kts
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation(platform("dev.daymor.ultimanexus.jvm:ultima-nexus-jvm-bom:{release-version}"))
+
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-backend")
+    compileOnly("dev.daymor.ultimanexus.jvm:annotation-jvm")
+    annotationProcessor("dev.daymor.ultimanexus.jvm:processor-java-spring-hibernate")
+}
+----
+
+.build.gradle (Groovy)
+[source,groovy,subs="attributes+"]
+----
+dependencies {
+    implementation platform('dev.daymor.ultimanexus.jvm:ultima-nexus-jvm-bom:{release-version}')
+
+    implementation 'dev.daymor.ultimanexus.jvm:starter-spring-classic-backend'
+    compileOnly 'dev.daymor.ultimanexus.jvm:annotation-jvm'
+    annotationProcessor 'dev.daymor.ultimanexus.jvm:processor-java-spring-hibernate'
+}
+----
+
+A platform declared on `implementation` is not applied to the annotation processor path. Declare it there as well when a processor module is named without a version:
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    annotationProcessor(platform("dev.daymor.ultimanexus.jvm:ultima-nexus-jvm-bom:{release-version}"))
+}
+----
+
+== Maven
+
+Import the bill of materials in `dependencyManagement`:
+
+[source,xml,subs="attributes+"]
+----
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>dev.daymor.ultimanexus.jvm</groupId>
+            <artifactId>ultima-nexus-jvm-bom</artifactId>
+            <version>{release-version}</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+
+<dependencies>
+    <dependency>
+        <groupId>dev.daymor.ultimanexus.jvm</groupId>
+        <artifactId>starter-spring-classic-backend</artifactId>
+    </dependency>
+</dependencies>
+----
+
+An annotation processor named in `annotationProcessorPaths` of the `maven-compiler-plugin` reads `dependencyManagement` only from `maven-compiler-plugin` 3.12.0 on; with an older plugin give its version explicitly there.
+
+== Together with the Spring Boot BOM
+
+The two bills of materials manage disjoint sets of coordinates, so they combine without a conflict. Declare both platforms; the order does not matter:
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation(platform(org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES))
+    implementation(platform("dev.daymor.ultimanexus.jvm:ultima-nexus-jvm-bom:{release-version}"))
+}
+----
+
+In Maven, import both in `dependencyManagement`, or use `spring-boot-starter-parent` as the parent and import the Ultima Nexus bill of materials next to it.
+
+== What it contains
+
+Every published module: the Java modules, the starters, the annotation processors and the Kotlin Multiplatform modules (by their root coordinates, which Gradle and Maven resolve to the right platform artifact). The example applications and the documentation are not published and not listed.
+The list is generated from the build, and the build fails when a published module is missing from the bill of materials or the bill lists one that is not published.

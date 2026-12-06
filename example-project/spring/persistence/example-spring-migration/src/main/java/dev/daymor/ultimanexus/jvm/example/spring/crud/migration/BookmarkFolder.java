@@ -1,0 +1,60 @@
+/*
+ * Copyright (C) 2025 daymor.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package dev.daymor.ultimanexus.jvm.example.spring.crud.migration;
+
+import java.util.UUID;
+
+import org.jspecify.annotations.Nullable;
+
+import dev.daymor.ultimanexus.jvm.annotation.GenerateDto;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateDtoMode;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateMigration;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateTests;
+import dev.daymor.ultimanexus.jvm.annotation.TestProfile;
+
+/**
+ * BookmarkFolder entity showcasing generated schema migrations in isolation.
+ *
+ * <p>
+ * {@link GenerateMigration} makes the generator emit a versioned schema
+ * migration for this entity's table from the same annotations that define
+ * it — a Flyway {@code V<n>__create_bookmark_folder.sql} under
+ * {@code META-INF/db/migration}, produced during annotation processing.
+ * The migration is the single source of truth for the table's DDL, so an
+ * application can hand schema evolution to Flyway instead of Hibernate's
+ * {@code ultima-nexus.persistence.schema-mode}. Nothing else in the app distracts from the migration
+ * feature.
+ * </p>
+ *
+ * {@snippet :
+ *
+ * BookmarkFolder folder = new BookmarkFolder(null, "reading-list");
+ * }
+ *
+ * @param  id   The unique identifier.
+ * @param  name The folder name.
+ * @author      Malcolm Rozé
+ * @since       0.9.0
+ */
+@GenerateDto(mode = GenerateDtoMode.NONE)
+@GenerateStack
+@GenerateMigration
+@GenerateTests(profile = @TestProfile)
+public record BookmarkFolder(@Nullable UUID id, String name) {
+
+}

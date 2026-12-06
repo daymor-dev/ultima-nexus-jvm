@@ -1,0 +1,161 @@
+= Asynchronous Operations
+:description: Flip selected write operations on a @GenerateStack entity to a 202 Accepted + poll response shape with the @Async annotation, so heavy persists run off the request thread.
+
+The `@Async` annotation makes selected write operations on a `@GenerateStack` (or `@GenerateApplication`) entity *asynchronous*: instead of doing the work inline and returning the result, the endpoint returns `202 Accepted` immediately and runs the persist on the framework's managed virtual-thread executor.
+The caller polls a job-status resource to learn the outcome.
+
+This is the right shape for an operation whose work is heavy enough that a synchronous request would tie up the connection — a large bulk import, a create that fans out to downstream systems, a delete that cascades widely.
+
+== The Response Shape
+
+In the default `POLL` mode an asynchronous operation responds:
+
+* `202 Accepted` — the work has been *accepted*, not *completed*.
+* `Location: /async/jobs/\{id}` — a pollable job-status resource.
+
+The caller issues `GET /async/jobs/\{id}` until the job reaches a terminal state:
+
+[cols="1,3"]
+|===
+| Status | Meaning
+
+| `PENDING`   | Accepted, not yet started.
+| `RUNNING`   | Executing on the managed executor.
+| `SUCCEEDED` | Completed; the job carries the result (the saved model, or the bulk response body).
+| `FAILED`    | The operation threw; the job carries the error message.
+|===
+
+The result of the operation — the saved model for a single-entity write, or the `BulkResponseBody` for a bulk write — becomes the job's `result` field, retrievable on a successful poll.
+
+== Selecting Operations
+
+`@Async` takes a list of `AsyncOperation` values.
+An empty `@Async` makes *every eligible* write operation the entity exposes asynchronous.
+
+[source,java]
+----
+@GenerateStack
+@Async(AsyncOperation.SAVE)            // only the create is async
+public record Rollout(@Nullable UUID id, String label) {}
+----
+
+[source,java]
+----
+@GenerateStack
+@Async                                 // every eligible write op is async
+public record Rollout(@Nullable UUID id, String label) {}
+----
+
+Only write operations are eligible — reads are never made asynchronous.
+An operation is made async only when the entity actually exposes it, so listing an operation the entity does not generate is a no-op rather than an error.
+
+=== Single-Entity Write Operations
+
+[cols="1,2"]
+|===
+| `AsyncOperation` | Endpoint
+
+| `SAVE`          | `POST /\{collection}`
+| `UPDATE_BY_ID`  | `PUT /\{collection}/\{id}`
+| `PATCH_BY_ID`   | `PATCH /\{collection}/\{id}`
+| `DELETE_BY_ID`  | `DELETE /\{collection}/\{id}`
+|===
+
+=== Bulk &amp; Filtered-Write Operations
+
+The bulk and filtered-write operations added by `@Bulk` (see xref:bulk-operations.adoc[Bulk &amp; Filtered-Write Operations]) can be made asynchronous too — these are the operations that benefit most, since they do the most work.
+
+[cols="1,2"]
+|===
+| `AsyncOperation` | Endpoint
+
+| `SAVE_ALL`         | `POST /\{collection}/bulk`
+| `UPDATE_ALL`       | `PUT /\{collection}/bulk`
+| `PATCH_ALL`        | `PATCH /\{collection}/bulk`
+| `DELETE_ALL_BY_ID` | `DELETE /\{collection}/bulk`
+| `UPDATE_FILTERED`  | `PUT /\{collection}?<filter>`
+| `PATCH_FILTERED`   | `PATCH /\{collection}?<filter>`
+| `DELETE_FILTERED`  | `DELETE /\{collection}?<filter>`
+| `DELETE_ALL`       | `DELETE /\{collection}` (no filter)
+|===
+
+`DELETE_ALL` and `DELETE_FILTERED` share one generated handler (`DELETE /\{collection}` with an optional filter).
+Because a delete is idempotent whether or not a predicate narrows it, selecting *either* makes that handler asynchronous.
+
+A bulk operation must be enabled by `@Bulk` before `@Async` can make it asynchronous; listing a bulk operation the entity does not expose is a no-op.
+
+[source,java]
+----
+@GenerateStack
+@Bulk(operations = {BulkOperation.SAVE_ALL})
+@Async(AsyncOperation.SAVE_ALL)        // the bulk create is async
+public record Consignment(@Nullable UUID id, String reference) {}
+----
+
+A `POST /consignments/bulk` now returns `202 Accepted` with a job `Location`; the per-request preferences (`Prefer:` header, query parameters) and effective limits are still resolved on the request thread, and only the persist runs off it.
+The shaped `BulkResponseBody` — the per-item outcome list — becomes the job result.
+
+== Dispatch Modes
+
+The `mode` member selects how the operation responds.
+
+[cols="1,3"]
+|===
+| `AsyncMode` | Behaviour
+
+| `POLL` (default) | `202 Accepted` with a `Location` header pointing at the pollable job-status resource. Use when the caller needs the outcome.
+| `FIRE_AND_FORGET` | `202 Accepted` with no `Location`. The work is dispatched and the result is discarded. Use for best-effort side effects where the caller does not need to confirm completion.
+|===
+
+[source,java]
+----
+@GenerateStack
+@Async(value = AsyncOperation.DELETE_BY_ID, mode = AsyncMode.FIRE_AND_FORGET)
+public record AuditEntry(@Nullable UUID id, String detail) {}
+----
+
+== Configuration
+
+The async runtime is auto-configured with working defaults — an asynchronous operation works out of the box.
+Tune it through `ultima-nexus.async.*`:
+
+[source,properties]
+----
+# application.properties (showing every default)
+ultima-nexus.async.enabled    = true
+ultima-nexus.async.store      = in-memory
+ultima-nexus.async.jobs-path  = /async/jobs
+ultima-nexus.async.ttl        = 30m
+ultima-nexus.async.max-size   = 10000
+----
+
+[cols="1,3"]
+|===
+| Property | Meaning
+
+| `enabled`   | Registers the async runtime (default `true`); set `false` to disable without removing the dependency.
+| `store`     | The job-store backend — `in-memory` (default, single-instance) or `redis` (shared across instances; requires Spring Data Redis on the classpath).
+| `jobs-path` | The base path of the job-status controller (default `/async/jobs`); the `Location` header points at `<jobs-path>/\{id}`.
+| `ttl`       | How long a finished job is retained (default 30 minutes); applied as a native TTL by the Redis store.
+| `max-size`  | The in-memory store's retention cap (default 10 000).
+|===
+
+For a multi-instance deployment use the `redis` store so a job created on one instance is pollable from any instance.
+
+== How It Works
+
+The work that depends on the live HTTP request — binding the body, resolving the `Prefer:` header and query parameters, parsing a PATCH document — runs on the request thread, because the servlet request is recycled the moment the `202` returns.
+Only the request-context-free part — the persist — is handed to the managed executor.
+This is why the async path runs the input mapping and the database write off-thread but never builds a request-relative response there: a request-relative URL cannot be computed once the request is gone.
+
+== Composition
+
+* *HATEOAS* — an asynchronous `202 Accepted` carries no entity body, so there are no hypermedia links to add. When an operation is both HATEOAS-enabled and asynchronous, the asynchronous response shape wins for that operation.
+* *Security* — `@Secured` per-operation authorization still runs before the work is dispatched, so an unauthorized caller is rejected synchronously with `403` and nothing is enqueued.
+* *OpenAPI* — the generated `202 Accepted` response and the job `Location` are reflected in the generated OpenAPI document.
+
+== See Also
+
+* xref:bulk-operations.adoc[Bulk &amp; Filtered-Write Operations]
+* xref:security.adoc[Security (`@Secured` / `@RestrictedField`)]
+* xref:hateoas.adoc[HATEOAS / HAL / HAL-FORMS]

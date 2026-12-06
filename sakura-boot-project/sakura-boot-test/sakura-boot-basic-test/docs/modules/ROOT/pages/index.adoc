@@ -1,8 +1,0 @@
-= Sakura Boot — basic — test
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot — basic test module — main page documentation
-
-[discrete]
-=== Testing the basic features
-
-The documentation will be updated soon.

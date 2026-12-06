@@ -1,0 +1,15 @@
+{
+  "priority": 1,
+  "request": {
+    "urlPath": "/quotes",
+    "method": "POST",
+    "bodyPatterns": [
+      {
+        "matchesJsonPath": "$[?(@.reference == 'REJECT')]"
+      }
+    ]
+  },
+  "response": {
+    "status": 503
+  }
+}

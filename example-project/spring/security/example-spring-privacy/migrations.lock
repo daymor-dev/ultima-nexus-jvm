@@ -1,0 +1,6 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_customer id uuid not null, name varchar(255) not null, email varchar(255) not null, phone varchar(255), PRIMARY KEY (id)
+002 create_order id uuid not null, reference varchar(255) not null, total numeric not null, delivery_address varchar(255), customer_id uuid, PRIMARY KEY (id), INDEX idx_order_customer_id (customer_id)
+003 add_foreign_keys fk_order_customer_id FOREIGN KEY (customer_id) REFERENCES customer (id) ON DELETE SET NULL
+004 create_refresh_token id uuid not null, customer_id uuid not null, device_name varchar(255) not null, PRIMARY KEY (id), INDEX idx_refresh_token_customer_id (customer_id)

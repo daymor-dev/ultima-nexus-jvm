@@ -1,0 +1,9 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.file.image.renditions",
+      "type": "java.util.Map<java.lang.String,java.lang.String>",
+      "description": "Per-attachment overrides of image renditions, keyed <entity>.<attachment>.quality: the encoding quality (1 to 100) replacing the one the attachment declares."
+    }
+  ]
+}

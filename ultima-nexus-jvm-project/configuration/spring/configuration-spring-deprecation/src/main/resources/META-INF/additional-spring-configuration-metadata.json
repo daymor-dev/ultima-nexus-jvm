@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.openapi.deprecation.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Whether responses of deprecated operations carry the Deprecation, Sunset and Link headers.",
+      "defaultValue": true
+    }
+  ]
+}

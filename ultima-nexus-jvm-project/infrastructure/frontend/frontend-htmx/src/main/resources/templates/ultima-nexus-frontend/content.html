@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::pageContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Page</h1>
+</th:block>
+<th:block th:fragment="pageContent">
+    <section class="un-content" th:fragment="content">
+        <th:block th:each="block : ${blocks}">
+            <h2 class="un-heading" th:if="${block.kind == 'HEADING'}" th:text="${block.text}">Heading</h2>
+            <p class="un-paragraph" th:if="${block.kind == 'PARAGRAPH'}" th:text="${block.text}">Paragraph</p>
+            <div class="un-html" th:if="${block.kind == 'HTML'}" th:utext="${block.text}"></div>
+        </th:block>
+    </section>
+</th:block>
+</body>
+</html>

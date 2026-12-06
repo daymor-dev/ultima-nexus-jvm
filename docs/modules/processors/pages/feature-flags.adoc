@@ -1,0 +1,241 @@
+= Feature Flags (`@FeatureFlag`)
+:description: Turn a generated capability on or off in a running application without a redeploy — globally, per tenant, or for a slice of a rollout. One annotation names the flag; configuration decides what it currently means.
+:toc:
+:toclevels: 3
+
+A capability that is finished but not ready to release has to live somewhere. Keeping it on a branch delays integration; shipping it enabled forces a redeploy to take it back. `@FeatureFlag` gives it a third home: the code ships, and whether it is reachable is decided at runtime by configuration.
+
+== Adding it
+
+One coordinate brings in the gate and its configuration. Pick the one matching the stack:
+
+[source,kotlin]
+----
+// Blocking (Spring MVC)
+runtimeOnly("dev.daymor.ultimanexus.jvm:starter-spring-api-feature-flag:$version")
+
+// Reactive (WebFlux)
+runtimeOnly("dev.daymor.ultimanexus.jvm:starter-spring-api-feature-flag-reactive:$version")
+----
+
+The classic archetype starters already include the blocking one through `starter-spring-api`, and the reactive archetypes include the reactive one — so an application built on an archetype needs nothing added.
+
+The gate has to be on the *runtime* classpath. Nothing in the application is compiled against it, so a build tool that prunes unused dependencies may offer to remove it; doing so leaves the gate silently absent and a disabled capability serving its data.
+
+== One annotation
+
+`@FeatureFlag` names the flag that governs an entity's generated surface:
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+@FeatureFlag("new-checkout")
+public record Order(@Nullable UUID id, String reference, String customer) {}
+----
+
+Placed on an entity, the flag governs every generated endpoint of that entity. Placed on one business action, it governs that action alone and overrides the entity-level flag for it.
+
+The annotation never carries the rule. A developer decides *which* capability is gated and commits that in source; an operator decides *whether* it is on in each environment and changes that without a recompile.
+
+== The rule lives in configuration
+
+[source,properties]
+----
+ultima-nexus.feature-flags.enabled = true
+
+# On everywhere
+ultima-nexus.feature-flags.flags.new-checkout.enabled = true
+
+# On, but only for two tenants
+ultima-nexus.feature-flags.flags.pilot-dashboard.enabled = true
+ultima-nexus.feature-flags.flags.pilot-dashboard.tenants = acme,globex
+
+# On, for a quarter of the audience
+ultima-nexus.feature-flags.flags.beta-search.enabled = true
+ultima-nexus.feature-flags.flags.beta-search.rollout-percentage = 25
+----
+
+The three conditions narrow in order: a disabled flag is off for everyone; a flag restricted to tenants is off outside them; and a rollout percentage below `100` then admits only the matching slice of what remains.
+
+== A closed capability answers 404, not 403
+
+When a flag is off, the gated endpoints report `404 Not Found`.
+
+This is deliberate. A disabled capability is not an authorisation failure, and answering `403 Forbidden` would confirm to any caller that the endpoint exists — disclosing unreleased work to exactly the people a dark launch is meant to hide it from. A gated route is indistinguishable from one that was never deployed.
+
+== Rollouts are stable per subject
+
+A percentage rollout buckets on a stable identity — the tenant, or an explicit targeting key — never on a random value. A caller admitted to a 25% rollout stays admitted on every subsequent request instead of seeing the feature flicker between page loads.
+
+The flag name is mixed into that bucketing, so the same subjects are not always first into every rollout. Without it, one unlucky cohort would receive every new feature before anyone else.
+
+== Tenant-aware by default
+
+A flag evaluates against the tenant bound to the current request, so `enable for tenant X` needs no extra wiring:
+
+[source,java]
+----
+@GenerateStack
+@TenantScoped
+@FeatureFlag("pilot-dashboard")
+public record Dashboard(@Nullable UUID id, String title) {}
+----
+
+Set `tenantAware = false` to evaluate a flag globally instead.
+
+When no tenant can be resolved, a flag confined to named tenants evaluates *closed*. An unresolved tenant can never widen a flag's audience.
+
+=== Reactive applications
+
+Tenant-scoped flags work on the reactive stack as well as the servlet stack. The tenant is carried in the Reactor context and restored around each operator, so a reactive request evaluates against the same tenant a blocking one would — without it, a reactive request would evaluate as though no tenant were present and quietly widen a tenant-confined flag.
+
+The gate itself differs by stack: a blocking application is gated by a request interceptor, a reactive one by a web filter that resolves the handler without blocking the event loop. Both read the same marker and answer the same `404`, and each ships in its own starter so a reactive application never needs Spring MVC or the Servlet API on its classpath.
+
+== Surfaces without a request to close
+
+The web transports refuse a gated call before the handler runs. A service call, a consumed message, and a command-line invocation have already begun by then, so they guard at the top of the operation instead:
+
+[source,java]
+----
+public void placeOrder(final Order order) {
+
+    featureFlags.requireEnabled("new-checkout", FlagContext.forTenant(tenant));
+    repository.save(order);
+}
+----
+
+`requireEnabled` raises `FeatureDisabledException`, which the framework already maps the way it maps a missing entity — so a gated operation is reported as *absent* on every transport, not forbidden on some and absent on others. The exception carries the flag and the reason for logging, but its message names neither: the message reaches the caller, and naming the flag would disclose the capability the gate exists to hide.
+
+== An undeclared flag fails the build
+
+Naming a flag no rule defines is a compile error rather than a silent runtime default, so a typo cannot leave a capability permanently stuck on or off with nothing in the logs to explain it. Declare the application's flag names to the compiler to switch the check on:
+
+[source,kotlin]
+----
+tasks.withType<JavaCompile>().configureEach {
+    options.compilerArgs.add("-Aultimanexus.featureflags.declared=new-checkout,beta-search")
+}
+----
+
+The check is inactive when the argument is absent, so an application that has not opted in still compiles.
+
+== The frontend hides what the API refuses
+
+A generated action bound to a flag is *not rendered* when the flag is off — on both the Vaadin and htmx frontends, over both the service and client bindings. It is omitted rather than shown disabled: the backend answers `404` for it, so a greyed-out control would advertise a capability that does not exist for this caller.
+
+Both renderers apply the same neutral filter, so the two frontends cannot disagree with each other or with the API.
+
+== Backends
+
+[cols="1,3"]
+|===
+| Backend | When to use it
+
+| Configuration
+| The default. Rules live in the application's own configuration — no extra infrastructure, and enough for per-environment switches, tenant allow-lists, and percentage rollouts.
+
+| OpenFeature
+| A managed platform. The framework integrates the vendor-neutral OpenFeature standard rather than any one vendor's SDK, so Unleash, LaunchDarkly, ConfigCat, GO Feature Flag, and any other platform shipping an OpenFeature provider all work through the same adapter.
+|===
+
+Add the managed backend by putting an OpenFeature `Client` on the classpath and registering `OpenFeatureFlagProvider`; the configuration-backed default steps aside automatically.
+
+== Switching a flag at runtime
+
+By default the flags are read-only: the rules come from configuration and a change needs a restart or a configuration refresh.
+For an operator who must switch a capability on or off without either, add a writable override store.
+It is opt-in and changes nothing until it is configured.
+
+[source,properties]
+----
+ultima-nexus.feature-flags.store.type=jdbc      # or r2dbc; none (the default) keeps flags read-only
+ultima-nexus.feature-flags.store.refresh=PT15S  # how often other instances' writes are reloaded
+ultima-nexus.feature-flags.store.initialize-schema=true
+----
+
+The `featureflag-store` module ships with the feature-flag auto-configuration; the application needs a `JdbcClient` (`jdbc`) or `DatabaseClient` (`r2dbc`) in the application.
+Overrides are rows of one table, `feature_flag_override(name, enabled, updated_at)`, created at startup when missing. If a migration tool such as Flyway manages the schema, add `feature-flags` to the `ultimanexus.migration.frameworkTables` processor option, which puts the table in the generated migration and turns `store.initialize-schema` off by default (see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]); do not copy the DDL by hand. The store and its reloader are created only once the database is initialized (Flyway, Liquibase or a SQL script has run), so the first reload meets the table.
+
+An override replaces only the flag's *enabled* state: the configured tenant allow-list and rollout percentage stay in force, and an override of a flag with no configured rule creates a fully rolled-out rule.
+Evaluation reads an in-memory snapshot and never the database, so the request path is unchanged.
+A write updates the snapshot of the instance that took it at once, and every instance reloads the table on the `refresh` interval, so a multi-instance deployment converges within one interval.
+A failed reload is logged as a warning and the overrides last loaded stay in force; the next interval retries. The first reload runs at startup, after the database is initialized.
+
+Write your own store by implementing `FlagStore` (blocking) or `ReactiveFlagStore` (`overrides()`, `set(FlagOverride)`, `clear(name)`) and declaring it as a bean with `store.type` set; the table implementations back off when you do.
+
+=== The admin endpoint
+
+Opt in to an HTTP surface over the store:
+
+[source,properties]
+----
+ultima-nexus.feature-flags.admin.enabled=true
+ultima-nexus.feature-flags.admin.role=ADMIN     # the role a caller needs to switch a flag, without ROLE_
+ultima-nexus.feature-flags.admin.path=/flags    # below the API prefix
+----
+
+[cols="2,3"]
+|===
+| Route | Meaning
+
+| `GET /flags`
+| Every configured or overridden flag, to any signed-in caller (no role needed): `name`, `enabled` (after any override), `overridden`, `tenants`, `rolloutPercentage`.
+
+| `PUT /flags/\{name}` `{"enabled": false}`
+| Admin role only. Stores the override and returns the flag. `404` for a name no rule configures.
+
+| `DELETE /flags/\{name}`
+| Admin role only. Removes the override, so the configured value applies again.
+|===
+
+Every route answers `401` without a signed-in caller. `PUT` and `DELETE` answer `403` to a caller without the role; `GET` needs no role, so a client signed in as an ordinary user can read which flags are off and hide the matching controls, while only an administrator can switch them. This holds on both the servlet and the reactive stack; the checks use Spring Security's authentication, so the endpoint is registered only when Spring Security is on the classpath, and (on either stack) whenever `store.type` is set and `admin.enabled=true`, whether the store is the built-in table or your own bean.
+The switching routes are guarded by the role alone: keep them behind your usual authentication, and do not expose them publicly.
+
+== A flag outage never fails a request
+
+An evaluation cannot propagate a backend failure. When the flag backend is unreachable, the declared fallback applies and the decision reports why:
+
+[source,java]
+----
+FlagDecision decision = featureFlags.evaluate("new-checkout", context);
+
+decision.enabled();   // the answer
+decision.reason();    // ENABLED, DISABLED, TENANT_EXCLUDED, ROLLOUT_EXCLUDED, NOT_FOUND, ERROR
+----
+
+The reason distinguishes situations a bare boolean cannot: deliberately off, excluded by tenant, outside the rollout, undefined, or a backend that could not be reached. Those call for four different responses from an operator.
+
+`fallback` defaults to `false` — a gated capability stays closed when its rule is unknown, because an unreleased feature that failed *open* during an outage would expose exactly the work the flag was added to hide.
+
+== Calling the port directly
+
+Hand-written code evaluates flags through the same neutral port the generated code uses:
+
+[source,java]
+----
+@Service
+@RequiredArgsConstructor
+public class CheckoutService {
+
+    private final FeatureFlagPort featureFlags;
+    private final TenantFlagContextFactory contexts;
+
+    public Receipt checkout(Cart cart) {
+
+        if (featureFlags.isEnabled("new-checkout", contexts.current())) {
+
+            return newCheckout(cart);
+        }
+        return legacyCheckout(cart);
+    }
+}
+----
+
+`ReactiveFeatureFlagPort` is the reactive peer, returning a `Flow.Publisher` that emits one decision.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence]
+* xref:security.adoc[Security]
+* xref:multi-tenancy.adoc[Multi-Tenancy]

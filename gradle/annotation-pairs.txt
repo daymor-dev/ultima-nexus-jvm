@@ -1,0 +1,90 @@
+# Annotation-pair coverage matrix, read by `verifyFeatureCoverage` in the root build.gradle.kts.
+#
+# verifyFeatureCoverage already proves every annotation is used by some example. This file proves the annotations
+# are used TOGETHER: a constraint annotation (security, ownership, ...) and a surface annotation (frontend, REST, ...)
+# declared on the same example type, or on its package, so a declaration that reaches one surface and silently
+# not another has an example that can fail.
+#
+# Lines:
+#   constraint <name> = <Annotation>,<Annotation>...     annotations that declare a constraint
+#   surface <name> = <Annotation>,<Annotation>...        annotations that render a surface
+#   pair <constraint> x <surface> | <status> | <note>    one line per constraint x surface combination
+# Status:
+#   required  some example type declares both; an uncovered pair fails the build
+#   pending   no example declares both yet; reported as a warning (the note says what is missing); fails once covered
+#   na        the pair cannot apply; the note gives the technical reason; not checked
+# A constraint x surface combination with no pair line fails the build.
+
+constraint security = Secured,PreAuth,SecuredCrudApi
+constraint ownership = OwnedBy,OwnedThrough
+constraint restricted = RestrictedField,Masked
+constraint tenancy = TenantScoped
+constraint validation = NotBlank,NotNull,NotEmpty,Size,Min,Max,Pattern,Email,Positive
+
+surface frontend = GenerateFrontend
+surface rest = GenerateStack,ExposeRest
+surface reactive-rest = ExposeReactiveRest
+surface messaging = ExposeMessaging
+surface reactive-messaging = ExposeReactiveMessaging
+surface cli = ExposeCli
+surface graphql = ExposeGraphQl
+surface grpc = ExposeGrpc
+surface stream = ExposeStream
+surface client = GenerateClient
+surface export = Export,BatchExport
+
+pair security x frontend | required | 
+pair security x rest | required | 
+pair security x reactive-rest | required | 
+pair security x messaging | required | 
+pair security x reactive-messaging | required | 
+pair security x cli | required | 
+pair security x graphql | required | 
+pair security x grpc | required | 
+pair security x stream | required | 
+pair security x client | required | 
+pair security x export | required | 
+pair ownership x frontend | required | 
+pair ownership x rest | required | 
+pair ownership x reactive-rest | required | 
+pair ownership x messaging | required | 
+pair ownership x reactive-messaging | required | 
+pair ownership x cli | required | 
+pair ownership x graphql | na | @ExposeGraphQl refuses an @OwnedBy entity at compile time (GraphQlExposurePrecondition): ownership needs a generated DTO, which the generated resolver does not support
+pair ownership x grpc | required | 
+pair ownership x stream | na | @ExposeStream refuses an @OwnedBy entity at compile time (StreamTransportPrecondition): each change event carries the row snapshot to every subscriber, so the feed cannot narrow to the owner
+pair ownership x client | required | 
+pair ownership x export | required | 
+pair restricted x frontend | required | 
+pair restricted x rest | required | 
+pair restricted x reactive-rest | na | a reactive entity refuses @Secured(fieldAccess = true) at compile time (ReactiveCapabilityPrecondition): per-field masking runs in the blocking JSON serialiser, so a restricted field would be disclosed in full
+pair restricted x messaging | required | 
+pair restricted x reactive-messaging | na | a reactive entity refuses @Secured(fieldAccess = true) at compile time (ReactiveCapabilityPrecondition), and a @RestrictedField needs it: the per-field check is registered against the generated DTO, which the reactive stack does not use
+pair restricted x cli | required | 
+pair restricted x graphql | na | @ExposeGraphQl refuses @Secured(fieldAccess = true) at compile time (GraphQlExposurePrecondition): masking happens when the HTTP transport serialises JSON, which the GraphQL engine bypasses
+pair restricted x grpc | na | @ExposeGrpc refuses @Secured(fieldAccess = true) at compile time (GrpcExposurePrecondition): masking happens when a response is serialised to JSON, and a protobuf message would carry the field unmasked
+pair restricted x stream | na | @ExposeStream refuses @Secured(fieldAccess = true) at compile time (StreamTransportPrecondition): the event payload carries the row's restricted fields unmasked
+pair restricted x client | required | 
+pair restricted x export | required | 
+pair tenancy x frontend | required | 
+pair tenancy x rest | required | 
+pair tenancy x reactive-rest | na | a reactive entity refuses @TenantScoped at compile time (ReactiveCapabilityPrecondition): tenant confinement is Hibernate multi-tenancy, which the R2DBC adapter does not map, so the scope would be accepted and never applied
+pair tenancy x messaging | required | 
+pair tenancy x reactive-messaging | na | a reactive entity refuses @TenantScoped at compile time (ReactiveCapabilityPrecondition): tenant confinement is Hibernate's multi-tenancy, and the R2DBC adapter maps no ORM
+pair tenancy x cli | required | 
+pair tenancy x graphql | required | 
+pair tenancy x grpc | required | 
+pair tenancy x stream | required | 
+pair tenancy x client | required | 
+pair tenancy x export | required | 
+pair validation x frontend | required | 
+pair validation x rest | required | 
+pair validation x reactive-rest | required | 
+pair validation x messaging | required | 
+pair validation x reactive-messaging | required | 
+pair validation x cli | required | 
+pair validation x graphql | required | 
+pair validation x grpc | required | 
+pair validation x stream | required | 
+pair validation x client | required | 
+pair validation x export | required | 

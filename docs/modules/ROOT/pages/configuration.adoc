@@ -1,4 +1,897 @@
 = Configuration
-:description: Sakura boot configuration
+:description: Configuration options for Ultima Nexus JVM applications.
 
-The configuration documentation will be updated soon.
+Ultima Nexus follows Spring Boot conventions for configuration. The framework ships every default it has an opinion on **as code**, so a starter-based application runs with a production-grade configuration from an almost-empty `application.properties`. Every shipped default is contributed at the lowest property precedence, so any value you set always wins.
+
+== Framework-Shipped Defaults
+
+The starter contributes the following opinionated defaults through low-precedence property sources. You do **not** need to set any of them; set the property yourself only to override.
+
+[cols="3,1,4"]
+|===
+| Property | Default | Why the framework ships it
+
+| `spring.threads.virtual.enabled`
+| `true`
+| Runs request handling and the framework's managed executors on virtual threads. On Java 21+ the blocking service/JDBC stack scales like reactive code while staying imperative, so this is the right default for the generated servlet stack. Set to `false` to return to the platform-thread pool.
+
+| `server.http2.enabled`
+| `true` with TLS, unset otherwise
+| Enables HTTP/2 when the server terminates TLS itself (`server.ssl.bundle`, `server.ssl.key-store` or `server.ssl.certificate` is set), where clients negotiate `h2` through ALPN. A cleartext server stays on HTTP/1.1: reaching HTTP/2 there takes the `Upgrade: h2c` handshake, which RFC 9113 deprecates and which can stall a large response for clients such as the JDK `HttpClient` that upgrade every new cleartext connection. Set `server.http2.enabled=true` yourself to serve `h2c` to clients that use it with prior knowledge. The framework's own outbound clients follow the same rule — HTTP/1.1 to an `http://` URL, HTTP/2 over TLS — see xref:processors:http-client.adoc#http-version[HTTP Client].
+
+| `spring.jpa.open-in-view`
+| `false`
+| Closes the persistence context at the service boundary. The generated stack loads everything a response needs inside the `@Transactional` service, so leaving the session open for view rendering only hides accidental lazy loads and holds a connection longer. Set to `true` if you genuinely rely on the open session.
+
+| `spring.jpa.properties.hibernate.default_batch_fetch_size`
+| `64`
+| Loads lazy references and collections for a whole page of rows with one `IN (...)` query per association, instead of one query per row. A page of books reading each book's shelf costs one extra query, not one per book. Set a different size, or `1` to turn batch fetching off.
+
+| `spring.jackson.deserialization.fail-on-unknown-properties`
+| `true`
+| Rejects request bodies carrying fields the target type does not declare (Jackson disables this by default). Generated request DTOs intentionally omit server-owned fields; silently dropping an unknown field would let a client believe a value was accepted. Set to `false` for Jackson's lenient behaviour.
+
+| `spring.r2dbc.pool.max-acquire-time`, `spring.r2dbc.pool.max-create-connection-time`
+| `30s`, `5s`
+| Bounds the R2DBC connection pool, which Spring Boot leaves unlimited. A request waits at most 30 seconds for a free connection, and opening a connection to an unreachable database gives up after 5 seconds, instead of both waiting for ever. Applied wherever a reactive framework module is on the classpath. Detailed in <<bounded-startup>>.
+
+| Hibernate JDBC batching (`batch_size`, `order_inserts`, `order_updates`, `batch_versioned_data`)
+| see <<jpa-batching-defaults>>
+| Batched DML without per-application tuning. Detailed in the JPA Batching Defaults section below.
+|===
+
+These defaults are contributed by `EnvironmentPostProcessor` beans (registered via `META-INF/spring.factories`) in `configuration-spring-runtime`, `configuration-spring-jpa-runtime`, `configuration-spring-jackson-serializer` (all bundled with the base `starter-spring-base`), and `configuration-spring-jpa-batching` (bundled with the classic archetype). Overriding any of them is a normal property set in `application.properties`, `application.yml`, an environment variable, a command-line argument, or a profile — the framework's source sits below all of these.
+
+[source,properties]
+----
+# Example: opt out of a couple of the framework defaults
+spring.threads.virtual.enabled=false
+spring.jpa.open-in-view=true
+----
+
+[[bounded-startup]]
+== Bounded Startup and R2DBC Pool Defaults
+
+A reactive schema initializer must wait for its script to finish before the application is ready. A wait with no limit turns an unreachable database into a hang that never says why: the application neither starts nor fails. Every framework step that waits on the database at startup is therefore bounded by one property.
+
+[source,properties]
+----
+# The longest a startup step waits on the database (default 60s).
+ultima-nexus.startup.timeout = 120s
+----
+
+The bounded steps are the schema initializers of the reactive background-job queue, the reactive webhook registry, the reactive audit history, the AI usage ledger and the pgvector store, and the table the feature-flag store creates over R2DBC. When the database does not answer in time, startup fails with a message that names the step, the database and the property to raise. The database is shown from `spring.r2dbc.url` with any credentials and query parameters removed:
+
+----
+Startup gave up initialising the background-job schema against r2dbc:postgresql://db.internal:5432/orders:
+the database did not answer within 60000ms. Check that the database is reachable, or raise ultima-nexus.startup.timeout.
+----
+
+A database that answers with an error, such as a refused connection or a rejected script, fails startup at once with the same context and the original cause.
+
+Spring Boot creates the R2DBC connection pool and leaves its waits unlimited. The framework therefore sets two defaults, below every other property source:
+
+[cols="3,1,4"]
+|===
+| Property | Default | Meaning
+
+| `spring.r2dbc.pool.max-acquire-time`
+| `30s`
+| The longest a caller waits for a free connection when every pooled connection is in use.
+
+| `spring.r2dbc.pool.max-create-connection-time`
+| `5s`
+| The longest opening a new connection may take.
+|===
+
+No validation query is set by default. The framework does not own the pool, and the query depends on the database: set `spring.r2dbc.pool.validation-query` (for example `SELECT 1`) when the pool should test a connection before handing it out. Any of these values set in `application.properties`, the environment or a command-line argument replaces the default.
+
+[[bounded-calls]]
+== Bounded Blocking Calls
+
+Startup is not the only place the framework blocks on a reactive call. Four bridges wait on one while a request thread is held: `GovernedChatPort` and `GovernedEmbeddingPort` (the blocking AI ports behind the quota governor), the reactive-to-blocking step inside the governed AI ports (`ReactiveCalls`), and `ReactiveFrontendBridge` (the generated frontend accessors on a reactive stack). A stuck dependency behind any of them would pin the thread until the process restarts, so each wait is bounded by one property:
+
+[source,properties]
+----
+# The longest a blocking bridge waits for one reactive call (default 2m).
+ultima-nexus.call.timeout = 30s
+----
+
+When the limit passes, the call fails with a `CallBlockingException` (an `IllegalStateException`) naming what was awaited, the limit and the property to raise:
+
+----
+Gave up waiting for the embedding: no answer within 120000ms. Check the dependency behind it,
+raise ultima-nexus.call.timeout, or pass a longer timeout for this call.
+----
+
+On an HTTP route the exception does not surface as a `500`: the framework's exception auto-configuration answers it with `504 Gateway Timeout` on the servlet and the reactive stack alike, with a problem body that names what was awaited and the limit (see xref:infrastructure:error-responses.adoc#call-timeout[Error Responses]).
+
+A call that fails on its own is not wrapped; only the wait that ran out becomes this exception. For the AI ports the bound covers the whole call, including the time spent waiting for quota admission, so keep it above the quota policy's maximum wait.
+
+A single call can override the property. `GovernedChatPort` and `GovernedEmbeddingPort` have a constructor taking the timeout, and every `ReactiveFrontendBridge` method has an overload taking a `Duration`. Application code that blocks on its own reactive call uses the same helper: `CallBlocking.await("what is awaited", mono)` or `CallBlocking.await("what", mono, Duration.ofSeconds(5))`.
+
+The property is read from the Spring environment when the application starts, because the bridges are static and cannot be injected. Code outside Spring sets it with `CallBlocking.defaultTimeout(Duration)`.
+
+=== Which thread may block
+
+A blocking bridge parks the calling thread, so the thread has to be one that may block: a servlet thread, a Reactor `boundedElastic` thread or a virtual thread (all fine; the bound above applies on each). A Reactor `parallel`/`single` thread or a Netty event-loop thread must never block, because it serves many requests and Reactor's `block()` refuses it with an `IllegalStateException`. Hopping the wait to another scheduler would not help: the waiting thread is the caller's, so the event loop would still be stalled.
+
+The bridges therefore refuse first. On such a thread every bridge (`GovernedChatPort`, `GovernedEmbeddingPort`, `ReactiveCalls`, `ReactiveFrontendBridge`, `CallBlocking.await`) throws a `BlockingOnNonBlockingThreadException` (an `IllegalStateException`) _before_ it subscribes, so the reactive call is not started and no quota or database round trip is spent. The message names what was awaited, the thread and the way out:
+
+----
+Refused to block for the embedding on the non-blocking thread 'parallel-1': waiting there would stall every
+request the thread serves. Stay reactive and use the non-blocking path instead (CallBlocking.bounded(what, mono),
+or the reactive port), or run the blocking caller on a servlet, boundedElastic or virtual thread.
+----
+
+The non-blocking path is the primary one on a reactive stack: use `GovernedReactiveChatPort` / `GovernedReactiveEmbeddingPort`, call the reactive service directly instead of `ReactiveFrontendBridge`, and bound your own reactive call with the same property through `CallBlocking.bounded("what", mono)` (or `bounded("what", mono, Duration)`), which fails the `Mono` with the same `CallBlockingException` and therefore the same `504` mapping. Checked against the Reactor reference (schedulers and FAQ "wrap a blocking call", Reactor 3.8.x as pinned here) in October 2026.
+
+== What You Still Configure
+
+The framework deliberately does **not** default values that are genuinely specific to *your* application or deployment — defaulting them would either be meaningless or mask a missing production setting. These remain yours to set:
+
+[source,properties]
+----
+# This application's identity
+spring.application.name=myApplication
+
+# Datasource (credentials and URL are deployment-specific)
+spring.datasource.url=jdbc:postgresql://db:5432/mydb
+spring.datasource.username=...
+spring.datasource.password=...
+
+# Schema lifecycle — 'create-drop'/'update' for dev, 'validate' in production
+ultima-nexus.persistence.schema-mode=validate
+----
+
+[NOTE]
+====
+`spring.aot.enabled` is intentionally **not** shipped as a default. It is a JVM launch system property (`-Dspring.aot.enabled=true`) that is only meaningful for a jar that was AOT-processed at build time; defaulting it as an application property would be ignored or, on a non-AOT-processed jar, select AOT-generated bean definitions that do not exist. Enable AOT through your build and launch configuration, not through a framework default.
+====
+
+[#api-prefix]
+== REST API Path Prefix
+
+The framework mounts the JSON REST API under a path prefix so it never shares a URL space with the generated frontend. The prefix defaults to `/api` and is applied **only to the application's REST controllers** — a request to `/api/notes` reaches the JSON resource, while `/notes` is the Vaadin view and `/ui/notes` the htmx view (see xref:processors:frontend.adoc[Generated Frontend]).
+
+[source,properties]
+----
+# Override the REST API prefix (default /api). Set to a blank value to mount the API at the root.
+ultima-nexus.web.api-prefix=/api
+----
+
+The prefix is an application URL-design choice, not a servlet container context path. It is applied to the framework-generated (and any application-written) `@RestController` beans on whichever web stack the application runs — a `WebMvcConfigurer` on the servlet stack, a `WebFluxConfigurer` on the reactive stack — so a mono-repo that offers both a servlet and a reactive backend mounts its API on the same URL space either way. The same resolved prefix drives the framework's URL-based security rules and its hypermedia links, so all three stay consistent. Because it is scoped to the application's REST controllers, it does **not** move the OpenAPI document (`/v3/api-docs`), the Swagger UI, or the actuator endpoints, which keep their own well-known paths.
+
+[TIP]
+====
+Do **not** set `server.servlet.context-path=/api` to achieve this. A servlet context path is a whole-application, deployment-level prefix that would also pull the frontend, the OpenAPI document, and the actuator under `/api`. Use `ultima-nexus.web.api-prefix` to keep `/api` an API-only prefix. A context path remains available for genuine deployment needs (for example serving the whole application under `/myapp`) and composes with the API prefix.
+====
+
+[#api-versioning]
+== API Versioning
+
+`ultima-nexus.api-versioning.*` states how a request names the API version it wants, on the servlet stack (Spring MVC) and the reactive stack (WebFlux) alike. The framework translates the keys into Spring's native version resolvers, so an application never writes the bracket-keyed `spring.mvc.apiversion.use.media-type-parameter[application/vnd.application+json]`: written as a dotted key, the `/` and `+` of the media type are mangled and the context fails to start with an `InvalidMimeTypeException`.
+
+[source,properties]
+----
+# Version in a parameter of the Accept media type (Accept: application/vnd.application+json;version=2)
+ultima-nexus.api-versioning.use.media-type = application/vnd.application+json
+ultima-nexus.api-versioning.supported = 1,2
+ultima-nexus.api-versioning.default-version = 2
+----
+
+[cols="2,1,4"]
+|===
+| Key | Default | Meaning
+
+| `ultima-nexus.api-versioning.use.header`
+| unset
+| Request header that carries the version, for example `X-API-Version`.
+
+| `ultima-nexus.api-versioning.use.query-parameter`
+| unset
+| Query parameter that carries the version, for example `v`.
+
+| `ultima-nexus.api-versioning.use.path-segment`
+| unset
+| Zero-based index of the path segment that carries the version.
+
+| `ultima-nexus.api-versioning.use.media-type`
+| unset
+| Media type whose parameter carries the version, for example `application/vnd.application+json`.
+
+| `ultima-nexus.api-versioning.use.media-type-parameter`
+| `version`
+| Name of that media-type parameter.
+
+| `ultima-nexus.api-versioning.supported`
+| none
+| Versions the application accepts, comma-separated.
+
+| `ultima-nexus.api-versioning.default-version`
+| unset
+| Version assumed when a request names none.
+
+| `ultima-nexus.api-versioning.required`
+| Spring's default
+| Whether a request must name a version.
+
+| `ultima-nexus.api-versioning.detect-supported-versions`
+| Spring's default
+| Whether the supported versions are read from the `@RequestMapping(version = ...)` mappings of the controllers. Native key: `spring.mvc.apiversion.detect-supported`.
+|===
+
+A key that is not set contributes nothing. The strategies are additive: Spring tries each configured resolver in turn.
+
+The native `spring.mvc.apiversion.*` (servlet) and `spring.webflux.apiversion.*` (reactive) keys keep working. The wrapped keys are applied first and the native keys after them, so for a single-valued setting (default version, required, detect supported) the native key wins when both are set; resolvers and supported versions of both are combined. The `ApiVersioningConfiguration` that `@GenerateApplication` emits for `@ApiInfo(versioning = ...)` registers its resolver in the same way. See xref:configuration-inventory.adoc[Configuration Surface Inventory] for the other third-party properties and their status.
+
+[#wrapped-keys]
+== Wrapped Spring Keys
+
+Beyond API versioning, the framework wraps the third-party properties an application most often has to set. Each wrapped key lives in the `ultima-nexus.*` namespace, is typed (an unknown value fails the binding instead of being ignored) and translates into the Spring-native setting named in the tables. A wrapped key that is not set contributes nothing.
+
+**Precedence.** The translated value is registered below every ordinary property source and above the framework's shipped defaults. A native key set in `application.properties`, an environment variable or a command-line argument therefore wins over the wrapped key, and the wrapped key wins over a framework default. The deprecated alias `ultima-nexus.security.enabled=false`, described below, is the exception: it sits below every other source, so any key you set yourself wins.
+
+=== Persistence and schema
+
+[source,properties]
+----
+ultima-nexus.persistence.schema-mode = validate
+----
+
+[cols="3,2,3"]
+|===
+| Key | Translates into | Meaning
+
+| `ultima-nexus.persistence.schema-mode`
+| `spring.jpa.hibernate.ddl-auto`
+| What Hibernate does with the schema at startup: `none`, `validate`, `update`, `create` or `create-drop`.
+
+| `ultima-nexus.persistence.open-in-view`
+| `spring.jpa.open-in-view`
+| Whether the persistence context stays open for the whole web request. The framework default is `false`.
+
+| `ultima-nexus.persistence.batch-fetch-size`
+| `spring.jpa.properties.hibernate.default_batch_fetch_size`
+| Pending lazy references initialised per statement. The framework default is `64`.
+|===
+
+=== Migrations
+
+[source,properties]
+----
+ultima-nexus.migration.baseline-on-migrate = true
+ultima-nexus.migration.baseline-version = 0
+----
+
+[cols="3,2,3"]
+|===
+| Key | Translates into | Meaning
+
+| `ultima-nexus.migration.baseline-on-migrate`
+| `spring.flyway.baseline-on-migrate`
+| Lets Flyway baseline a non-empty schema that has no history table, so Flyway and Liquibase can share one schema.
+
+| `ultima-nexus.migration.baseline-version`
+| `spring.flyway.baseline-version`
+| Version of the baseline; `0` keeps every script applicable.
+
+| `ultima-nexus.migration.liquibase.enabled`
+| `spring.liquibase.enabled`
+| Whether Liquibase runs.
+
+| `ultima-nexus.migration.liquibase.change-log`
+| `spring.liquibase.change-log`
+| Master change log. The framework default is the generated one.
+|===
+
+=== OpenAPI documentation endpoints
+
+[source,properties]
+----
+ultima-nexus.openapi.ui-enabled = false
+ultima-nexus.openapi.api-docs-path = /openapi
+----
+
+[cols="3,2,3"]
+|===
+| Key | Translates into | Meaning
+
+| `ultima-nexus.openapi.ui-enabled`
+| `springdoc.swagger-ui.enabled`
+| Whether the Swagger UI is served.
+
+| `ultima-nexus.openapi.api-docs-enabled`
+| `springdoc.api-docs.enabled`
+| Whether the JSON specification endpoint is served.
+
+| `ultima-nexus.openapi.api-docs-path`
+| `springdoc.api-docs.path`
+| Path of the JSON specification endpoint.
+|===
+
+The `info` block and the `servers` of the specification are configured under `ultima-nexus.openapi.info.*` and `ultima-nexus.openapi.servers`, as before.
+
+=== Actuator exposure
+
+[source,properties]
+----
+ultima-nexus.observability.endpoints = health,info,prometheus
+ultima-nexus.observability.health-details = when-authorized
+ultima-nexus.observability.probes = true
+----
+
+[cols="3,3,3"]
+|===
+| Key | Translates into | Meaning
+
+| `ultima-nexus.observability.endpoints`
+| `management.endpoints.web.exposure.include`
+| Actuator endpoints exposed over HTTP, as a comma-separated or indexed list. Takes the place of the metrics starter's default list.
+
+| `ultima-nexus.observability.health-details`
+| `management.endpoint.health.show-details`
+| `never`, `when-authorized` or `always`.
+
+| `ultima-nexus.observability.probes`
+| `management.endpoint.health.probes.enabled`
+| Whether the liveness and readiness probes are served.
+
+| `ultima-nexus.observability.hibernate-statistics`
+| `spring.jpa.properties.hibernate.generate_statistics`
+| Whether Hibernate collects statistics for the metrics.
+|===
+
+=== Web, transport and client switches
+
+[source,properties]
+----
+ultima-nexus.graphql.graphiql-enabled = true
+ultima-nexus.grpc.port = 9090
+ultima-nexus.grpc.reflection-enabled = true
+ultima-nexus.hypermedia.hal-default = true
+ultima-nexus.http.connect-timeout = 2s
+ultima-nexus.http.read-timeout = 10s
+ultima-nexus.http.redirects = dont-follow
+ultima-nexus.http.ssl-bundle = partner-client
+----
+
+[cols="3,3,3"]
+|===
+| Key | Translates into | Meaning
+
+| `ultima-nexus.graphql.graphiql-enabled`
+| `spring.graphql.graphiql.enabled`
+| Serves the GraphiQL page at `/graphiql`.
+
+| `ultima-nexus.grpc.port`
+| `spring.grpc.server.port`
+| Port of the generated gRPC transport.
+
+| `ultima-nexus.grpc.reflection-enabled`
+| `spring.grpc.server.reflection.enabled`
+| Exposes the gRPC reflection service, so tools such as `grpcurl` list the services without the proto files.
+
+| `ultima-nexus.hypermedia.hal-default`
+| `spring.hateoas.use-hal-as-default-json-media-type`
+| Whether `application/json` responses carry HAL.
+
+| `ultima-nexus.http.connect-timeout`
+| `spring.http.clients.connect-timeout`
+| Connection timeout of every outbound HTTP client and of the webhook dispatcher. A duration such as `2s`.
+
+| `ultima-nexus.http.read-timeout`
+| `spring.http.clients.read-timeout`
+| Read timeout of the same clients.
+
+| `ultima-nexus.http.redirects`
+| `spring.http.clients.redirects`
+| `follow`, `follow-when-possible` or `dont-follow`.
+
+| `ultima-nexus.http.ssl-bundle`
+| `spring.http.clients.ssl.bundle`
+| Name of the SSL bundle the clients use.
+
+| `ultima-nexus.http.reactive-connector`
+| `spring.http.clients.reactive.connector`
+| Connector the reactive clients use.
+|===
+
+The per-service settings stay under `ultima-nexus.http.services.<name>.*`; the keys above are the defaults every service inherits.
+
+=== Messaging, discovery, batch, cache, logging and bulk
+
+[source,properties]
+----
+ultima-nexus.messaging.functions = orderSave,orderUpdate,orderDelete
+ultima-nexus.discovery.instances.billing = http://localhost:9201
+ultima-nexus.discovery.instances.logistics = http://localhost:9202,http://localhost:9203
+ultima-nexus.batch.launch-on-startup = false
+ultima-nexus.batch.initialize-schema = always
+ultima-nexus.cache.type = caffeine
+ultima-nexus.logging.file.path = ./log/
+ultima-nexus.logging.file.name = ${ultima-nexus.logging.file.path}application.log
+ultima-nexus.bulk.jdbc-batch-size = 100
+----
+
+[cols="3,3,3"]
+|===
+| Key | Translates into | Meaning
+
+| `ultima-nexus.messaging.functions`
+| `spring.cloud.function.definition`
+| The generated consumer functions to bind, as a comma-separated or indexed list. The framework joins them with the semicolon Spring Cloud Function expects.
+
+| `ultima-nexus.discovery.instances.<service>`
+| `spring.cloud.discovery.client.simple.instances.<service>[n].uri`
+| Static base URIs of a service, as a comma-separated or indexed list, for the simple discovery client.
+
+| `ultima-nexus.batch.launch-on-startup`
+| `spring.batch.job.enabled`
+| Whether Spring Batch launches every job at startup. Set `false` when jobs run on demand.
+
+| `ultima-nexus.batch.initialize-schema`
+| `spring.batch.jdbc.initialize-schema`
+| `always`, `embedded` or `never`: whether Spring Batch creates its job repository tables.
+
+| `ultima-nexus.cache.type`
+| `spring.cache.type`
+| Cache backend: `caffeine`, `redis`, `simple`, `none` and the other Spring Boot cache types.
+
+| `ultima-nexus.logging.file.path`
+| `logging.file.path`
+| Directory of the log file.
+
+| `ultima-nexus.logging.file.name`
+| `logging.file.name`
+| Name of the log file.
+
+| `ultima-nexus.bulk.jdbc-batch-size`
+| `spring.jpa.properties.hibernate.jdbc.batch_size`
+| Hibernate JDBC batch size behind bulk operations. The framework default is `50`; the bulk auto-configuration warns below `25`.
+|===
+
+Each module that owns a wrapped key ships the translation: `configuration-spring-graphql`, `-grpc`, `-http`, `-hateoas`, `-messaging`, `-discovery`, `-batch`, `-cache`, `-logging` and `-bulk`. The gRPC module comes with `starter-spring-base` and the reactive starter, the messaging module with the Kafka and RabbitMQ messaging starters. An application that wires the Spring Cloud Stream binder itself adds `configuration-spring-messaging` to use the key.
+
+=== Running without HTTP enforcement
+
+Security is switched per concern, never as one boolean, and Spring Security's auto-configurations are never excluded (no `spring.autoconfigure.exclude` is needed). The framework's data-layer security beans (`SecurityContextAccessor`, `OwnershipRegistry`, `OwnedDataErasure`, `OwnershipResolver`, `RestrictedFieldRegistry`, `FieldAuthorizer`) are always on: generated code, the export and the serializers need them whether or not HTTP requests are enforced. What an application may switch is the HTTP behaviour.
+
+[cols="2,1,3"]
+|===
+| Property | Default | Effect
+
+| `ultima-nexus.security.filter-chain.enabled`
+| `true`
+| `false` removes the framework's `SecurityFilterChain`; supply your own.
+
+| `ultima-nexus.security.filter-chain.mode`
+| `enforce`
+| `permit-all` keeps the chain but ends it with `anyRequest().permitAll()` and skips the entities' rules. For development and functional tests. Startup fails under a `prod` or `production` profile.
+
+| `ultima-nexus.security.filter-chain.csrf`
+| `AUTO`
+| `DISABLED` turns CSRF protection off, `ENABLED` forces it. In `permit-all` mode CSRF follows this policy unchanged.
+
+| `ultima-nexus.security.filter-chain.permit-health`
+| `true`
+| Whether the actuator health endpoint is reachable without a credential.
+
+| `ultima-nexus.security.method-security.enabled`
+| `true`
+| `false` leaves `@EnableMethodSecurity` (and the reactive peer) out, so the generated `@PreAuthorize` annotations are not evaluated.
+|===
+
+[source,properties]
+----
+# A development or test profile: no authentication, the data-layer security stays on
+ultima-nexus.security.filter-chain.mode = permit-all
+ultima-nexus.security.method-security.enabled = false
+----
+
+NOTE: Method security is independent of the chain mode. With `mode=permit-all` and method security still on, an anonymous call to a guarded method is refused with 403; switch method security off as well, or authenticate the test request.
+
+**Deprecated alias.** `ultima-nexus.security.enabled=false` still works and means exactly `filter-chain.mode=permit-all` plus `method-security.enabled=false`. It removes no bean and excludes no auto-configuration. A key you set yourself wins over the alias. Replace it with the per-concern keys; the configuration metadata marks it deprecated.
+
+**Deprecated keys warn at startup.** Every deprecated `ultima-nexus.*` key that you actually set logs one `WARN` line per start, naming the replacement key, for example `Property 'ultima-nexus.security.enabled' is deprecated and will be removed; use 'ultima-nexus.security.filter-chain.mode' instead.` The line is written through Spring Boot's deferred log, so it appears once logging is configured, in your application's own log format. The IDE shows the same replacement from the configuration metadata. As an optional, temporary aid while upgrading, you can add `spring-boot-properties-migrator` to your own application to have Spring Boot report and translate renamed properties; it is not a framework dependency and should be removed once the keys are migrated.
+
+== Application Properties
+
+Ultima Nexus uses standard Spring Boot properties for database and server configuration.
+See the https://docs.spring.io/spring-boot/appendix/application-properties/[Spring Boot reference^] for the full list.
+
+== Pagination
+
+The framework's offset-pagination defaults are tuned for typical REST APIs. Override per-application via `application.properties`:
+
+[source,properties]
+----
+# Default page size when ?size= is omitted
+ultima-nexus.pagination.default-size=20
+
+# Upper bound on ?size= (clamped silently)
+ultima-nexus.pagination.max-size=100
+
+# Whether ?total= defaults to true (when true, every page query
+# also issues a count query — disable when totals aren't needed).
+ultima-nexus.pagination.default-request-total=false
+----
+
+These properties are bound by the auto-configuration in `configuration-spring-pagination`, which also registers the `PageRequestArgumentResolver` that translates `?page=`, `?size=`, `?sort=`, `?total=`, `?cursor=`, `?after=`, and `?before=` query parameters into a `FindAllQuery<T>` for any `@GenerateStack`-emitted controller. Pages are numbered from 1: `?page=` absent means the first page, and a `?page=` below 1 is refused with `400` rather than served as the first page, so a client counting from 0 learns it at once instead of reading page 1 twice. An oversized `?size=` is capped at `max-size`, and an unreadable one falls back to the default.
+Cursor-mode pagination is opt-in per request: pass `?cursor=true` for the initial page, then continue with `?after=<token>` or `?before=<token>`.
+Each row in a cursor-mode response carries one `cursors[]` entry holding both the raw `keyset` (the boundary values, for inspection) and an opaque `token` — the exact string to echo back as `?after=` / `?before=`.
+A client paginates by copying the `token` from the first or last `cursors[]` entry of the current page; it never re-encodes the keyset itself.
+The token format is produced by the configured `CursorEncoder` bean (default `Base64CursorEncoder`, URL-safe base64); register a competing `CursorEncoder` bean to substitute a signed or encrypted format, and both the response serializer and the `?after=` / `?before=` argument resolver pick it up.
+
+[source,json]
+----
+{
+  "content": [ /* ... rows ... */ ],
+  "cursors": [
+    { "keyset": { "name": "Acme", "id": "…" }, "token": "c3M…" }
+  ],
+  "pageRequest": { "size": 20, "cursor": true }
+}
+----
+
+See xref:processors:annotations.adoc#queryable[`@Queryable`] for the source-level configuration and the response shape.
+
+== Serializer Choice
+
+Ultima Nexus supports two serializers:
+
+[cols="1,1,1"]
+|===
+| Serializer | Performance | Flexibility
+
+| **DSL-JSON**
+| Faster (no reflection)
+| Less flexible — requires compile-time descriptors
+
+| **Jackson**
+| Standard performance
+| More flexible — handles any POJO
+|===
+
+`starter-spring-base` — and therefore every archetype built on it — auto-configures Jackson by default. To switch to DSL-JSON, add its auto-configuration module:
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:configuration-spring-dsljson-serializer:{release-version}")
+}
+----
+
+=== Temporal Types Under DSL-JSON
+
+DSL-JSON serialises every `java.time` type the framework generates for **except `java.time.Instant`**, for which its `JavaTimeConverter` ships no reader or writer.
+`LocalDate`, `LocalTime`, `LocalDateTime`, `OffsetDateTime`, `OffsetTime`, `ZonedDateTime` and `Duration` all work untouched.
+
+An entity declaring an `Instant` is rejected at compile time, on the entity itself, naming `OffsetDateTime` as the replacement:
+
+[source,java]
+----
+// Rejected under DSL-JSON
+public record PlayEvent(@Nullable UUID id, Instant playedAt) { }
+
+// Accepted, and it keeps the offset a UTC instant discards
+public record PlayEvent(@Nullable UUID id, OffsetDateTime playedAt) { }
+----
+
+The check runs only when DSL-JSON is the serializer, so an application on Jackson uses `Instant` freely.
+Without it the failure surfaces from DSL-JSON's own processor against the *generated* entity — a file you did not write — advising you to "register a custom converter", which is not actionable from the annotated record.
+
+== Misspelled Property Names Are Reported
+
+A property the framework does not recognise is normally discarded in silence, and the owning
+record's documented fallback applies instead. That makes a typo indistinguishable from correct
+configuration until something depends on the difference.
+
+The concrete case: `ultima-nexus.file.local.root` instead of `ultima-nexus.file.base-path`.
+Nothing binds it, so the file store fell back to `ultima-nexus-files` under the system temp
+directory. Uploads, downloads, byte ranges and every test kept passing — and the whole media
+library vanished the first time `/tmp` was cleared, leaving every row with the right filename
+and size and no bytes behind it.
+
+The framework checks its own namespace at startup and reports each unrecognised key with
+the key it was probably meant to be:
+
+----
+WARN  Unrecognised ultima-nexus configuration property. Each is being ignored, so the
+      framework's own default applies instead:
+  - ultima-nexus.file.local.root (did you mean ultima-nexus.file.base-path?)
+Set ultima-nexus.config.strict-namespace=true to fail startup on this instead.
+----
+
+Only the `ultima-nexus.*` prefix is judged — `spring.*` and third-party keys are never
+reported. Every property source is read, including system properties and environment
+variables, which is where a typo passed on a command line arrives. A key spelled
+`ULTIMA_NEXUS_FILE_BASE_PATH` or `ultima-nexus.file.basePath` is recognised as the same
+property, and a declared key covers everything beneath it, so a map-valued property set under
+arbitrary sub-keys is not reported.
+
+=== Configuration
+
+[cols="2,1,3"]
+|===
+|Property |Default |Description
+
+|`ultima-nexus.config.strict-namespace`
+|`false`
+|Fail startup instead of warning. The right setting when configuration is generated rather
+than hand-written; left off by default because the known-key set is only as complete as the
+metadata on the classpath, and configuration shared across versions may legitimately carry a
+key a newer release understands.
+|===
+
+NOTE: The check knows which keys exist from the `spring-configuration-metadata.json` every
+framework module binding `ultima-nexus.*` configuration ships: generated at build time from its
+`@ConfigurationProperties` types, plus the keys it reads directly, such as a feature's `enabled`
+switch. With no metadata on the classpath the check does nothing rather than reporting every key
+as unknown.
+
+== Auto-Configuration Classes
+
+Ultima Nexus provides the following Spring Boot auto-configurations:
+
+[cols="2,3"]
+|===
+| Class | Activates when
+
+| `DslJsonSerializerAutoConfig`
+| DSL-JSON is on the classpath
+
+| `JacksonSerializerAutoConfig`
+| An `ObjectMapper` bean is present (`@ConditionalOnBean`)
+
+| `DslJsonHttpMessageConverterAutoConfig`
+| DSL-JSON + Spring Web are on the classpath (in `configuration-spring-web-dsljson-serializer`)
+
+| `DslJsonAutoConfiguration`
+| DSL-JSON + Spring Web MVC are on the classpath (in `configuration-spring-web-mvc-dsljson-serializer`)
+
+| `JpaAuditingAutoConfig`
+| Spring Data JPA is on the classpath, the context has a JPA `EntityManagerFactory` **and** no `AuditingHandler` bean exists (in `configuration-spring-jpa-auditing`, bundled with the classic archetype)
+
+| `SpringSecurityAuditorAwareAutoConfig`
+| Spring Security is on the classpath **and** no `AuditorAware` bean exists (in `configuration-spring-auditing`, which has no JPA dependency; bundled with the classic archetype, the base JDBC and jOOQ persistence starters and the reactive starter)
+
+| `SpringSecurityReactiveAuditorAwareAutoConfig`
+| Spring Security and Reactor are on the classpath **and** no `ReactiveAuditorAware` bean exists (in `configuration-spring-auditing`, bundled with the reactive starter)
+
+| `JpaBatchingDefaultsPostProcessor`
+| Always active when the module is on the classpath — contributes Hibernate JDBC batching defaults at lowest precedence (in `configuration-spring-jpa-batching`, bundled with the classic archetype)
+
+| `RuntimeDefaultsPostProcessor`
+| Always active when the module is on the classpath — contributes the `spring.threads.virtual.enabled` and `server.http2.enabled` defaults at lowest precedence (in `configuration-spring-runtime`, bundled with the base starter)
+
+| `JpaRuntimeDefaultsPostProcessor`
+| Always active when the module is on the classpath — contributes the `spring.jpa.open-in-view=false` and `spring.jpa.properties.hibernate.default_batch_fetch_size=64` defaults at lowest precedence (in `configuration-spring-jpa-runtime`, bundled with the base starter)
+
+| `FfmpegImageRenditionAutoConfig`
+| The `file-image-ffmpeg` module is on the classpath **and** no `ImageRenditionPort` bean exists — registers the ffmpeg renderer behind `@ImageRenditions`, configured from `ultima-nexus.file.image.ffmpeg.*` (in `configuration-spring-file`, pulled in by `starter-spring-file-image-ffmpeg`; see xref:processors:file-storage.adoc#image-renditions[Image renditions])
+| `DerivationJobTuningAutoConfig`
+| The job contract is on the classpath **and** no `JobDefinitionTuning` bean exists — tunes the concurrency, deadline and retry policy of each generated background derivation from `ultima-nexus.file.derivation.jobs[<kind>].*` (in `configuration-spring-file`; see xref:processors:audio-renditions.adoc#_tuning_the_job[Tuning the job])
+
+| `FfmpegAudioRenditionAutoConfig`
+| The `file-audio-ffmpeg` module is on the classpath **and** no `AudioRenditionPort` bean exists — registers the ffmpeg renderer behind `AudioRenditionDerivation`, configured from `ultima-nexus.file.audio.ffmpeg.*` (in `configuration-spring-file`, pulled in by `starter-spring-file-audio-ffmpeg`; see xref:processors:audio-renditions.adoc[Audio renditions])
+|===
+
+All auto-configurations use `@ConditionalOnClass` and `@ConditionalOnMissingBean`, so you can override any bean by defining your own.
+
+=== JPA Auditing
+
+`JpaAuditingAutoConfig` enables Spring Data JPA's `@EnableJpaAuditing` globally for the application context. It is bundled transitively via `starter-spring-classic-backend`, so any project on the classic archetype gets auditing wired automatically. It applies only when the context has a JPA `EntityManagerFactory`: a Spring Data JDBC or jOOQ application keeps Spring Data JPA on its classpath through the shared starters but runs no JPA, and its store stamps the audit columns itself with the same `AuditorAware<String>`.
+
+When the framework generates an entity from `@EntityConfig(auditable = true)`, it adds four Spring Data auditing annotations to the entity:
+
+[cols="1,2"]
+|===
+| Field | Populated by
+
+| `@CreatedDate private Instant createdAt;`
+| Spring Data's `DateTimeProvider` (`Instant.now()` by default)
+
+| `@LastModifiedDate private Instant lastModifiedAt;`
+| Spring Data's `DateTimeProvider` on every update
+
+| `@CreatedBy private String createdBy;`
+| `SpringSecurityAuditorAware` when Spring Security is on the classpath; otherwise `null` until you register an `AuditorAware<String>` bean
+
+| `@LastModifiedBy private String lastModifiedBy;`
+| `SpringSecurityAuditorAware` when Spring Security is on the classpath; otherwise `null` until you register an `AuditorAware<String>` bean
+|===
+
+When Spring Security is on the classpath, `SpringSecurityAuditorAwareAutoConfig` (in the store-independent `configuration-spring-auditing` module, so it needs no JPA) registers a default `AuditorAware<String>` that returns the authenticated principal's name from the current `SecurityContext`, filtering out unauthenticated and anonymous sessions. No code is required — the `by` fields populate automatically on secured requests and stay `null` (rather than falling through to a placeholder) on unauthenticated ones.
+
+To customise, declare your own `AuditorAware<String>` bean. The auto-config backs off via `@ConditionalOnMissingBean`:
+
+[source,java]
+----
+@Bean
+public AuditorAware<String> auditorAware() {
+    // Your custom logic — e.g., resolve a UserDetails, extract a claim,
+    // fall back to a default value, etc.
+    return () -> Optional.ofNullable(SecurityContextHolder.getContext())
+        .map(SecurityContext::getAuthentication)
+        .filter(Authentication::isAuthenticated)
+        .map(auth -> ((UserDetails) auth.getPrincipal()).getUsername());
+}
+----
+
+Applications without Spring Security see no default `AuditorAware`. The generated `createdBy` / `lastModifiedBy` fields stay `null` until you register your own bean — the framework does not invent a placeholder value, which keeps misconfigurations visible.
+
+==== One auditor for every store
+
+The author of an audit column is decided in one place whatever the store. JPA reads the `AuditorAware<String>` through Spring Data's auditing listener; the generated adapters of Spring Data JDBC and jOOQ read the same bean when they stamp a write; and the generated adapter of Spring Data R2DBC reads a `ReactiveAuditorAware<String>`, because on a reactive chain the principal lives in the Reactor context of the request and not in a thread-local. `SpringSecurityReactiveAuditorAwareAutoConfig` registers that reactive variant over `ReactiveSecurityContextHolder` under the same rules: the authenticated, non-anonymous principal's name; backed off by your own `ReactiveAuditorAware` bean; the `ultima-nexus.security.auditor.claim` property selects the JWT-claim variant. A write made outside a request (a message consumer, a scheduled job) has no principal in its context, so its author is `null` unless it runs under a principal the application establishes.
+
+[source,java]
+----
+@Bean
+public ReactiveAuditorAware<String> reactiveAuditorAware() {
+    // Your custom logic over the Reactor context.
+    return () -> Mono.deferContextual(context -> Mono.justOrEmpty(context.<String>getOrEmpty("tenantUser")));
+}
+----
+
+With several `AuditorAware` (or `ReactiveAuditorAware`) beans the first stamped write fails rather than choosing one; the auditor is resolved when a write is stamped, so building the adapter cannot fail.
+
+==== Using Auditing Without the Classic Archetype
+
+Projects that depend on `starter-spring-base` do **not** get JPA auditing by default. Add the configuration module explicitly (the store-independent `configuration-spring-auditing` it depends on is then present too):
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:configuration-spring-jpa-auditing:{release-version}")
+}
+----
+
+==== Overriding the Auto-Configuration
+
+Declare your own `@EnableJpaAuditing` (or an `AuditingHandler` bean) anywhere in your application configuration. The `@ConditionalOnMissingBean(AuditingHandler.class)` guard on `JpaAuditingAutoConfig` causes it to back off silently, so there is no conflict.
+
+[#jpa-batching-defaults]
+=== JPA Batching Defaults
+
+`JpaBatchingDefaultsPostProcessor` contributes Hibernate JDBC batching defaults to the Spring `Environment` via a `MapPropertySource` registered at **lowest precedence**. Any value the application sets in `application.yml`, `application.properties`, environment variables, or command-line arguments naturally wins — no `@ConditionalOnMissingProperty` guard is needed because Spring resolves property sources in declaration order.
+
+[cols="3,1,4"]
+|===
+| Property | Default | Why
+
+| `spring.jpa.properties.hibernate.jdbc.batch_size`
+| `50`
+| Middle of the commonly-recommended `20–100` range; amortises network round-trips without over-buffering driver memory.
+
+| `spring.jpa.properties.hibernate.order_inserts`
+| `true`
+| Groups `INSERT` statements by table so Hibernate can build larger batches.
+
+| `spring.jpa.properties.hibernate.order_updates`
+| `true`
+| Same as `order_inserts` for `UPDATE` statements.
+
+| `spring.jpa.properties.hibernate.jdbc.batch_versioned_data`
+| `true`
+| Enables batching for `@Version`-locked entities. Safe on Hibernate 7.
+|===
+
+[NOTE]
+====
+Hibernate does **not** batch inserts for entities using `GenerationType.IDENTITY` (the insert must round-trip to retrieve the generated key). The framework's default `UUIDv7` strategy, `SEQUENCE`, and `TSID` all batch correctly. Entities that explicitly use `@Id(strategy = IDENTITY)` are simply not batched — the defaults remain harmless.
+====
+
+Override any default with a standard Spring property:
+
+[source,yaml]
+----
+spring:
+  jpa:
+    properties:
+      hibernate:
+        jdbc:
+          batch_size: 100
+----
+
+==== Using Batching Defaults Without the Classic Archetype
+
+Projects using `starter-spring-base` do not get the defaults. Add the configuration module explicitly:
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:configuration-spring-jpa-batching:{release-version}")
+}
+----
+
+== Customization Points
+
+=== Custom Exception Handling
+
+Override the default `ControllerExceptionHandler` by defining your own `@ControllerAdvice`:
+
+[source,java]
+----
+@ControllerAdvice
+public class CustomExceptionHandler {
+
+    @ExceptionHandler(NotFoundException.class)
+    public ResponseEntity<ErrorResponse> handleNotFound(NotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+            .body(new ErrorResponse(ex.getMessage()));
+    }
+}
+----
+
+=== Custom Repository Methods
+
+Extend the generated repository by creating your own interface:
+
+[source,java]
+----
+public interface CompanyCustomRepository {
+    List<Company> findByNameContaining(String fragment);
+}
+----
+
+== Gradle Plugin Configuration
+
+When using the Ultima Nexus Gradle plugins, configure via `gradle.properties`:
+
+[source,properties]
+----
+# Quality checks
+checkstyle.headerFile=config/checkstyle/headerFile.txt
+pmd.ruleSetFile=config/pmd/pmdRuleset.xml
+spotbugs.useAuxClasspath=true
+
+# Build performance
+org.gradle.parallel=true
+org.gradle.caching=true
+org.gradle.configuration-cache=true
+org.gradle.vfs.watch=true
+org.gradle.workers.max=6
+org.gradle.jvmargs=-Xmx2g -Xms256m -XX:MaxMetaspaceSize=384m -XX:+UseParallelGC -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError
+kotlin.daemon.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=256m
+----
+
+See xref:ultima-nexus-jvm-gradle-plugins::quick-start.adoc[Gradle Plugins Quick Start] for the full list.
+
+=== Build Memory Tuning
+
+Ultima Nexus runs Checkstyle, PMD, and SpotBugs as forked worker processes during builds. The following `gradle.properties` settings control memory usage:
+
+[source,properties]
+----
+# Limit parallel workers — prevents OOM when quality tools run across
+# many modules simultaneously. Default without this is one per CPU core.
+org.gradle.workers.max=6
+
+# Gradle daemon heap — 2 GB is sufficient for compiling 60+ modules
+# with annotation processing.
+org.gradle.jvmargs=-Xmx2g -Xms256m -XX:MaxMetaspaceSize=384m \
+  -XX:+UseParallelGC -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError
+
+# Kotlin daemon — only compiles build.gradle.kts scripts.
+kotlin.daemon.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=256m
+----
+
+[cols="2,1,3"]
+|===
+|Property |Recommended |Notes
+
+|`org.gradle.workers.max`
+|`6`
+|Reduce to `4` if builds fail with worker daemon timeouts. Increase on machines with 32 GB+ RAM.
+
+|`org.gradle.jvmargs` `-Xmx`
+|`2g`
+|Higher values risk starving worker processes. Override in `~/.gradle/gradle.properties` if needed.
+
+|`kotlin.daemon.jvmargs` `-Xmx`
+|`1g`
+|Only compiles Gradle Kotlin DSL scripts, not application source code.
+|===
+
+TIP: Override locally in `~/.gradle/gradle.properties` (user-level) to avoid modifying the project's tracked file.

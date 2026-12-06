@@ -1,0 +1,146 @@
+= Annotation Processors
+:description: Compile-time code generation for JPA entities in Ultima Nexus JVM.
+
+Ultima Nexus JVM includes annotation processors that **generate complete hexagonal CRUD stacks at compile time**, eliminating the need to hand-write entities, repositories, services, adapters, and controllers.
+
+The system is organized in three tiers:
+
+* **Tier 1** (`@GenerateEntity`, `@GenerateRepository`, etc.) -- Generate individual layers.
+* **Tier 2** (`@GenerateStack`) -- Generate all six layers from a single annotation.
+* **Tier 3** (`@GenerateApplication`) -- Generate an entire multi-entity application from inner type definitions.
+
+== Why Compile-Time Code Generation?
+
+Traditional approaches to reducing entity boilerplate rely on compile-time bytecode manipulation (e.g., Lombok) that is invisible to source-level tools, or manual coding.
+Ultima Nexus takes a different path: **annotation processing during compilation**.
+
+[cols="1,2"]
+|===
+| Approach | Trade-off
+
+| Manual coding
+| Full control but tedious, error-prone, and hard to maintain across many entities.
+
+| Compile-time bytecode manipulation (Lombok)
+| Convenient but invisible to source-level static analysis, debuggers, and IDE navigation. Requires a plugin and can break with Java upgrades.
+
+| *Compile-time generation (Ultima Nexus)*
+| Generated source code is visible, debuggable, and compatible with all tooling. Zero runtime overhead.
+|===
+
+== How It Works
+
+The generation pipeline has three stages that run automatically during `javac` compilation:
+
+----
+Source type             Annotation Processor             Generated entity
+(@GenerateEntity)  ───────────────────>  build/generated/sources/
+                                             annotationProcessor/java/main/
+----
+
+1. **You define a source type** -- an interface, abstract class, concrete class, or record -- and annotate it with `@GenerateEntity`.
+2. **The annotation processor runs during compilation.** It inspects the source type, extracts properties (from getters, fields, or record components), resolves the identifier type, and determines the relationship to the `Identifiable` interface.
+3. **A complete JPA entity class is generated** in the same package as the source type, with the suffix `Entity` (e.g., `Company` becomes `CompanyEntity`).
+
+The generated entity includes:
+
+* JPA annotations (`@Entity`, `@Table`, `@Id`, `@GeneratedValue`, `@Column`)
+* All property fields with their user-supplied annotations propagated
+* A no-arg constructor (required by JPA) and a private all-args constructor
+* Getters for every property
+* A `builder()` / `toBuilder()` API (similar to Lombok's `@Builder(toBuilder = true)`)
+* Correct `equals`, `hashCode`, and `compareTo` methods
+* A deterministic `serialVersionUID`
+
+== Modules
+
+The annotation processing system is split into the following modules:
+
+[cols="2,3"]
+|===
+| Module | Purpose
+
+| `annotation-jvm`
+| Contains all code-generation annotations (`@GenerateEntity`, `@GenerateStack`, `@Queryable`, `@GenerateApplication`, Tier 1 annotations, and `CrudOperation` enum). This is the only compile-time dependency your code needs.
+
+| `processor-java-common`
+| Shared utilities: property extraction, ID field resolution, type hierarchy walking, builder generation, identity method templates, naming conventions.
+
+| `processor-java-jpa`
+| Entity processor (`JpaGenerateEntityProcessor`). Generates JPA 3.2 entity classes with plain Java `getClass()`-based identity methods.
+
+| `processor-java-hibernate`
+| Hibernate-aware extension of the entity processor (`HibernateEntityGenerationExtension`); it registers no processor of its own. Contributes Hibernate-proxy-aware identity methods and Hibernate-specific annotations (`@UuidGenerator`, `@NaturalId`, `@SoftDelete`).
+
+| `processor-java-spring`
+| Tier 1 generators and processors for individual hexagonal layers (repository, output port, service, input adapter, controller).
+
+| `processor-java-spring-stack`
+| Tier 2 processor (`StackProcessor`). Generates a complete CRUD stack from `@GenerateStack`.
+
+| `processor-java-spring-application`
+| Tier 3 processor (`ApplicationProcessor`). Generates a complete application from `@GenerateApplication`.
+
+| `processor-java-spring-hibernate`
+| Aggregate bundle for Spring Boot + Hibernate (the one you add as `annotationProcessor` in most cases).
+|===
+
+== Which Processor to Use
+
+Choose the processor based on your persistence provider:
+
+Plain JPA (`processor-java-jpa`)::
+Use when you do *not* use Hibernate, or when your entities are never loaded lazily.
+The generated identity methods use `getClass()` for type comparison.
+
+Hibernate (`processor-java-spring-hibernate`)::
+Use when Hibernate is your JPA provider (the most common case with Spring Boot).
+This aggregate module pulls in `processor-java-jpa` plus the Hibernate extensions, which unwrap `HibernateProxy` before comparing classes and emit Hibernate-specific annotations (`@UuidGenerator`, `@NaturalId`, `@SoftDelete`).
+
+TIP: The Ultima Nexus starters automatically configure the Hibernate processor when Hibernate is on the classpath. If you use a starter, no manual processor selection is needed.
+
+== Supported Source Kinds
+
+The processor accepts four kinds of annotated types:
+
+[cols="1,3,2"]
+|===
+| Kind | Requirements | Generated relationship
+
+| Interface
+| Must extend `Identifiable<I>`. Properties extracted from getter methods.
+| `CompanyEntity implements Company`
+
+| Abstract class
+| Must implement `Identifiable<I>`. Properties extracted from abstract getter methods.
+| `CompanyEntity extends Company`
+
+| Concrete class
+| Must declare an `id` field. Properties extracted from declared fields.
+| `CompanyEntity implements Identifiable<I>`
+
+| Record
+| Must declare an `id` component. Properties extracted from record components.
+| `CompanyEntity implements Identifiable<I>`
+|===
+
+== Quick Example
+
+Define a record and let the processor generate the entire CRUD stack:
+
+[source,java]
+----
+@GenerateStack
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+At compile time, the processor generates six classes:
+
+* `CompanyEntity` -- JPA entity with builder, identity methods, `@Entity`, `@Table`
+* `CompanyRepository` -- Spring Data JPA interface
+* `CompanyOutputPort` -- `@Component` delegating to repository
+* `CompanyService` -- `@Service` delegating to output port
+* `CompanyInputAdapter` -- `@Component` with Adaptable chains
+* `CompanyController` -- `@RestController` at `/companies`
+
+See xref:annotations.adoc[Annotations] for the full annotation reference and xref:generated-code.adoc[Generated Code] for a detailed look at the output.

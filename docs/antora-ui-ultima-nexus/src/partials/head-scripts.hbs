@@ -1,0 +1,19 @@
+    <script>
+    (function(){var s=localStorage.getItem('theme');if(s)document.documentElement.setAttribute('data-theme',s)})();
+    document.addEventListener('DOMContentLoaded',function(){
+      var btn=document.getElementById('theme-toggle-btn');
+      if(btn)btn.addEventListener('click',function(){
+        var h=document.documentElement;
+        var n=h.getAttribute('data-theme')==='dark'?'light':'dark';
+        h.setAttribute('data-theme',n);
+        localStorage.setItem('theme',n);
+      });
+    });
+    </script>
+    {{#with site.keys.googleAnalytics}}
+    <script async src="https://www.googletagmanager.com/gtag/js?id={{this}}"></script>
+    <script>function gtag(){dataLayer.push(arguments)};window.dataLayer=window.dataLayer||[];gtag('js',new Date());gtag('config','{{this}}')</script>
+    {{/with}}
+    {{!--
+    <script>var uiRootPath = '{{{uiRootPath}}}'</script>
+    --}}

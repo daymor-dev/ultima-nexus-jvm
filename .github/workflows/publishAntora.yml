@@ -1,50 +1,57 @@
 name: Publish to GitHub Pages
-on:
-  push:
-    branches: [ main ]
-  # Allows you to run this workflow manually from the Actions tab
-  workflow_dispatch:
-concurrency:
-  group: github-pages
-  cancel-in-progress: false
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
+
 permissions:
   contents: read
   pages: write
   id-token: write
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v6
+
       - name: Configure Pages
         uses: actions/configure-pages@v5
-      - name: Install Node.js
-        uses: actions/setup-node@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
         with:
-          node-version: '18'
-      - name: Install for UI project
-        working-directory: ./docs/antora-ui-sakura-boot
-        run: npm i
-      - name: Generate UI
-        working-directory: ./docs/antora-ui-sakura-boot
-        run: npx gulp bundle
-      - name: Install Antora with the Antora Lunr Extension
-        run: npm i antora @antora/lunr-extension
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Build UI Bundle
+        run: ./gradlew :docs:antora-ui-ultima-nexus:antoraUIBundle
+
       - name: Generate Site
-        working-directory: ./docs
-        run: npx antora antora-playbook.yml
+        run: ./gradlew :docs:antora
+
       - name: Copy index.html to the build directory
         working-directory: ./docs
-        run: cp index.html build/
+        run: cp index.html build/documentation/
+
       - name: Upload Artifacts
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs/build
+          path: docs/build/documentation
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

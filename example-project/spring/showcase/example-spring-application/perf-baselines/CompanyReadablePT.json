@@ -1,0 +1,136 @@
+[
+    {
+        "jmhVersion" : "1.37",
+        "benchmark" : "dev.daymor.ultimanexus.jvm.example.spring.crud.application.CompanyReadablePT.benchmarkExistsById",
+        "mode" : "thrpt",
+        "threads" : 1,
+        "forks" : 1,
+        "jvm" : "/usr/lib/jvm/graalvm-ce-25/bin/java",
+        "jvmArgs" : [
+            "-XX:ThreadPriorityPolicy=1",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+EnableJVMCIProduct",
+            "-XX:+EnableJVMCI",
+            "-XX:-UnlockExperimentalVMOptions",
+            "-Djmh.ignoreLock=true",
+            "-Dorg.gradle.internal.worker.tmpdir=build/tmp/performanceTest/work",
+            "-Xmx1g",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.country",
+            "-Duser.language=en",
+            "-Duser.variant",
+            "-ea",
+            "-Djmh.shutdownTimeout=5",
+            "-Djmh.shutdownTimeout.step=5"
+        ],
+        "jdkVersion" : "25",
+        "vmName" : "OpenJDK 64-Bit Server VM",
+        "vmVersion" : "25+37-jvmci-b01",
+        "warmupIterations" : 3,
+        "warmupTime" : "2 s",
+        "warmupBatchSize" : 1,
+        "measurementIterations" : 5,
+        "measurementTime" : "2 s",
+        "measurementBatchSize" : 1,
+        "primaryMetric" : {
+            "score" : 237.93419547364797,
+            "scoreError" : 54.36751773746922,
+            "scoreConfidence" : [
+                183.56667773617875,
+                292.3017132111172
+            ],
+            "scorePercentiles" : {
+                "0.0" : 216.97166013812523,
+                "50.0" : 237.73582201118563,
+                "90.0" : 255.9340281415,
+                "95.0" : 255.9340281415,
+                "99.0" : 255.9340281415,
+                "99.9" : 255.9340281415,
+                "99.99" : 255.9340281415,
+                "99.999" : 255.9340281415,
+                "99.9999" : 255.9340281415,
+                "100.0" : 255.9340281415
+            },
+            "scoreUnit" : "ops/s",
+            "rawData" : [
+                [
+                    216.97166013812523,
+                    243.3183716849964,
+                    235.7110953924326,
+                    237.73582201118563,
+                    255.9340281415
+                ]
+            ]
+        },
+        "secondaryMetrics" : {
+        }
+    },
+    {
+        "jmhVersion" : "1.37",
+        "benchmark" : "dev.daymor.ultimanexus.jvm.example.spring.crud.application.CompanyReadablePT.benchmarkFindById",
+        "mode" : "thrpt",
+        "threads" : 1,
+        "forks" : 1,
+        "jvm" : "/usr/lib/jvm/graalvm-ce-25/bin/java",
+        "jvmArgs" : [
+            "-XX:ThreadPriorityPolicy=1",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+EnableJVMCIProduct",
+            "-XX:+EnableJVMCI",
+            "-XX:-UnlockExperimentalVMOptions",
+            "-Djmh.ignoreLock=true",
+            "-Dorg.gradle.internal.worker.tmpdir=build/tmp/performanceTest/work",
+            "-Xmx1g",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.country",
+            "-Duser.language=en",
+            "-Duser.variant",
+            "-ea",
+            "-Djmh.shutdownTimeout=5",
+            "-Djmh.shutdownTimeout.step=5"
+        ],
+        "jdkVersion" : "25",
+        "vmName" : "OpenJDK 64-Bit Server VM",
+        "vmVersion" : "25+37-jvmci-b01",
+        "warmupIterations" : 3,
+        "warmupTime" : "2 s",
+        "warmupBatchSize" : 1,
+        "measurementIterations" : 5,
+        "measurementTime" : "2 s",
+        "measurementBatchSize" : 1,
+        "primaryMetric" : {
+            "score" : 247.40299167285585,
+            "scoreError" : 95.98210486700377,
+            "scoreConfidence" : [
+                151.4208868058521,
+                343.3850965398596
+            ],
+            "scorePercentiles" : {
+                "0.0" : 213.6535236357116,
+                "50.0" : 249.35165533917814,
+                "90.0" : 275.7404873917722,
+                "95.0" : 275.7404873917722,
+                "99.0" : 275.7404873917722,
+                "99.9" : 275.7404873917722,
+                "99.99" : 275.7404873917722,
+                "99.999" : 275.7404873917722,
+                "99.9999" : 275.7404873917722,
+                "100.0" : 275.7404873917722
+            },
+            "scoreUnit" : "ops/s",
+            "rawData" : [
+                [
+                    213.6535236357116,
+                    232.80313468521615,
+                    249.35165533917814,
+                    265.4661573124012,
+                    275.7404873917722
+                ]
+            ]
+        },
+        "secondaryMetrics" : {
+        }
+    }
+]
+
+

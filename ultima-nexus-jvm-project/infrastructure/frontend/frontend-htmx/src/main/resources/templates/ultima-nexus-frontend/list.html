@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::listContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Entities</h1>
+    <a class="un-button" th:href="@{${basePath} + '/form'}" th:text="#{ultima-nexus.ui.new}">New</a>
+    <th:block th:each="action : ${actions}">
+        <a class="un-button un-ui-action" th:if="${action.control == 'link'}"
+           th:href="@{${action.href}}" th:text="${action.label}">Action</a>
+        <a class="un-button un-ui-action" th:if="${action.control == 'download'}"
+           th:href="@{${action.href}}" download th:text="${action.label}">Download</a>
+        <button class="un-button un-ui-action" type="button" th:if="${action.control == 'request'}"
+                th:attr="hx-delete=${action.verb == 'delete'} ? @{${action.href}} : null,
+                         hx-post=${action.verb == 'post'} ? @{${action.href}} : null,
+                         hx-confirm=${action.confirm}"
+                hx-target="closest tr" hx-swap="outerHTML" th:text="${action.label}">Run</button>
+    </th:block>
+</th:block>
+<th:block th:fragment="listContent">
+    <section class="un-filters" th:if="${unFilters != null and !#lists.isEmpty(unFilters)}">
+        <details class="un-filter-panel" th:attr="open=${unFilterOpen} ? 'open' : null">
+            <summary class="un-button"
+                     th:text="${unFilterCount == 0} ? #{ultima-nexus.ui.filters} : #{ultima-nexus.ui.filters.active(${unFilterCount})}">Filters</summary>
+            <form class="un-filter-form" method="get" th:action="@{${basePath}}"
+                  th:attr="hx-get=@{${basePath}}" hx-trigger="change, input delay:300ms from:input[type=search]"
+                  hx-target="body" hx-push-url="true">
+                <input type="hidden" name="open" value="true">
+                <p class="un-filter-semantics" th:text="#{ultima-nexus.ui.filter.any}">A row is shown when it matches any of the values chosen in a filter.</p>
+                <fieldset class="un-filter-facet" th:each="entry : ${unFilters}" th:with="facet=${entry.facet}">
+                    <legend th:text="${#messages.msgOrNull(facet.labelKey)} ?: ${facet.label}">Filter</legend>
+                    <input type="search" th:if="${facet.searchable()}" th:name="${entry.searchParameter}"
+                           th:value="${entry.search}" th:placeholder="#{ultima-nexus.ui.filter.search}"
+                           th:attr="aria-label=#{ultima-nexus.ui.filter.search}">
+                    <label class="un-filter-option" th:each="option : ${entry.options}">
+                        <input type="checkbox" th:name="${facet.key}" th:value="${option.id}"
+                               th:checked="${facet.selected.contains(option.id)}">
+                        <span th:text="${option.label}">Value</span>
+                    </label>
+                </fieldset>
+                <noscript><button class="un-button" type="submit" th:text="#{ultima-nexus.ui.save}">Apply</button></noscript>
+                <a class="un-button un-filter-results" th:href="@{${unFilterResultsUrl}}"
+                   th:text="#{ultima-nexus.ui.filter.show.results(${unFilterResultCount})}">Show results</a>
+            </form>
+        </details>
+        <ul class="un-filter-chips" th:if="${unFilterCount > 0}">
+            <li th:each="chip : ${unFilterChips}">
+                <a class="un-filter-chip" th:href="@{${chip.removeUrl}}"
+                   th:attr="aria-label=#{ultima-nexus.ui.filter.remove(${chip.label})}">
+                    <span th:text="${chip.label}">Value</span> <span aria-hidden="true">&times;</span>
+                </a>
+            </li>
+            <li><a class="un-filter-clear" th:href="@{${unFilterClearUrl}}" th:text="#{ultima-nexus.ui.filter.clear.all}">Clear all</a></li>
+        </ul>
+    </section>
+    <table class="un-table" th:fragment="list"
+           th:attr="hx-ext=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'sse' : null,
+                    sse-connect=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? @{${liveStreamPath}} : null,
+                    hx-trigger=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'sse:created,sse:updated,sse:deleted' : null,
+                    hx-get=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? @{${basePath}} : null,
+                    hx-select=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'table.un-table' : null,
+                    hx-target=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'this' : null,
+                    hx-swap=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'outerHTML' : null">
+        <thead>
+        <tr>
+            <th th:if="${thumbnails != null}"></th>
+            <th th:each="header : ${headers}" th:text="${header}">Column</th>
+            <th></th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:if="${#lists.isEmpty(rows)}">
+            <td class="un-empty" th:attr="colspan=${#lists.size(headers) + (thumbnails != null ? 2 : 1)}" th:text="#{ultima-nexus.ui.empty}">Nothing here yet.</td>
+        </tr>
+        <tr th:each="row : ${rows}">
+            <td class="un-thumbnail-cell" th:if="${thumbnails != null}" th:with="thumbnail=${thumbnails[row.id]}">
+                <img class="un-thumbnail" th:if="${thumbnail != null}" th:with="linkedSrc=@{${thumbnail.src()}}"
+                     th:src="${linkedSrc}" th:alt="${thumbnail.alt()}"
+                     th:attr="srcset=${thumbnail.srcsetLinkedLike(linkedSrc)}, sizes=${thumbnail.sizes()},
+                              width=${thumbnail.width()}, height=${thumbnail.height() > 0 ? thumbnail.height() : null}"
+                     loading="lazy" decoding="async">
+            </td>
+            <td th:each="cell : ${row.cells}" th:text="${cell}">value</td>
+            <td>
+                <th:block th:if="${row.writable}">
+                <a class="un-button" th:href="@{${basePath} + '/form/' + ${row.id}}" th:text="#{ultima-nexus.ui.edit}">Edit</a>
+                <button class="un-button" type="button"
+                        th:attr="hx-delete=@{${basePath} + '/' + ${row.id}}"
+                        hx-target="closest tr" hx-swap="outerHTML" th:text="#{ultima-nexus.ui.delete}">Delete</button>
+                </th:block>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+</th:block>
+</body>
+</html>

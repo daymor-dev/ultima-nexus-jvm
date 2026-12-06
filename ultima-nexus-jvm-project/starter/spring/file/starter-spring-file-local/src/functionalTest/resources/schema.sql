@@ -1,0 +1,1 @@
+CREATE TABLE track_file (id UUID PRIMARY KEY, storage_key VARCHAR(512) NOT NULL);

@@ -1,0 +1,378 @@
+= Audio Renditions (`@AudioRenditions`)
+:description: Turn an uploaded audio file into streamable AAC-in-MP4 renditions in the background. A derived @StoreFile names a derivation class annotated with @AudioRenditions; a durable job runs the deployment's ffmpeg in a fenced child process, bounded in time, input duration and output size, and the derivation's state, attempts and last error are readable until the renditions are served.
+:toc:
+:toclevels: 3
+
+An upload of a lossless or oversized master is not what a player should download. `@AudioRenditions` declares the files a player should get instead — a 128 kbit/s stereo `stream.m4a`, a 48 kbit/s mono `preview.m4a` — and the framework produces them from every audio file uploaded to an attachment, in the background, so the upload is answered as soon as the master is stored.
+
+It is a *derivation*, not a new kind of attachment: everything about when it runs, how it is retried and where its progress is read is the existing xref:file-storage.adoc#background-derivation[`Derive.IN_BACKGROUND`] machinery. This page covers what is specific to audio.
+
+== Declaring renditions
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(name = "audio", contentTypes = "audio/*", maxSize = "200MB", single = true)
+@StoreFile(name = "stream", derivedFrom = "audio", derive = Derive.IN_BACKGROUND, derivation = TrackStreams.class)
+public record Track(@Nullable UUID id, String title) {}
+
+@Component
+@AudioRenditions({
+    @AudioRendition(name = "stream", bitrateKbps = 128),
+    @AudioRendition(name = "preview", bitrateKbps = 48, channels = 1)
+})
+class TrackStreams extends AudioRenditionDerivation {
+
+    TrackStreams(AudioRenditionPort renderer) {
+        super(renderer);
+    }
+}
+----
+
+`AudioRenditionDerivation` (in `application-contract-file`) is a `FileDerivation`. Its subclass carries the declaration; the annotation is read at runtime (`RUNTIME`, `@Inherited`) when the bean is created, so no code is generated for it and a declaration that cannot be encoded fails the application's start, not an upload.
+
+[cols="1m,1,3",options="header"]
+|===
+| Member of `@AudioRendition` | Default | Meaning
+
+| name
+| required
+| Lower-case letters, digits, `-` and `_`, at most 32 characters, distinct within the set. The rendition is read as `<name>.m4a` at `GET …/\{id}/<attachment>/variants/<name>.m4a`. The name never reaches the file system or a command line: the renderer writes `rendition-<n>.m4a` in its own directory.
+
+| codec, container
+| `AAC`, `MP4`
+| What is written. AAC-LC encoded by ffmpeg's own native encoder, in an MP4 with the index at the front of the file (`+faststart`). Served as `audio/mp4`.
+
+| bitrateKbps
+| 128
+| 32 to 512.
+
+| channels
+| 2
+| The most channels kept: a surround source is down-mixed, a mono source is never up-mixed.
+
+| maxSampleRate
+| 48000
+| The highest rate kept (8000 to 48000): a 96 kHz master is resampled, a 44.1 kHz source is left alone.
+
+| keepMetadata
+| `false`
+| Tags (title, artist, and whatever else the file carries) are dropped unless asked for: a rendition is served to everyone who can read the record, and a tag may hold what the uploader never meant to publish.
+
+| copyAac
+| `false`
+| A source that already is AAC, within the declared channels and sample rate, is copied into the container instead of being encoded a second time. No generation loss and almost no time; the rendition then keeps the source's own bitrate.
+|===
+
+A set holds one to eight renditions. They are all written by one ffmpeg run that decodes the upload once.
+
+== How it runs
+
+[plantuml,audio-renditions-flow,svg]
+....
+@startuml
+participant Client
+participant "Upload endpoint" as Up
+participant "Job queue" as Q
+participant "Generated handler" as H
+participant "AudioRenditionDerivation" as D
+participant "FfmpegAudioRenditions" as R
+Client -> Up : POST /tracks/{id}/audio
+Up -> Up : store source, make it current
+Up -> Q : enqueue track.stream.derive
+Up --> Client : 201 Created
+Q -> H : claim job
+H -> D : derive(stored source)
+D -> R : render(source, spec)
+R -> R : ffprobe: is it audio? how long?
+R -> R : ffmpeg: one run, every rendition
+R -> R : ffprobe: is each rendition AAC? small enough?
+R --> H : DerivedFile per rendition
+H -> H : store and record, replacing the older set
+Client -> Up : GET /tracks/{id}/stream/derivation
+Up --> Client : {"state":"SUCCEEDED", …}
+@enduml
+....
+
+The job kind is `<entity>.<name>.derive` (`track.stream.derive`), keyed by the owner's id with the upload's id as payload, `REPLACE` policy: a newer upload of the same record cancels the derivation of an older one that has not started. Everything in xref:file-storage.adoc#background-derivation[Deriving in the background] applies unchanged: the job derives only the upload that is still current, removes whatever an earlier attempt recorded for that upload, and takes back what it wrote if the upload stopped being current while it encoded.
+
+=== Lifecycle
+
+The state the derivation route answers is the job's:
+
+[cols="1m,3",options="header"]
+|===
+| State | Meaning for audio
+
+| PENDING
+| Enqueued, or waiting for its next attempt. No rendition is readable yet: `GET …/variants/stream.m4a` answers `204 No Content` (nothing to send, see xref:file-storage.adoc#_a_record_without_a_file[a record without a file]) and the listing is empty.
+
+| RUNNING
+| A worker holds the job; ffprobe and ffmpeg are running.
+
+| SUCCEEDED
+| Every declared rendition is stored and readable. A player may start from the first bytes and use `Range` requests (`206`).
+
+| FAILED
+| Given up, with `attempts` and a `lastError` (below). The uploaded source stays stored and current, readable at `…/audio/current`; the renditions are simply absent. Kept until an administrator retries it or `ultima-nexus.job.retention` purges it.
+
+| CANCELLED
+| Superseded by a newer upload before it ran.
+|===
+
+=== Lifecycle events
+
+A client that only waits can poll the derivation route. An application that keeps a state of its own (a track that is converting, ready or failed), pushes it on a live feed or calls a webhook needs to be told. The generated job announces its progress as application events, next to the `DerivedFilesStored` it publishes on success:
+
+[cols="1m,3",options="header"]
+|===
+| `DerivationLifecycle.phase()` | When
+
+| STARTED
+| An attempt holds the job and found its upload still current. An attempt for a replaced upload announces nothing.
+
+| RETRYING
+| An attempt failed and the queue scheduled another, the deadline included. Published by the queue's `onRetry` callback after the retry is recorded.
+
+| FAILED
+| The job was given up: a file refused for good (not audio, too long, too large, rejected by the encoder), the last attempt failed, the last attempt overran its deadline, or a worker crashed with the attempts spent. Published by the queue's single give-up path (`onGiveUp`), after the job is recorded `FAILED`, so every way of dying announces it once.
+|===
+
+A good upload therefore produces `STARTED`, then `DerivedFilesStored`; a non-audio upload produces `STARTED`, then `FAILED`; an upload whose encoder timed out produces `STARTED`, `RETRYING` for each retried attempt, and `FAILED` if the attempts run out. `DerivationLifecycle` carries `phase`, `entity`, `attachment`, `ownerId`, `uploadId`, `attempt` (from 1) and `reason` (`null` for `STARTED`). The reason is the same text the status route shows as `lastError`: the renderer's sanitised message (working directory replaced, control characters stripped, no command line, a tail of at most 300 characters of ffmpeg's diagnostics), bounded again to 2000 characters with control characters replaced.
+
+[source,java]
+----
+@EventListener(condition = "#event.isOf('Track', 'stream')")
+void follow(final DerivationLifecycle event) {
+
+    switch (event.phase()) {
+
+        case STARTED -> tracks.markConverting((UUID) event.ownerId());
+        case RETRYING -> tracks.noteRetry((UUID) event.ownerId(), event.attempt());
+        case FAILED -> tracks.markFailed((UUID) event.ownerId(), event.reason());
+    }
+}
+
+@EventListener(condition = "#derived.isOf('Track', 'stream')")
+void ready(final DerivedFilesStored derived) {
+
+    tracks.markReady((UUID) derived.ownerId());
+}
+----
+
+*Mapping to your own state machine.* Treat each event as "the job is now in this state" and set it; never count or append. `STARTED` and `RETRYING` map to the converting state (a retry keeps it converting, with the attempt as a detail), `FAILED` to the failed state with the reason, `DerivedFilesStored` to ready. A new upload of the record starts a new derivation, so the next `STARTED` moves a failed or ready track back to converting. `EpisodeProcessing` in `example-spring-store-file` is a complete example, and `EpisodeStreamFT` proves the sequences above against a real server.
+
+*Delivery is at least once and best effort.* An event is published on the thread that recorded the transition, after it is recorded. A process lost between recording and announcing never announces; a job recovered after a crash announces `STARTED` again; a lease that lapsed under a slow attempt can announce an attempt twice. So a consumer must be idempotent, must tolerate a missing event and an out-of-order one (a late `RETRYING` after `FAILED`), and where the state must be exact it corrects itself from the derivation route (`state`, `attempts`, `lastError`) when it reads. A listener that throws never fails or delays the job: the failure is logged and the job goes on.
+
+=== Failures are typed
+
+The renderer (`AudioRenditionPort`) fails with one of three families, chosen so the queue does the right thing without any audio-specific code:
+
+[cols="2,2,1,3",options="header"]
+|===
+| Cause | Exception | Retried? | What an administrator reads in `lastError`
+
+| Bytes ffprobe cannot read, or without an audio stream (a text file, a video, a playlist, a script)
+| `UnsupportedFileTypeException` (`415` when deriving on upload)
+| no
+| `The derivation refused the stored file x.mp3: Content type 'audio/mpeg' is not accepted: the bytes hold no audio stream. Accepted: audio/*.`
+
+| Input longer than `max-duration` (checked from ffprobe before any encoding, and again on the result because a container may not say how long it plays)
+| `AudioRefusedException` (`TOO_LONG`)
+| no
+| `…: The audio plays for 18000 s; at most 10800 s are encoded.`
+
+| A rendition at or past `max-output-size`
+| `AudioRefusedException` (`OUTPUT_TOO_LARGE`)
+| no
+| `…: The rendition stream would be at least 134217728 bytes, the most a rendition may be.`
+
+| ffmpeg read the file and rejected it, or wrote something that does not probe as AAC
+| `AudioRefusedException` (`ENCODING_FAILED`)
+| no
+| `…: ffmpeg could not encode the audio (exit status 1): <sanitised tail of ffmpeg's diagnostics>`
+
+| ffmpeg outlived `timeout` and was killed
+| `AudioUnavailableException` (`TIMED_OUT`)
+| yes
+| `ffmpeg did not finish in time and was stopped.`
+
+| ffmpeg or ffprobe cannot be started (not installed, wrong path)
+| `AudioUnavailableException` (`TOOL_UNAVAILABLE`)
+| yes
+| `Could not start ffmpeg or the ffprobe beside it to render audio. Install ffmpeg, or name the one to run with ultima-nexus.file.audio.ffmpeg.executable.`
+
+| Interrupted, or the working files could not be written
+| `AudioUnavailableException` (`INTERRUPTED`, `WORKING_FILES`)
+| yes
+| a short sentence
+|===
+
+`AudioRefusedException` is an `IllegalArgumentException` and `UnsupportedFileTypeException` is the existing refusal, which is exactly what the generated handler turns into a `NonRetryableJobException`: the verdict is about the file and the same bytes would fail again. `AudioUnavailableException` is an `IllegalStateException`: the job is retried on the queue's default schedule (five attempts, 30 seconds growing to an hour), and the default `timeout` of eight minutes is chosen under the ten minutes each attempt is allowed, so a slow encode is stopped and reported by the renderer instead of being cut off by the job deadline.
+
+The `lastError` is safe to show: ffmpeg's diagnostics are cut to their last 300 characters, the renderer's working directory is replaced by `<work>`, control characters and line breaks become spaces, and a command line is never part of a message. The full text is logged at `WARN` on the server. The uploader's file name appears in the message because it is the uploader's own; do not expose `lastError` to anyone else.
+
+=== Retrying by hand
+
+A `FAILED` derivation is retried through the job queue, by an administrator tool of the application (the route that reports the state deliberately hides the job's identifier):
+
+[source,java]
+----
+Job failed = jobQueue.jobs("track.stream.derive", trackId.toString()).getFirst();   // newest first
+Optional<Job> again = jobQueue.retry(failed.id());                                  // fresh attempts, PENDING
+----
+
+`JobQueuePort.retry` (`ReactiveJobQueuePort.retry` on WebFlux) gives the job fresh attempts and makes it due now; it does nothing for a job that is not `FAILED`. Retrying is the right move after the cause was fixed on the host (ffmpeg installed, the timeout raised, `max-duration` raised). A file that is not audio fails again, by design. The other way to retry is to upload the file again, which schedules a new derivation.
+
+=== Idempotency
+
+The derivation is a pure function of the stored source bytes and the declaration: it keeps no state between calls, writes only into a fresh private directory that is removed afterwards (success or failure), and the generated handler removes the renditions an earlier attempt of the same upload recorded before it records new ones. A retried job, a job run twice after a crash, and the same file uploaded twice therefore yield the same renditions and never two sets.
+
+=== `single = true`
+
+A derived attachment requires its source to hold one file (`single = true`), and audio renditions inherit what that means:
+
+* Uploading a new audio file replaces the previous one *and* the renditions derived from it; the old renditions are removed with the old source. Between the upload and `SUCCEEDED` the record has the new master and no renditions, so a player must treat `404` on a variant as "not ready" and poll `…/derivation`.
+* The derived attachment itself is not `single`: it holds one file per declared rendition, read by name, never by file id.
+* A derivation that fails leaves the new master current and no renditions. The previous renditions are not kept: they described a master that is gone, and serving them next to a new master would be wrong.
+* Uploads in quick succession derive only the newest: a job not yet started is cancelled by the next upload, and a job already running takes back what it wrote.
+
+== Memory and temporary files
+
+Nothing about a track is held whole in the JVM heap, on either stack. The stored source reaches the renderer as an `UploadedFile` that opens lazily: on the servlet stack it streams from the store, on the reactive stack the generated job first stages it on disk one buffer at a time (`StagedUpload`) on the bounded elastic pool, so a 200 MB track costs one buffer of heap, not twice its size. The renderer copies the upload into its own private directory, ffmpeg writes the renditions there, and each rendition is returned as a `DerivedFile` that lives on disk (`DerivedFile.ofFile`) and is streamed to the store in chunks.
+
+[cols="2,3",options="header"]
+|===
+| Rule | Why
+
+| Every temporary file and directory is created owner-only (`rw-------` / `rwx------`) in the creating call itself, never a `chmod` afterwards, with `CREATE_NEW` and an unpredictable name.
+| Another local user can neither guess nor open an upload or a rendition; there is no window between creation and restriction (CWE-377, CWE-378).
+
+| Nothing is registered for deletion at exit.
+| `deleteOnExit` keeps every name for the life of the JVM and does not survive a kill.
+
+| The staged source is removed when the derivation ends however it ends (a reactive `usingWhen` cleanup, so cancellation too); the renderer's directory is removed at once when the conversion fails, and otherwise with the last rendition to be released. The generated code releases the renditions in a `finally` (servlet) or `usingWhen`/`doFinally` (reactive) after they are recorded, failed or cancelled; a derivation run on upload releases them the same way.
+| A failure, a refused file and a cancelled job leave nothing on disk. A release that itself fails is logged at `WARNING` and never fails a job that did its work.
+
+| The number of bytes staged is bounded by the size the store recorded for the source.
+| A store that answers more than it recorded cannot fill the disk; the declared `maxSize` of the source attachment is unchanged.
+|===
+
+The proof is a test, not a claim: `FfmpegAudioRenditionsIT` renders a ten-minute stereo master (over 100 MB) and streams its rendition (over 4 MiB) while measuring the bytes the rendering thread allocates, and requires them to stay below 4 MiB.
+
+*What was checked (2026-10-31).* MITRE's CWE-377 and CWE-378 (https://cwe.mitre.org/data/definitions/377.html, https://cwe.mitre.org/data/definitions/378.html): a temporary file should be created atomically with permissions that only the owner has, and `File.createTempFile` on Unix leaves it world-readable, whereas `Files.createTempFile` takes the permissions as an attribute of the creation.
+
+== What the renderer reports
+
+Each returned rendition carries bounded metadata (`DerivedFile.metadata()`): `durationSeconds` (the source's playing time when the container says it, otherwise the rendition's, with three decimals), `codec`, `channels` and `sampleRate` of the rendition (`AudioMetadata` names the keys). The generated job announces them, once the renditions are recorded and the upload is still current, in a `DerivedFilesStored` application event, which is how an application fills a record's duration without probing the file again:
+
+[source,java]
+----
+@EventListener(condition = "#derived.isOf('Track', 'stream')")
+void fillDuration(final DerivedFilesStored derived) {
+
+    derived.metadata(AudioMetadata.DURATION_SECONDS)
+        .ifPresent(seconds -> tracks.setDuration((UUID) derived.ownerId(), Double.parseDouble(seconds)));
+}
+----
+
+The values are not stored with the files: keep what you need in your own column. The event is published on the job's thread after the rows are written; a job whose listener fails is retried and announces again, so a listener must be idempotent. Metadata is limited by `DerivedFile` itself (at most 16 entries, keys of letters, digits, `.`, `-`, `_` up to 64 characters, values up to 256 characters without control characters), so a derivation cannot turn it into a bulk channel. `EpisodeStreamFT` proves the duration arrives.
+
+== Tuning the job
+
+The generated job runs with the queue's defaults (one at a time per instance, ten minutes per attempt, five attempts backing off from thirty seconds to an hour). They are tuned per job kind, with the defaults unchanged when nothing is set:
+
+[source,yaml]
+----
+ultima-nexus:
+  file:
+    derivation:
+      jobs:
+        "[track.stream.derive]":     # <entity>.<attachment>.derive, in brackets because it contains dots
+          concurrency: 2
+          deadline: 20m             # keep the ffmpeg timeout below it
+          max-attempts: 3
+          initial-delay: 1m
+          multiplier: 2.0
+          max-delay: 30m
+----
+
+A value no job could run with (concurrency 0, no attempts) fails the application's start. An application can replace the whole mechanism by declaring a `JobDefinitionTuning` bean.
+
+== Fences and limits
+
+An audio decoder reads untrusted, attacker-chosen bytes, so ffmpeg runs as its own process (a crash or a trick costs one conversion, not the server) under these rules. Every one is asserted by a unit test on the command line (`FfmpegAudioCommandsTest`) and, where it can be observed, by the integration tests against a real ffmpeg.
+
+[cols="2,3",options="header"]
+|===
+| Rule | Why
+
+| Arguments are a list handed to the process; no shell; every path is the renderer's own `rendition-<n>` or `source` file in a private temporary directory. The uploader's file name, content type and tags never reach a command line.
+| No argument can be read as a flag or a command. The tests upload files named like `-i /etc/passwd; rm -rf ~ $(touch pwned)` and prove no argument contains any of it.
+
+| `-protocol_whitelist file` before the input, and a `file:` prefix on every path
+| The classic server-side request forgery through ffmpeg is a file that is really a playlist or a script naming `http://…`, or the server's own files, and ffmpeg fetching them into the output. Only local files are opened.
+
+| `-format_whitelist` of the audio demuxers (`mov/mp4/m4a`, `mp3`, `flac`, `wav`, `ogg`, `matroska/webm`, `aac`, `aiff`, `ac3`, `eac3`, `caf`, `w64`, `asf`, `ape`, `wv`, `dsf`, `amr`, `au`)
+| A playlist (`hls`, `dash`), an `ffconcat` script or an SDP description is refused before it is parsed, whatever it is named. The integration tests show the playlist is read without the whitelist and refused with it. (The upload is also written without an extension, which ffmpeg alone declines to read as an HLS playlist.)
+
+| `-nostdin`, standard input closed, output collected in files, `-v error`, `-xerror`
+| Nothing waits on a terminal; a failure prints only what went wrong and stops at the first error.
+
+| `-t <max-duration + 1 s>` on the input, plus the check from ffprobe before encoding
+| A file that lies about its length, or has none, cannot make ffmpeg read for hours. The result is probed again and refused when it reached the bound.
+
+| `-fs <max-output-size>` per output, plus the size check on every rendition
+| ffmpeg stops writing at the limit and exits successfully, so a file at or past the bound is a truncated one: it is refused, never served. This bounds disk. A rendition is never held in memory: it is a file the framework streams to the store.
+
+| Timeouts: `timeout` for the encode, `probe-timeout` for each inspection; a run past it is killed (and reaped), not abandoned
+| A hostile file cannot hold a worker.
+
+| `-threads` (default 1), concurrency of the job kind
+| A conversion does not take every core of a host that also serves requests. Run the job worker with the CPU and memory limits (cgroup, systemd) the deployment already uses for background work; the framework does not renice a child process.
+
+| At most 1 MiB of each of ffmpeg's output streams is read back (the end, where the reason is)
+| A decoder that logs without end cannot turn that into the server's memory.
+
+| `-map 0:a:0 -vn -sn -dn -map_chapters -1`, `-map_metadata -1` unless kept
+| Only the first audio stream is encoded. An embedded cover is not a rendition (store it as the track's artwork), and a tag is not published by accident.
+|===
+
+The upload's declared content type is only the client's word, and the attachment's `contentTypes = "audio/*"` is checked against it. The real check is ffprobe reading the bytes: a file declared `audio/mpeg` that holds text is refused as above.
+
+*What was checked (2026-10-31).* The ffmpeg documentation of `-protocol_whitelist` and `-format_whitelist` (https://ffmpeg.org/ffmpeg-protocols.html, https://ffmpeg.org/ffmpeg-formats.html), the research on server-side request forgery through ffmpeg playlist handling in video converters (https://sec.today/events/talk/e5e004ad-5bbc-4ad2-adeb-514f015c61eb/), and the `movenc` source for the `faststart` flag, which relocates the index to the front of the file in a second pass (https://ffmpeg.org/doxygen/7.0/movenc_8c_source.html). The integration tests were also run against a system ffmpeg 4.4 and ffmpeg 8.1.
+
+== Configuration
+
+[source,yaml]
+----
+ultima-nexus:
+  file:
+    audio:
+      ffmpeg:                  # only with file-audio-ffmpeg on the classpath
+        executable: ffmpeg     # a path, or a name on the PATH; ffprobe is taken from beside it
+        timeout: 8m            # the encoding run
+        probe-timeout: 30s     # each inspection
+        max-duration: 3h       # the longest input encoded
+        max-output-size: 128MB # the largest one rendition may be (a file on disk, streamed to the store)
+        threads: 1
+----
+
+Add the starter beside the storage starter; it brings the neutral `AudioRenditionPort`, its Spring wiring and the ffmpeg renderer:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-file-audio-ffmpeg")
+----
+
+An application that declares its own `AudioRenditionPort` bean replaces the ffmpeg renderer.
+
+*Deployment.* The host (or the container image) must provide `ffmpeg` and `ffprobe`; nothing checks at startup, so an application boots without them and the first conversion is retried with the `TOOL_UNAVAILABLE` message above until they exist. Only the native AAC encoder is used, so no optional library is needed. Size the temporary directory (`java.io.tmpdir`) for one source and its renditions per concurrent conversion; nothing about a conversion is held in the JVM heap.
+
+== Testing your own declaration
+
+The renderer's command line is its own class, so a test asserts the arguments without ffmpeg: build `FfmpegAudioRenditions` over a fake `CommandRunner` (`dev.daymor.ultimanexus.jvm.infrastructure.process.CommandRunner`, which `ProcessRunner` implements) and read the recorded commands. To run the real thing, generate audio with ffmpeg's `lavfi` sine source in the test (a two-second file is a few kilobytes) and read the result back with ffprobe; skip the test with `Assumptions.assumeTrue` when ffmpeg is absent. The framework's own tests do exactly that: `FfmpegAudioRenditionsTest` (fake runner), `FfmpegAudioRenditionsIT` and `FfmpegAudioRefusalsIT` (real ffmpeg), and `EpisodeStreamFT` in `example-spring-store-file` (upload, background derivation, download of the rendition with a ranged read).
+
+== Not covered
+
+* One codec and container (AAC-LC in MP4). Adaptive streaming (HLS or DASH segmenting), loudness normalisation, waveform peaks and progress percentages are not produced; they are different derivations that can use the same `AudioRenditionPort` seam.

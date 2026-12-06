@@ -1,0 +1,117 @@
+= Postgres Test Containers for Your Own Project
+:description: How any project gets the framework's tuned PostgreSQL test container instead of writing its own.
+
+The framework ships one PostgreSQL test container, tuned for fast suites: a single container per test JVM, `fsync=off`, a raised connection ceiling, optional reuse across Gradle runs, and one database per application and per parallel test worker. Any project can use it, whether or not it uses the rest of the framework.
+Do not copy a container class into your project; import this one.
+
+== Add the dependency
+
+The class lives in the `spring-functional-test` module and is pulled in transitively by the functional-test starter (see xref:test:test-starters.adoc[Test Starters]):
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    functionalTestImplementation("dev.daymor.ultimanexus.jvm:starter-spring-functional-test:{release-version}")
+}
+----
+
+The same dependency block serves the `integrationTest` suite (`integrationTestImplementation(...)`) when your integration tests also need a real database.
+Resolve it from `mavenLocal()` and `mavenCentral()` like every other framework artifact (see xref:installation.adoc[Installation]).
+
+== Use it
+
+[source,java]
+----
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(PostgresContainerTestConfig.class)
+class OrderFT {
+}
+----
+
+The container is wired as a Spring Boot `@ServiceConnection`, so the datasource (and, when on the classpath, Flyway, Liquibase and R2DBC) points at it with no further configuration.
+Use `IsolatedPostgresContainerTestConfig` instead for a migration test that needs a container and an empty database of its own, started and stopped with its context.
+
+== What you get
+
+[cols="1,3"]
+|===
+| Setting | Behaviour
+
+| Server flags
+| `fsync=off` and `max_connections=340`, so a large suite with many cached contexts does not hit `too many clients already`.
+
+| One container per JVM
+| Started once in a static initialiser and shared by every context. Spring Boot closes every container bean when its context is destroyed, so the shared container ignores `stop()` and runs until the JVM exits (Ryuk removes it); a context-cache eviction therefore never stops it or leaves a later context with an empty, restarted server.
+
+| Database per application and worker
+| Named `un_<spring.application.name>_w<slot>`; recreated empty (`DROP DATABASE ... WITH (FORCE)`) the first time a JVM reaches it. The slot (0 to 31) is claimed with a PostgreSQL advisory lock, so parallel workers never share a database. Without `spring.application.name` the container's default database is used and is not recreated.
+
+| Image
+| `postgres:alpine` by default.
+|===
+
+== Choose the image
+
+The image is selectable. Set the system property `ultima-nexus.test.postgres.image`, or the environment variable `ULTIMA_NEXUS_TEST_POSTGRES_IMAGE` when the property is unset. For an extension such as pgvector:
+
+[source,kotlin]
+----
+tasks.named<Test>("functionalTest") {
+    systemProperty("ultima-nexus.test.postgres.image", "pgvector/pgvector:pg18")
+}
+----
+
+The image is always declared a compatible substitute for `postgres`.
+See xref:test:functional-tests.adoc#postgres-image[Choosing the PostgreSQL Image].
+
+== Reuse across runs (local only)
+
+Reuse keeps the container alive after the JVM exits so the next run attaches to it (about 0.25 s) instead of booting one (2 to 3 s per test JVM).
+Both switches are required, so a container is never left behind by an unwitting CI agent:
+
+. Once per machine: `testcontainers.reuse.enable=true` in `~/.testcontainers.properties`.
+. Per run: `./gradlew functionalTest -Ptest.containerReuse=true`. The Gradle test-suites plugin turns it into the system property `test.container.reuse=true`, which the configuration reads. A project that does not use the plugin sets that system property itself on its test task.
+
+Notes:
+
+* Toggling the `-P` value invalidates the Gradle configuration cache once (measured at 28.6 s), which can cost more than the saving. Set it in `~/.gradle/gradle.properties` for a machine that always iterates locally instead of toggling it per run.
+* Data does not leak between runs. Each database is dropped and recreated the first time a JVM reaches it, so the schema is always the one the current run builds. Rows written by tests within a run are yours to truncate, as with any shared database.
+* Only the server is shared. Two projects that use reuse on one machine share one container (same image and command), but their databases are named after their `spring.application.name`.
+* Without reuse, the Testcontainers Ryuk sidecar removes the container when the JVM exits. A reused container is intentionally not removed. Stop it with `docker ps` and `docker rm -f <id>` (or `docker container prune`) when you want it gone, for example after changing the image.
+* Never enable reuse on CI. CI should start a fresh container every run, which is the default.
+
+== Worked example
+
+A project `shop` (`spring.application.name=shop`) needs pgvector and wants fast local iteration:
+
+[source,kotlin,subs="attributes+"]
+----
+// build.gradle.kts
+dependencies {
+    functionalTestImplementation("dev.daymor.ultimanexus.jvm:starter-spring-functional-test:{release-version}")
+}
+
+tasks.named<Test>("functionalTest") {
+    systemProperty("ultima-nexus.test.postgres.image", "pgvector/pgvector:pg18")
+}
+----
+
+[source,bash]
+----
+echo "testcontainers.reuse.enable=true" >> ~/.testcontainers.properties   # once
+./gradlew functionalTest -Ptest.containerReuse=true                       # local
+./gradlew functionalTest                                                  # CI: fresh container
+----
+
+With reuse on, the test JVM connects to database `un_shop_w0` (or another free slot) in the running container, recreated empty before the first context uses it.
+
+== Why there is no shared Postgres build service
+
+A Gradle build service that owns one Postgres container for the whole build was considered and is not provided.
+
+* Reuse already gives the saving: a reused container attaches in about 0.25 s, against 2.2 to 2.6 s for a cold start, so a service could save at most the remaining fraction of a second per test JVM, on top of what reuse already saves (about 15 s per full suite).
+* The per-JVM database already makes a shared container safe, so a service would add no isolation.
+* A service adds a lifecycle to own (start, stop, crash, a leaked container) and a Gradle-to-JVM hand-off of its address, for no measurable gain locally. On CI, where a fresh container is wanted, it would help only if many test JVMs per build each paid the cold start.
+* Break-even: roughly the cold start (about 2.5 s) times the number of test JVMs per build that do not benefit from reuse. It would pay off for a CI build that forks dozens of test JVMs and may share one container within a build.
+
+Evidence that would change this: a CI measurement showing container start above about 10 percent of functional-test wall time across many forks, or a team that cannot enable reuse locally.

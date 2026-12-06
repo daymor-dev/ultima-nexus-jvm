@@ -1,0 +1,471 @@
+= HATEOAS / HAL / HAL-FORMS
+:description: Hypermedia surface for generated CRUD endpoints — HAL self-links and contributed links, HAL-FORMS write affordances, cursor-paginated navigation, all wired with zero per-request reflection.
+:toc:
+:toclevels: 3
+
+`@Queryable(hateoas = true)` adds a hypermedia layer to a generated controller without changing any of its other behaviour.
+Successful read and write responses become HAL `EntityModel` payloads carrying a `_links.self` entry; collection responses become HAL `PagedModel` (offset) or `CursorPagedModel` (keyset) carrying first / prev / next / last navigation links and per-row self-links.
+Clients that ask for HAL-FORMS (`Accept: application/prs.hal-forms+json`) additionally receive a `_templates` block describing the write affordances exposed by the resource (PUT / PATCH / DELETE).
+
+The surface composes with every other read / write knob the framework exposes: pagination (offset and cursor), filtering (`?filter=` and the typed-record query parameters), the `?total=` count, projections (`?fields=` and named projections), conditional requests (ETag / Last-Modified), and the patch strategies.
+
+== Activation
+
+Add `hateoas = true` to the source entity's `@Queryable` annotation:
+
+[source,java]
+----
+@GenerateStack
+@Queryable(filterable = true, hateoas = true)
+public record Author(@Nullable UUID id, String name) {}
+----
+
+The flag is independent from the rest of `@Queryable` — `filterable` / `count` / `aggregate` / `projections` / `pagination = "CURSOR"` all stay opt-in and compose freely.
+
+The generated controller picks up two new beans the auto-config registers, plus one beans-per-entity that the processor emits alongside the controller:
+
+* `HateoasLinkContextResolver` (singleton) — resolves the `scheme://host[:port]/contextPath` prefix per request.
+* `LinkContributionRegistry` (singleton) — indexes every `LinkContribution` bean by the entity it targets.
+* `\{Entity}LinkBuilder` (singleton, generated) — owns the entity-specific URL fragments (`/authors`, `/authors/\{id}`, page query) and the per-entity `LinkContribution` list.
+
+No application code change is required to switch HATEOAS on; no explicit `@Bean` declarations needed.
+
+== Default link relations
+
+The framework emits IANA-registered link relations on every HATEOAS-aware response by default. The set follows the 2026 HAL baseline (RFC 8288 + adidas API guidelines + Spring HATEOAS reference).
+
+[cols="1,2,3"]
+|===
+| Rel | Surface | When emitted
+
+| `self`
+| Every entity-shaping response (single + per-row of paged)
+| Always.
+
+| `edit`
+| Single entity (`findById`, `save`, `updateById`, `patchById`)
+| When the entity has any of `UPDATE_BY_ID`, `PATCH_BY_ID`, `DELETE_BY_ID` ops. Same href as `self` — signals the URL accepts mutating verbs. Pairs with HAL-FORMS `_templates` for clients that ask for it.
+
+| `collection`
+| Single entity (`findById`, `save`, `updateById`, `patchById`)
+| Always — points back at `/\{collection}` so a HAL client can navigate "up" to the resource list.
+
+| `first`, `prev`, `next`, `last`
+| Offset-paginated collection (`findAll`, `findAllFiltered`)
+| Computed from page-number / page-size / total-pages. `prev` is omitted on the first page; `next` is omitted on the last page.
+
+| `next`, `prev` (cursor mode)
+| Cursor-paginated collection
+| Computed from boundary keysets. The href carries an opaque `?after=` / `?before=` token — clients navigate by URL, no client-side cursor decoding required.
+
+| `search`
+| Collection (`findAll` / `findAllFiltered`, both offset and cursor branches)
+| When `@Queryable(filterable = true)` is set. `templated = true`; the href is a URI Template Level 3 form like `/companies{?nameEq,nameLike,nameStartsWith}` built at codegen time from the entity's `\{Entity}FilterRequest` record components, so HAL clients understand which query parameters they may send.
+
+| `<fieldName>` (relationship)
+| Single entity + per-row of paged
+| For every `@Relationship(generate = ...)` declaring a reachable endpoint. See xref:#relationship-links[Relationship links] below.
+|===
+
+`profile` (RFC 6906) is intentionally not yet emitted — it would point at an OpenAPI / JSON-Schema URL, and the framework has no schema-emission story to surface. It will land alongside the OpenAPI work.
+
+== HAL response shapes
+
+=== Single entity (`findById`, `save`, `updateById`, `patchById`)
+
+Each successful entity response is wrapped in `EntityModel<T>`. The model carries a self-link plus any links contributed by application-supplied `LinkContribution` beans.
+
+[source,http]
+----
+GET /authors/3f7c... HTTP/1.1
+Accept: application/json
+----
+
+[source,json]
+----
+{
+  "id": "3f7c...",
+  "name": "Alice",
+  "_links": {
+    "self":       { "href": "http://localhost:8080/authors/3f7c..." },
+    "edit":       { "href": "http://localhost:8080/authors/3f7c..." },
+    "collection": { "href": "http://localhost:8080/authors" },
+    "company":    { "href": "http://localhost:8080/companies/9b1e..." }
+  }
+}
+----
+
+The `edit` rel is omitted when the entity has no write operations, and — when `@Secured` restricts writes to a role — for a caller who does not hold that role; the `collection` rel is always present; the relationship rel (`company` here) is emitted per `@Relationship(generate = ...)` field — see xref:#relationship-links[Relationship links] below.
+
+Conditional headers, status codes, and the `Location` header on `save` are preserved unchanged: the override delegates to the inherited adapter pipeline, intercepts the body, and re-emits with the same `HttpStatus` and `HttpHeaders`. A 304 Not Modified, a 412 Precondition Failed, or a 404 Not Found pass through without an attempted wrap.
+
+=== Offset-paginated collection (`findAll`, `findAllFiltered`)
+
+Page responses are wrapped in `PagedModel<EntityModel<T>>`. Each row carries its own `_links.self`; the page itself carries `first` / `prev` / `next` / `last` navigation links computed from the page-number / page-size / total-pages metadata.
+
+[source,http]
+----
+GET /authors?page=1&size=20&total=true HTTP/1.1
+Accept: application/json
+----
+
+[source,json]
+----
+{
+  "_embedded": {
+    "authorEntityList": [
+      { "id": "...", "name": "Alice", "_links": { "self": { "href": "..." } } },
+      { "id": "...", "name": "Bob",   "_links": { "self": { "href": "..." } } }
+    ]
+  },
+  "_links": {
+    "first":  { "href": "http://localhost:8080/authors?page=1&size=20" },
+    "prev":   { "href": "http://localhost:8080/authors?page=1&size=20" },
+    "next":   { "href": "http://localhost:8080/authors?page=3&size=20" },
+    "last":   { "href": "http://localhost:8080/authors?page=5&size=20" },
+    "search": { "href": "http://localhost:8080/authors{?nameEq,nameLike,nameStartsWith}", "templated": true }
+  },
+  "page": { "size": 20, "totalElements": 100, "totalPages": 5, "number": 2 }
+}
+----
+
+Pages are numbered from 1, the same numbering `?page=` takes, so every link can be followed as it is; a `?page=` below 1 is refused with `400`. The `prev` link is omitted on the first page; `next` is omitted on the last page; `total*` fields appear only when the request asked for totals (`?total=true` — opt-in to avoid a `SELECT COUNT(*)` on every request). The `search` rel is emitted on filterable entities only — its href is a URI Template Level 3 form.
+
+=== Cursor-paginated collection
+
+Cursor pages return `CursorPagedModel<EntityModel<T>>`. Per-row keyset cursors are encoded into HAL `next` and `prev` links so clients navigate by URL — they never decode or re-encode the cursor token themselves.
+
+[source,http]
+----
+GET /authors?cursor=true&size=20 HTTP/1.1
+Accept: application/json
+----
+
+[source,json]
+----
+{
+  "_embedded": {
+    "authorEntityList": [ { "id": "...", "name": "Alice", "_links": { "self": { "href": "..." } } } ]
+  },
+  "_links": {
+    "next": { "href": "http://localhost:8080/authors?after=eyJpZCI6...&size=20" },
+    "prev": { "href": "http://localhost:8080/authors?before=eyJpZCI6...&size=20" }
+  },
+  "page": { "size": 20, "hasNext": true, "hasPrevious": false }
+}
+----
+
+The `next` / `prev` links are only emitted when the underlying page actually has a next / previous boundary (`hasNext` / `hasPrevious`).
+The runtime body-shape detection ensures `findAll` and `findAllFiltered` return whichever model matches the underlying page (offset → `PagedModel`, cursor → `CursorPagedModel`); the same controller handles both.
+
+== HAL-FORMS write affordances
+
+When the request `Accept` header is `application/prs.hal-forms+json`, every entity response gains a `_templates` block describing the affordances available on that resource — one template per write surface (PUT, PATCH, DELETE):
+
+[source,http]
+----
+GET /authors/3f7c... HTTP/1.1
+Accept: application/prs.hal-forms+json
+----
+
+[source,json]
+----
+{
+  "id": "3f7c...",
+  "name": "Alice",
+  "_links": { "self": { "href": "http://localhost:8080/authors/3f7c..." } },
+  "_templates": {
+    "default":            { "method": "PUT",    "properties": [ { "name": "id" }, { "name": "name" } ] },
+    "updateAuthorEntity": { "method": "PUT",    "properties": [ { "name": "id" }, { "name": "name" } ] },
+    "patchAuthorEntity":  { "method": "PATCH",  "properties": [ { "name": "id" }, { "name": "name" } ] },
+    "deleteAuthorEntity": { "method": "DELETE", "properties": [] }
+  }
+}
+----
+
+Affordances are attached to the self-link of every entity-shaping response — `findById`, `save`, `updateById`, `patchById`, and each row of `findAll` / `findAllFiltered` (both offset and cursor branches). Read-only entities (when the configured operation set excludes write methods) emit a bare self-link with no affordances.
+
+The `_templates` block is automatic: clients opt in by sending the HAL-FORMS `Accept` header. The plain-HAL `Accept` header (`application/hal+json`) and the default `application/json` continue to receive the bare HAL representation without `_templates`.
+
+== Accept-header negotiation
+
+Spring MVC content negotiation picks the response shape from the request `Accept` header against the registered `HttpMessageConverter`s; the framework's MVC controller interfaces deliberately do not pin a `produces = ...` constraint.
+The auto-configuration registers both HAL and HAL-FORMS converters via `@EnableHypermediaSupport(type = { HAL, HAL_FORMS })`, so:
+
+[cols="2,3"]
+|===
+| Request `Accept` header | Response shape
+
+| `application/hal+json`             | HAL (`_links` + `_embedded`).
+| `application/prs.hal-forms+json`   | HAL-FORMS (HAL + `_templates`).
+| `application/json` (or absent)     | HAL when `spring.hateoas.use-hal-as-default-json-media-type=true` (the Spring HATEOAS default in Boot 4); plain JSON otherwise.
+|===
+
+The two media-type strings are exposed as constants on `HateoasMediaTypes` (`HAL`, `HAL_FORMS`) for client-side code (typically test code that asserts the server emits the requested representation).
+
+== Per-entity custom links — `LinkContribution`
+
+The framework's generated `\{Entity}LinkBuilder` produces only the canonical hypermedia surface (self, collection, page navigation, write affordances).
+Application code that needs to attach further links — a domain-specific action, an authorisation-conditional link, a relationship navigation — implements `LinkContribution<I, M>` and registers the implementation as a Spring `@Component`:
+
+[source,java]
+----
+@Component
+public class AuthorAuditLinkContribution implements LinkContribution<UUID, AuthorEntity> {
+
+    @Override
+    public LinkBag contribute(final AuthorEntity author, final String urlPrefix) {
+
+        return LinkBag.builder()
+            .add("audit-log", urlPrefix + "/audit/authors/" + author.getId())
+            .build();
+    }
+}
+----
+
+The contribution is picked up automatically: at startup, `LinkContributionRegistry` inspects each contribution's declared generic `M` parameter via `ResolvableType` and indexes it by the resolved entity class.
+At construction time, each `\{Entity}LinkBuilder` calls `registry.contributionsFor(\{Entity}.class)` once and caches the matching list, so the per-request emission is a pure iteration with no bean lookup.
+
+A few rules govern the contract:
+
+* `LinkBag` is insertion-ordered and dedup-by-relation — the last write for a given relation name wins, so contributions can override one another deterministically by registering with `@Order`.
+* Subclass / interface contributions are honoured: a contribution declared for an entity's superclass contributes to the subclass's lookup too. Exact-type contributions appear before supertype contributions in the resolved list, then by Spring delivery order.
+* The contract is framework-agnostic — it returns a vendor-neutral `LinkBag` rather than a Spring HATEOAS `Link`, so the same contribution would work from a future WebFlux or non-Spring stack without modification.
+* Raw-typed contributions (no generic `M`) are rejected at startup with an `IllegalStateException`; the registry refuses to silently drop a contribution the application meant to register.
+
+[#relationship-links]
+== Relationship links — `@Relationship(generate = ...)`
+
+When a `@Queryable(hateoas = true)` entity declares a relationship via `@Relationship(generate = ...)`, the framework advertises the relationship's reachable endpoint as a `_links.<fieldName>` entry on every entity-shaping response (single + per-row of paged). The link surface is **default-on** — every relationship that already exposes a generated endpoint is advertised — with one per-property opt-out (`@Relationship(hateoasLink = false)`).
+
+[source,java]
+----
+@GenerateStack
+@Queryable(filterable = true, hateoas = true)
+public record Author(@Nullable UUID id, String name,
+    @Relationship(generate = RelationshipFeature.FIND) @Nullable Company company) {}
+----
+
+A single `Author` response carries `_links.company` pointing at the related `Company` resource:
+
+[source,json]
+----
+{
+  "id": "3f7c...",
+  "name": "Alice",
+  "_links": {
+    "self":       { "href": "http://localhost:8080/authors/3f7c..." },
+    "edit":       { "href": "http://localhost:8080/authors/3f7c..." },
+    "collection": { "href": "http://localhost:8080/authors" },
+    "company":    { "href": "http://localhost:8080/companies/9b1e..." }
+  }
+}
+----
+
+When the relationship value is `null`, the link is silently omitted (HAL convention — never emit a link with a null href). The framework follows the same null-guard for every singular relationship.
+
+=== Mapping table — relationship type to URL convention
+
+[cols="2,2,3"]
+|===
+| Relationship | Annotation | Emitted `_links.<fieldName>` href
+
+| `@ManyToOne` / `@OneToOne`
+| `@Relationship(generate = FIND)`
+| `/\{target-collection}/\{targetId}` resolved from the parent's foreign-key column. Same path the framework's `?relation.id=X` filter shortcut uses.
+
+| `@ManyToOne` / `@OneToOne`
+| `@Relationship(generate = SUB_RESOURCE)`
+| `/\{target-collection}/\{targetId}` (the sub-resource controller's parent-scoped collection is reachable, but the link points at the canonical target — same as `FIND`).
+
+| `@OneToMany`
+| `@Relationship(generate = LINK)`
+| `/\{owner-collection}/\{ownerId}/\{target-collection}` — the parent-scoped collection endpoint provided by the framework's many-to-many controller generator.
+
+| `@ManyToMany`
+| `@Relationship(generate = LINK)`
+| `/\{owner-collection}/\{ownerId}/\{target-collection}`. When `COUNT` is also set, an additional `_links.<fieldName>Count` entry points at `.../count`.
+
+| Any
+| `@Relationship(hateoasLink = false)`
+| Suppressed — the relationship is not advertised even when the endpoint exists. Default is `true`.
+
+| Any
+| No `RelationshipFeature` declares a reachable endpoint
+| Suppressed — there is nothing to link to.
+|===
+
+`\{target-collection}` is the path the related entity is actually served under: the path it declares — `@GenerateStack(path = ...)`, `@ExposeRest("/...")`, or a bundle such as `@CrudApi(path = "/catalogue")`, in that order of precedence — or, when it declares none, the path derived from its name (`Department` → `/departments`). The same resolved path is used by every URL that points at the related entity: the relationship links above, the parent-scoped sub-resource and many-to-many controller mappings, the typed client's relationship calls, and the suites `@GenerateTests` generates. A link therefore always points at a URL a controller serves.
+
+[source,java]
+----
+@CrudApi(path = "/teams")
+public record Department(@Nullable UUID id, String title) {}
+
+// Employee.department is advertised as  "_links": { "department": { "href": ".../teams/{departmentId}" } }
+----
+
+=== Multi-hop traversal — same flag as filter / projection
+
+The framework already enforces an explicit traversal opt-in for filter and projection multi-hop paths via `@Filter(traversable = true)`. The HATEOAS layer mirrors the same flag: when the parent's relationship property is annotated `@Filter(traversable = true)`, the generated link gains a `templated = true` "search through the relationship's collection" form (the relationship analogue of the entity-level `_links.search`).
+
+[source,java]
+----
+@GenerateStack
+@Queryable(filterable = true, hateoas = true)
+public record Author(@Nullable UUID id, String name,
+    @Filter(traversable = true)
+    @Relationship(generate = RelationshipFeature.FIND) @Nullable Company company) {}
+----
+
+Without `traversable = true`, the link is the bare resource URL. With it, the link advertises the filterable surface of the target collection — clients can discover the multi-hop traversal capability without out-of-band documentation.
+
+=== Per-property opt-out
+
+Use `@Relationship(hateoasLink = false)` to suppress link emission for a relationship the application doesn't want to advertise — typically for capability filtering or security-sensitive references.
+
+[source,java]
+----
+@Relationship(generate = RelationshipFeature.FIND, hateoasLink = false)
+@Nullable AuditTrail auditTrail
+----
+
+The endpoint still exists (the relationship's generated controller is unchanged); only the `_links.<fieldName>` advertisement is suppressed. Application code that needs to expose the link conditionally (per-user, per-tenant) should suppress the default and emit the link via a `LinkContribution` instead.
+
+== Replacing the URL prefix resolver
+
+The default `HateoasLinkContextResolver` derives the prefix from `ServletUriComponentsBuilder.fromCurrentContextPath()`, which honours both the servlet container's context path and the headers `ForwardedHeaderFilter` surfaces (`X-Forwarded-Host`, `X-Forwarded-Proto`, …). For most deployments — direct, behind a reverse proxy with forwarded headers, or behind a gateway — that's correct out of the box.
+
+When it is not (a CDN host substitution, a multi-tenant prefix scheme, a hard rewrite of the context path), declare a replacement bean:
+
+[source,java]
+----
+@Bean
+public HateoasLinkContextResolver hateoasLinkContextResolver() {
+
+    return new HateoasLinkContextResolver() {
+
+        @Override
+        public String currentRequestUrlPrefix() {
+
+            return "https://api.example.com";
+        }
+    };
+}
+----
+
+The auto-config's bean is `@ConditionalOnMissingBean`, so the application's bean wins.
+
+== Performance — string concatenation, no `methodOn` proxy
+
+The performance pin of the surface is that every link the generated code emits is built by string concatenation, not by Spring HATEOAS's `WebMvcLinkBuilder.linkTo(methodOn(...))`. The `methodOn` path costs a CGLIB proxy allocation, a recorded handler-method invocation, a `RequestMappingInfo` lookup, and a URI template expansion — per link.
+
+The generated `\{Entity}LinkBuilder` instead emits links like:
+
+[source,java]
+----
+return Link.of(urlPrefix + "/authors/" + id, IanaLinkRelations.SELF);
+----
+
+— no proxy, no reflection, just a `StringBuilder` walk and a `Link.of(...)` constructor. The URL prefix (`scheme://host[:port]/contextPath`) is computed once per request by `HateoasLinkContextResolver`, stored in a local variable inside the controller handler, and threaded by value into every link the response builds.
+
+The links are byte-identical to what the `methodOn` path would produce for the same handler, but the construction cost is roughly an order of magnitude lower in micro-benchmarks. On a paged response of 20 rows with self-links and write affordances, that's the difference between dozens of proxy invocations per request and zero.
+
+== GraalVM native-image
+
+The generated `\{Entity}LinkBuilder` is a plain final class with a single constructor and a handful of methods — no reflection, no proxies, no service-loader lookups. It compiles into a native image without any runtime hint declarations.
+
+`HateoasLinkContextResolver` and `LinkContributionRegistry` are likewise plain singletons; their only reflective call is `ResolvableType.forClass(LinkContribution.class, contribution.getClass())` at startup, which resolves the contribution's declared generic parameter. Spring Boot's standard `RuntimeHintsRegistrar` chain registers the necessary metadata for `ResolvableType` automatically.
+
+Spring HATEOAS's HAL and HAL-FORMS converters require a small set of runtime hints (the `RepresentationModel` hierarchy, the `Link` and `Affordance` classes); these come for free with `spring-boot-starter-hateoas` (registered as part of the framework's `starter-spring-base`). Applications building a native image with `./gradlew nativeCompile` do not need to author additional hints for the framework's HATEOAS surface.
+
+xref:ROOT:native-image.adoc[The Native Image guide] covers the rest of the GraalVM build.
+
+== Module map
+
+[cols="1,3"]
+|===
+| Module | Purpose
+
+| `web-hateoas`
+| Vendor-neutral SPI: `LinkContribution<I, M>` (`@FunctionalInterface`) + `LinkBag` (insertion-ordered, dedup-by-relation immutable container with a fluent builder). Returned by application contributions, translated to the active hypermedia format at serialization time.
+
+| `spring-web-mvc-hateoas`
+| Runtime helpers the generated controllers consume: `HateoasLinkContextResolver` (per-request URL-prefix resolver), `LinkContributionRegistry` (start-up grouping of contributions by entity type), `CursorPagedModel<T>` + `CursorPagedModelAssembler` (cursor-mode hypermedia carrier and assembler), `HateoasMediaTypes` (constants for HAL and HAL-FORMS).
+
+| `configuration-spring-hateoas`
+| Spring Boot `@AutoConfiguration` registering `HateoasLinkContextResolver` and `LinkContributionRegistry` (both `@ConditionalOnMissingBean`), gated on Spring HATEOAS being on the classpath, and activating `@EnableHypermediaSupport(type = { HAL, HAL_FORMS })` so the HAL and HAL-FORMS converters land in the MVC converter chain.
+
+| `starter-spring-base`
+| Aggregator. `api`-depends on the three modules above plus `spring-boot-starter-hateoas` (Spring Boot 4's `HypermediaAutoConfiguration` registers the Jackson 3-aware HAL converters). Applications that use the starter get the full surface for free.
+|===
+
+== Generated code per `@Queryable(hateoas = true)` entity
+
+When the source entity is annotated with `@Queryable(hateoas = true)`, the processor emits one extra class alongside the regular CRUD stack:
+
+* `\{Entity}LinkBuilder` — `@Component`-annotated `final` class. Owns the entity's URL fragments (`COLLECTION_PATH = "/authors"`, `ID_SEGMENT`, `PAGE_QUERY`, `SIZE_QUERY`) as `private static final String` constants. Constructor takes the `LinkContributionRegistry` and caches `registry.contributionsFor(\{Entity}.class)` once. Public methods: `selfFor(urlPrefix, id)`, `collectionTemplate(urlPrefix)`, `pageLinks(urlPrefix, pageNumber, pageSize, totalPages)`, `contributedLinks(entity, urlPrefix)`.
+
+The regular `\{Entity}Controller` gains three injected fields (`linkBuilder`, `hateoasLinkContextResolver`, `cursorEncoder`) and per-surface handler overrides for `findById` / `save` / `updateById` / `patchById` / `findAll` / `findAllFiltered`. Each override delegates to the inherited adapter pipeline via `Mvc*.super.method(...)` so the validation / conditional-request / status-code behaviour is preserved, intercepts the body, and rewraps in the appropriate `EntityModel` / `PagedModel` / `CursorPagedModel`.
+
+Surfaces deliberately not wrapped: `deleteById` and `existsById` (no body), `count` and `aggregate` (scalar / structured envelope, HAL on top is over-engineering), and the bulk surfaces (already structured `BulkResult` envelope — see xref:bulk-operations.adoc[Bulk &amp; Filtered-Write Operations]).
+
+== Composition with other features
+
+[cols="1,3"]
+|===
+| Feature | Interaction with HATEOAS
+
+| Pagination (offset / cursor)
+| Offset pages → `PagedModel<EntityModel<T>>`; cursor pages → `CursorPagedModel<EntityModel<T>>`. Runtime body-shape detection picks the right model.
+
+| Filtering (`?filter=` + typed query parameters)
+| Filtered findAll wraps as above. The collection-level `_links.search` advertises the filter parameters via a URI Template Level 3 form built at codegen time from the entity's `\{Entity}FilterRequest`. Filter parameters are not currently propagated into navigation links — clients re-supply the filter on each navigation request (a future iteration may carry filter state into navigation hrefs).
+
+| Relationships (`@Relationship(generate = ...)`)
+| Every relationship that exposes a reachable endpoint becomes a `_links.<fieldName>` entry on the parent's HATEOAS response (default-on). Per-property opt-out via `@Relationship(hateoasLink = false)`. Multi-hop traversal opt-in via `@Filter(traversable = true)` mirrors the existing filter / projection traversal model — one flag, three surfaces.
+
+| `?total=true` (offset)
+| When totals are requested, the page metadata's `totalElements` and `totalPages` are populated; without it, only `size` and `number` are present.
+
+| Conditional requests (ETag / Last-Modified)
+| The override delegates to the inherited adapter pipeline, which sets ETag / Last-Modified headers; the wrap preserves them and the wrapped body. A 304 Not Modified or 412 Precondition Failed passes through unchanged (no wrap attempted on a non-2xx response).
+
+| xref:patch-strategies.adoc[PATCH] (`MERGE_DTO`, `MERGE_PATCH`, `JSON_PATCH`)
+| The `patchById` override wraps the post-merge entity in `EntityModel` with self-link + affordances, identical to `updateById`. The patch dispatch (content-type → strategy) is unchanged.
+
+| xref:application:projections.adoc[Named projections] / `?fields=`
+| Named-projection endpoints and `?fields=` map rows are not wrapped — the projection IS the wire shape, by design. Add HAL to the regular `\{Entity}` endpoints; project for narrow shapes.
+
+| xref:bulk-operations.adoc[Bulk &amp; filtered-write operations]
+| Bulk responses use the `BulkResult` envelope, which has its own structured representation (per-item status + `X-Bulk-*` headers). HATEOAS does not wrap bulk responses.
+|===
+
+== Behavior under each DTO mode
+
+HATEOAS wraps the controller's response body with `_links` (and HAL-FORMS `_templates` on write surfaces) by pattern-matching on the response's runtime type. That match key is the **domain type** in `NONE` mode and the **DTO type** in `SINGLE` / `SPLIT` modes — the framework's generated link builder is keyed accordingly.
+
+[cols="1,3"]
+|===
+| DTO mode | HATEOAS behavior
+
+| `NONE`
+| The wrap decorates the domain type directly. `EntityModel<DomainType>` carries the domain's full surface plus `_links.self` and `_links.\{rel}` for every `@Relationship(hateoasLink = true)` field. `_templates` (when enabled) reference the same domain shape on PUT / PATCH.
+
+| `SINGLE`
+| The wrap decorates `\{Entity}Dto` on every endpoint. The framework's `ConditionalInputAdapterSupport` deliberately emits the raw domain body (not the DTO) for ETag-bearing replies so the wrap's `instanceof \{Entity}Model` match still fires; the wrap then performs the Domain→Dto translation itself. `_templates` schemas are derived from the unified DTO shape.
+
+| `SPLIT` (default)
+| The wrap decorates `\{Entity}Response` on read endpoints and on the response side of write endpoints. `_templates` POST / PUT schemas are derived from `\{Entity}Request`; the PATCH template is derived from `\{Entity}PatchRequest`. Fields the request shape excludes (via `@DtoField(readOnly = true)`) appear in `_links` / response only, not in the write templates.
+|===
+
+In every mode the link-builder generation is identical — the only mode-dependent variable is which type the wrap pattern-matches on, captured automatically by the framework.
+
+== See also
+
+* xref:bulk-operations.adoc[Bulk &amp; Filtered-Write Operations] — the structured-result envelope used for bulk and filtered writes (not wrapped by HATEOAS).
+* xref:patch-strategies.adoc[PATCH Strategies] — the multi-strategy patch surface that composes with HATEOAS on `patchById`.
+* xref:application:projections.adoc[Projections] — the read-side narrow-shape surface that explicitly opts out of HATEOAS wrapping.
+* xref:security.adoc[Security] — `_links.edit` and `_templates` PUT/PATCH/DELETE affordances on `_links.self` are gated by a generated `canEdit()` check when `@Secured` is present: unauthorised principals see only `_links.self` without affordances.
+* xref:ROOT:native-image.adoc[Native Image] — the GraalVM build context the surface composes into without runtime hints.
+* xref:openapi.adoc[OpenAPI 3.1 Spec] — `EntityModel<T>` / `CollectionModel<T>` / `PagedModel<EntityModel<T>>` schemas surface via springdoc-openapi-hateoas automatically; HAL envelope shape advertised in the spec.

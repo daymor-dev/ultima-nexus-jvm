@@ -1,0 +1,203 @@
+= Testing Framework
+:description: Reusable test infrastructure for Ultima Nexus JVM applications — interface-based test fixtures for every layer of the test pyramid.
+
+Ultima Nexus JVM provides a comprehensive testing framework built on **interface composition**. Instead of abstract base classes, every test fixture is a Java interface with default methods. Your test class implements the interfaces it needs and provides a few template methods — the framework supplies the actual test logic.
+
+== Test Pyramid
+
+The framework supports four test types, each targeting a different scope:
+
+[source]
+----
+            /  Performance  \        ← JMH benchmarks (throughput, latency)
+           /  Functional (FT) \      ← Full HTTP stack + real database
+          / Integration (IT)    \    ← Spring slices (@DataJpaTest, @WebMvcTest)
+         /     Unit Tests        \   ← Isolated, mocked dependencies
+        /________________________\
+----
+
+[%autowidth.stretch,cols="1,1,2,1"]
+|===
+| Type | Source Set | Scope | Requires Docker
+
+| Unit
+| `src/test/java`
+| Single class in isolation
+| No
+
+| Integration
+| `src/integrationTest/java`
+| Spring context slice (JPA, MVC, Service)
+| No (uses H2)
+
+| Functional
+| `src/functionalTest/java`
+| Full HTTP stack with real database
+| Yes (PostgreSQL via Testcontainers)
+
+| Performance
+| `src/performanceTest/java`
+| JMH benchmarks against live endpoints
+| Yes (PostgreSQL via Testcontainers)
+|===
+
+== Test Modules
+
+The framework test modules live in `ultima-nexus-jvm-project/test/` and are organized by test type.
+
+=== Integration Test Modules
+
+[cols="1,2"]
+|===
+| Module | Purpose
+
+| `spring-data-integration-test`
+| Base `RepositoryTestBase` interface with shared template methods (`createEntity`, `persistEntity`, `getNonExistentId`).
+
+| `spring-data-readable-integration-test`
+| `RepositoryFindByIdTest`, `RepositoryExistsByIdTest`, `EntityIdentityTest` for read-side repository verification.
+
+| `spring-data-writable-integration-test`
+| `RepositorySaveTest`, `RepositoryDeleteByIdTest` for write-side repository verification.
+
+| `spring-service-integration-test`
+| Base `ServiceTestBase` interface with shared template methods (`createAndPersistEntity`, `getNonExistentId`).
+
+| `spring-service-readable-integration-test`
+| `ServiceFindByIdTest`, `ServiceExistsByIdTest` for read-side service verification.
+
+| `spring-service-writable-integration-test`
+| `ServiceSaveTest`, `ServiceUpdateByIdTest`, `ServiceDeleteByIdTest` for write-side service verification.
+
+| `spring-web-mvc-integration-test`
+| Base `MvcControllerTestBase` interface with `getMockMvc()` and `getBasePath()`.
+
+| `spring-web-mvc-readable-integration-test`
+| `MvcControllerFindByIdTest`, `MvcControllerExistsByIdTest` for read-side controller verification.
+
+| `spring-web-mvc-writable-integration-test`
+| `MvcControllerSaveTest`, `MvcControllerUpdateByIdTest`, `MvcControllerDeleteByIdTest` for write-side controller verification.
+
+| `spring-web-mvc-exception-integration-test`
+| `ControllerExceptionHandlerTest` for verifying RFC 9457 problem-detail responses.
+
+| `spring-configuration-integration-test`
+| Auto-configuration tests for DSL-JSON, Jackson, and Web MVC serializer beans.
+|===
+
+=== Functional Test Modules
+
+[cols="1,2"]
+|===
+| Module | Purpose
+
+| `spring-functional-test`
+| Base `FTTestBase` interface, `PostgresContainerTestConfig`, and `cleanDatabase()` for Testcontainers setup.
+
+| `spring-readable-functional-test`
+| `FTFindByIdTest`, `FTExistsByIdTest` for read-side endpoint verification.
+
+| `spring-writable-functional-test`
+| `FTSaveTest`, `FTUpdateByIdTest`, `FTDeleteByIdTest` for write-side endpoint verification.
+
+| `spring-exception-functional-test`
+| `FTExceptionHandlerTest` for verifying exception responses against a live server.
+|===
+
+=== Performance Test Modules
+
+[cols="1,2"]
+|===
+| Module | Purpose
+
+| `adapter-performance-test`
+| `AbstractAdaptableBenchmark` for benchmarking Adaptable chain composition.
+
+| `jackson-performance-test`
+| `AbstractJacksonSerializeBenchmark`, `AbstractJacksonDeserializeBenchmark` for Jackson serializer benchmarks.
+
+| `spring-performance-test`
+| `AbstractSpringEndpointBenchmark` base class and `PTTestBase` interface for endpoint benchmarks.
+
+| `spring-readable-performance-test`
+| `AbstractPTReadableBenchmark` for GET and HEAD endpoint benchmarks.
+
+| `spring-writable-performance-test`
+| `AbstractPTWritableBenchmark` for POST, PUT, PATCH, and DELETE endpoint benchmarks.
+|===
+
+== Choosing the Right Test Type
+
+[cols="1,1"]
+|===
+| What You Want to Verify | Test Type
+
+| Domain logic, DTOs, mappers
+| **Unit test**
+
+| Repository queries against a real JPA slice
+| **Integration test** (repository)
+
+| Service orchestration with real database
+| **Integration test** (service)
+
+| Controller request/response mapping
+| **Integration test** (MVC)
+
+| Full request-to-database round trip
+| **Functional test**
+
+| Endpoint throughput and latency
+| **Performance test**
+|===
+
+== Running Tests
+
+[source,bash]
+----
+./gradlew test               # Unit tests only
+./gradlew integrationTest    # Integration tests (H2 in-memory)
+./gradlew functionalTest     # Functional tests (Docker required)
+./gradlew performanceTest    # Performance benchmarks (Docker required)
+./gradlew allTest            # All of the above
+----
+
+== Interface Composition Pattern
+
+All framework test fixtures use the same pattern: interfaces with default test methods. You implement the interface, provide the template methods, and the framework runs the tests.
+
+[source,java]
+----
+// Implement multiple test interfaces in one class
+class CompanyRepositoryIT
+    implements RepositoryFindByIdTest<UUID, Company>,
+               RepositoryExistsByIdTest<UUID, Company>,
+               RepositorySaveTest<UUID, Company> {
+
+    // Template methods are shared across all interfaces
+    @Override
+    public Company createEntity() {
+        return Company.builder().name("Acme").build();
+    }
+
+    @Override
+    public Company persistEntity(final Company entity) {
+        return entityManager.persistFlushFind(entity);
+    }
+
+    @Override
+    public UUID getNonExistentId() {
+        return UUID.fromString("00000000-0000-0000-0000-000000000000");
+    }
+
+    // Each interface adds its own accessor
+    @Override
+    public RepositoryFindById<UUID, Company> getRepositoryFindById() {
+        return repository;
+    }
+
+    // ... other accessors
+}
+----
+
+This approach avoids deep inheritance hierarchies and lets you compose exactly the tests you need.

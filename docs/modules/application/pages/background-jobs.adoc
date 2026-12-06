@@ -1,0 +1,302 @@
+= Background Jobs
+:description: A durable, database-backed job queue for slow work — idempotent enqueue, leased claims, per-attempt deadlines, backoff retries, give-up, restart recovery and supersession — on the reactive (R2DBC) and the blocking (JDBC) stack.
+:toc:
+:toclevels: 3
+
+Some work does not belong on the request that asks for it: converting an uploaded file, rendering a report, calling a slow partner.
+It takes seconds or minutes, it can fail and succeed on a second try, and it must not be lost when the application restarts halfway through.
+
+The background-job queue does that bookkeeping.
+You write the work — a handler for one kind of job — and enqueue requests for it; the framework records every job in a table, claims it with a lease, runs it under a deadline off the request threads, retries it with backoff, gives it up when its attempts are spent, and hands it back when the instance running it disappears.
+
+It is available on both stacks with the same semantics and the same table: `ReactiveJobHandler` over R2DBC, and `JobHandler` over JDBC.
+
+== Declaring the work
+
+A handler is a bean implementing `ReactiveJobHandler` (reactive stack) or `JobHandler` (blocking stack).
+It names its kind and says how the kind's jobs run; every value has a default, so it states only what differs.
+
+[source,java]
+----
+@Component
+public final class TranscodeHandler implements ReactiveJobHandler {
+
+    @Override
+    public JobDefinition definition() {
+
+        return JobDefinition.of("track.transcode")
+            .withDeadline(Duration.ofMinutes(10))                        // one attempt, at most
+            .withConcurrency(1)                                          // per instance
+            .withKeyPolicy(JobKeyPolicy.REPLACE)                         // a newer upload replaces a waiting one
+            .withRetryPolicy(JobRetryPolicy.defaultPolicy().withMaxAttempts(5));
+    }
+
+    @Override
+    public Flow.Publisher<Void> handle(final Job job) {
+
+        return ReactorFlow.toFlow(Mono.fromCallable(() -> transcoder.convert(UUID.fromString(job.payload()))).then());
+    }
+}
+----
+
+[cols="1,1,3"]
+|===
+| Setting | Default | Meaning
+
+| `deadline`
+| 10 minutes
+| How long one attempt may run. An attempt still running at its deadline is stopped and recorded as a failed attempt.
+
+| `concurrency`
+| 1
+| How many jobs of the kind one instance runs at once.
+
+| `keyPolicy`
+| `QUEUE`
+| `QUEUE` runs every job of a key; `REPLACE` cancels an older job of the same key that is still waiting when a newer one is enqueued.
+
+| `dedupeScope`
+| `ALWAYS`
+| `ALWAYS` lets a dedupe key collide with every job of the kind that ever carried it; `WHILE_ACTIVE` collides only with a job still waiting or running, so the same work can be queued again once its job has succeeded, failed or been cancelled.
+
+| `retryPolicy`
+| 5 attempts; 30 s doubling, capped at 1 h
+| When a failed attempt runs again, and when the job is given up.
+|===
+
+A handler the framework generates, such as a background file derivation, has no definition of its own to write: it asks the application's `JobDefinitionTuning` bean once for its definition, and the file starters register one that reads `ultima-nexus.file.derivation.jobs[<kind>].*` (see xref:processors:audio-renditions.adoc#_tuning_the_job[Tuning the job]). Declare your own `JobDefinitionTuning` bean to tune generated kinds in code.
+
+Returning normally (or completing, on the reactive stack) records the job done.
+Throwing (or signalling an error) records a failed attempt: it is retried after the backoff, or given up as `FAILED` once the attempts are spent.
+Throw `NonRetryableJobException` for a failure no retry can change — an input the handler does not accept — and the job is given up at once; it is recognised anywhere in the cause chain.
+Throw `JobRetryAtException(message, instant)` when the work can only succeed from a known moment — a quota that resets at midnight — and the job is retried at that instant instead of after the backoff; the attempt still counts against the attempt budget, and the exception is recognised anywhere in the cause chain.
+
+When the AI quota governor is enabled (`configuration-spring-ai-quota`, `ultima-nexus.ai.quota.enabled=true`), a handler need not throw it by hand for AI calls: let `QuotaExhausted` propagate (blocking) or signal it (reactive) and the handler, wrapped by the quota configuration, is retried at `resumeAt()` exactly as for `JobRetryAtException`. The refused attempt counts against the attempt budget like any other failed attempt, so a job whose last attempt is refused is given up; raise the kind's `maxAttempts` if a quota may stay spent across several resets. This works on the JDBC and the R2DBC queues alike.
+
+Declaring a handler is what turns the capability on.
+An application with no handler gets no table and no worker.
+Two handlers declaring the same kind fail startup.
+
+=== Where a handler runs
+
+On the reactive stack, every attempt is subscribed on a dedicated bounded scheduler sized to the sum of the reactive kinds' concurrency — never on an event loop.
+A handler whose work blocks, such as a child process or a native library, may therefore block inside its publisher without starving request handling.
+
+On the blocking stack, every attempt runs on its own virtual thread.
+
+[[tenant]]
+=== Under which tenant a handler runs
+
+A job runs under the tenant its producer was bound to when it enqueued it.
+The queue records that tenant with the job — never a tenant the producer names: a request naming another tenant is refused with an `IllegalArgumentException` — and the worker binds it around the handler, its retry callback and its give-up callback, then gives the thread back what it held before.
+On the reactive stack the tenant is carried in the attempt's context under `TenantPropagation.CONTEXT_KEY`, and also bound on the thread while the handler assembles its publisher, so code reading either sees the job's tenant.
+A handler therefore reads and writes only its job's tenant's rows, on every store, with nothing to bind itself.
+
+A job enqueued with no tenant — from a scheduled task, a startup hook or any work bound to no tenant — runs with none, so a store that confines rows to a tenant refuses it (see xref:processors:multi-tenancy.adoc[Multi-tenancy]).
+An instance running without the tenancy runtime refuses to run a job that carries a tenant, recording a failed attempt, because nothing there would confine the handler to that tenant.
+The worker's own bookkeeping — claiming, lease recovery, replacement and retention — reads every tenant's jobs; that is the only place it does.
+
+Under the schema-per-tenant strategy (`ultima-nexus.tenancy.strategy = SCHEMA`, see xref:processors:multi-tenancy.adoc[Multi-tenancy]) every tenant's schema holds a queue of its own, and the queue a statement reaches is the one of the tenant bound when it runs. The worker therefore polls the default schema's queue (the jobs enqueued with no tenant) and then each tenant's, with that tenant bound (the reactive worker writes it into the context of the poll), and records every outcome of a claimed job with the job's tenant bound as well, so a transition reaches the queue the job was claimed from. The tenants come from the application's `TenantDirectory` bean; a schema-isolated application without one refuses to start its worker (`SchemaQueues`), because it would otherwise poll the default queue alone and leave every tenant's jobs unrun.
+
+=== When a job is given up
+
+Override `onGiveUp(Job job, String reason)` (on `JobHandler`; it returns a `Flow.Publisher<Void>` on `ReactiveJobHandler`) to mark the entity the job worked on as failed.
+The framework calls it once for a job that is abandoned for good, after the job is recorded `FAILED`, in three cases:
+
+* the last attempt threw, or threw `NonRetryableJobException`;
+* the last attempt overran the kind's deadline (the reason is the deadline message);
+* a poll recovered the job after its worker crashed with the attempts already spent (the reason is "The worker running this job stopped answering before it finished…").
+
+[source,java]
+----
+@Override
+public void onGiveUp(final Job job, final String reason) {
+
+    tracks.markTranscodeFailed(UUID.fromString(job.key()), reason);
+}
+----
+
+The callback runs on the poll thread of the instance that gave the job up, so keep it short; an exception (or error signal) is logged and dropped, and the job stays `FAILED`.
+Delivery is best effort: an instance lost between recording the failure and the callback never makes it, so where the entity's status must be exact, also derive it from `jobs(kind, key)` when reading, as a safety net.
+A job that is retried, cancelled or replaced does not trigger it.
+
+=== When an attempt failed and another follows
+
+Override `onRetry(Job job, String reason, Instant retryAt)` (a `Flow.Publisher<Void>` on `ReactiveJobHandler`) to show that the work is being retried.
+The framework calls it after the failed attempt and its retry date are recorded, for every failure that is retried, the deadline included, and never for a job that is given up (that is `onGiveUp`) or handed back by a stopping worker.
+`job.attempts()` counts the attempt that failed, `reason` is what the job's last error records, and `retryAt` is when the next attempt is due.
+It runs on the thread of the worker that recorded the failure; an exception (or error signal) is logged and dropped, and the retry stays scheduled.
+Delivery is best effort and at least once, like `onGiveUp`.
+
+Together the three moments of a job are: the handler's own start, `onRetry` and `onGiveUp`.
+The generated background file derivations turn them into one application event, `DerivationLifecycle` (see xref:processors:audio-renditions.adoc#_lifecycle_events[Lifecycle events]).
+
+=== At least once
+
+A job runs *at least once*.
+An attempt stopped at its deadline, or interrupted by a restart, runs again, and an attempt that finished after its lease had lapsed may already have been taken over.
+Make a handler safe to repeat: write its result under a key derived from the job — the rendition of this file, the report for this edition — instead of appending.
+
+== Enqueuing
+
+Producers and clients call `ReactiveJobQueuePort` (reactive) or `JobQueuePort` (blocking):
+
+[source,java]
+----
+JobRequest request = JobRequest.of("track.transcode", trackId.toString(), fileId.toString())
+    .withDedupeKey(fileId.toString());
+
+Flow.Publisher<Job> job = jobQueue.enqueue(request);
+----
+
+`kind`:: Which handler runs the job. Enqueuing a kind no handler declares is refused with an `IllegalArgumentException`, rather than recorded as a job nothing will ever run.
+`key`:: The subject the job is about — a track, an account, a document. Jobs of one kind with the same key run *one at a time, oldest first*, so the work for one subject is never done concurrently or out of order, and a client lists a subject's jobs by it.
+`dedupeKey`:: Optional. A second request of the same kind with the same dedupe key returns the job already recorded instead of creating another, so a producer that retries after a timeout — or two instances reconciling the same data — create each job once. With a `WHILE_ACTIVE` dedupe scope on the kind, the key stops colliding as soon as that job has finished.
+`startAfter`:: Optional. The job is not claimed before this instant (`JobRequest#withStartAfter`); without it the job is due at once.
+`payload`:: Opaque text the handler reads: an identifier or a small JSON document.
+
+Keys, dedupe keys, per-key ordering and `REPLACE` are each tenant's own: two tenants enqueuing the same key or dedupe key record two jobs that neither order nor replace each other.
+The status reads (`jobs`, `latest`, `find`), `retry` and `cancel` answer only the jobs of the caller's tenant, so a client never sees, retries or cancels another tenant's job by guessing its identifier; a caller bound to no tenant sees only the jobs enqueued with none.
+
+Enqueuing joins the caller's transaction when there is one — the JDBC store runs on the application's data source, the R2DBC store on its connection factory — so a job asked for by a change that rolls back is never recorded, and one asked for by a change that commits is never lost.
+
+== How a job moves
+
+[cols="1,3"]
+|===
+| State | Meaning
+
+| `PENDING` | Waiting to be claimed once its due time has passed — at once when enqueued, after the backoff when retried.
+| `RUNNING` | Claimed by a worker, whose lease lapses at the job's due time.
+| `SUCCEEDED` | Finished.
+| `FAILED` | Given up after its attempts were spent, or at once for a non-retryable failure. Kept, with its last error, until an operator retries it.
+| `CANCELLED` | Withdrawn before it ran, by a caller or by a newer job for the same key.
+|===
+
+Every transition is a single conditional statement — a compare-and-set in the `WHERE` clause — so the database, not the application, settles a race between two workers or two instances.
+
+Claiming::
+Each poll claims, per kind, as many due jobs as the kind has free capacity for, with `FOR UPDATE SKIP LOCKED`: two instances claiming at once take different rows instead of waiting on each other or taking the same one. The claim counts the attempt, stamps a claim token, and sets the lease: the kind's deadline plus `ultima-nexus.job.lease-grace`.
+Finishing::
+The outcome of an attempt is recorded only while the job is still running under the same claim token. A worker that outlived its lease and lost the job to another cannot overwrite what the other one records; its late result is discarded and logged.
+Recovery::
+A running job past its lease belongs to a worker that is gone. The next poll on any instance hands it back, due at once — or gives it up when its attempts are spent, since the interrupted attempt was counted when it was claimed. The worker stops an attempt at the deadline, below the lease, which is what guarantees that a live worker has always let go of a job before another may take it.
+Stopping::
+An instance that shuts down cancels its running attempts and hands their jobs back, due at once, rather than leaving them to wait out their lease.
+Replacing::
+Under `REPLACE`, enqueuing cancels the older jobs of the same kind and key still waiting; each poll also settles the jobs two producers enqueued for one key at the same moment. A job already running is left to finish.
+Retention::
+Succeeded and cancelled jobs are deleted after `ultima-nexus.job.retention`. Failed jobs are kept.
+
+== Writing through a generated service
+
+A handler runs with nobody signed in, so the generated services have no caller to check roles or ownership for. Declare a system actor and run the service call as it with `ReactiveSystemActorRunner` or `SystemActorRunner`, rather than writing shared rows with hand-written SQL; the service then applies its validation, events and ownership rules.
+See xref:processors:security.adoc#background-jobs-and-ownership[Background jobs — acting as a system actor].
+
+== Showing a job's status to a client
+
+`jobs(kind, key)` lists a key's jobs, newest first, with their state, attempts and last error; `retry(id)` gives a failed job fresh attempts; `cancel(id)` withdraws a job that has not started.
+
+Expose them under the resource the jobs are about, so the rules that secure the resource secure its jobs too, and decide there what a client may see — a failure reason can name server paths an ordinary user should not read:
+
+[source,java]
+----
+@RestController
+@RequestMapping("/reports/{reportId}/renditions")
+public final class ReportRenditionController {
+
+    @GetMapping
+    public Flux<Map<String, Object>> renditions(@PathVariable final UUID reportId) {
+
+        return ReactorFlow.toFlux(jobQueue.jobs("report.render", reportId.toString())).map(this::statusOf);
+    }
+}
+----
+
+A listing that shows where each of its rows stands asks once for all of them: `latest(kind, keys)` reads the newest job of each key in one statement — a `Map<String, Job>` keyed by key on the blocking queue, one job per key on the reactive one. A key with no job has no entry.
+
+[source,java]
+----
+Map<String, Job> newest = jobQueue.latest("report.render", reportIds);
+----
+
+== Configuration
+
+How a kind's jobs run stays on the handler's definition; what differs per deployment is set under `ultima-nexus.job.*`:
+
+[source,properties]
+----
+ultima-nexus.job.poll-interval=2s
+ultima-nexus.job.start-delay=5s
+ultima-nexus.job.lease-grace=1m
+ultima-nexus.job.retention=7d
+ultima-nexus.job.shutdown-grace=10s
+ultima-nexus.job.worker.enabled=true
+----
+
+[cols="2,1,3"]
+|===
+| Property | Default | Effect
+
+| `poll-interval` | `2s` | The pause between two polls. A new job waits at most this long to be claimed.
+| `start-delay` | `5s` | How long after startup the first poll runs.
+| `lease-grace` | `1m` | How long past a kind's deadline a claim lasts. After a crash, an interrupted job runs again once its deadline plus this grace has passed.
+| `retention` | `7d` | How long a succeeded or cancelled job is kept.
+| `shutdown-grace` | `10s` | How long a stopping worker waits to hand its running jobs back.
+| `worker.enabled` | `true` | `false` on an instance that only enqueues, leaving the jobs to the others.
+|===
+
+Replacing the `JobStorePort` / `ReactiveJobStorePort`, `JobQueuePort` / `ReactiveJobQueuePort` or worker bean with your own replaces the framework's.
+
+== The table
+
+The queue lives in one table, `background_job`, provisioned at startup by an idempotent script over the application's data source or R2DBC connection factory — the same script on both stacks.
+An application that manages its schema through migrations adds `background-jobs` to the `ultimanexus.migration.frameworkTables` processor option, which puts the same script in the generated migration (see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]); the processor then turns `ultima-nexus.job.initialize-schema` off by default, so the startup script is not run and the migrations are the only source of the table (see xref:processors:migrations.adoc#startup-schema[Start-up creation and ordering]). Without a migration tool the switch stays `true` and the table is created when missing.
+Each job's tenant is the `tenant_id` column, the empty string for a job enqueued with none; the dedupe key is unique per tenant and kind.
+The column was added after the table first shipped, so it comes in a script of its own, `add_background_job_tenant`, which the migrations version after `create_background_job` and the startup script runs after the table's creation: a database that already holds the queue gains the column, its existing jobs belonging to no tenant.
+The statements use PostgreSQL's `FOR UPDATE SKIP LOCKED`, `ON CONFLICT` and `RETURNING`, so the queue requires PostgreSQL.
+
+== Observability
+
+Each attempt is one Micrometer observation named `ultima.nexus.job`, tagged `job.kind` and `job.outcome` (`succeeded`, `retry_scheduled`, `gave_up`, `claim_lost`, `handed_back`, `unrecorded`), with the job id and attempt number as high-cardinality values.
+With the actuator present this is a timer per kind and outcome and a trace span the handler's own calls nest under.
+A failed attempt is logged at `WARN` with its reason; a poll that fails is logged at `ERROR` and the next one runs on schedule.
+
+== Surfaces
+
+[cols="1,3"]
+|===
+| Surface | Coverage
+
+| Reactive (R2DBC)
+| `ReactiveJobHandler`, `ReactiveJobQueuePort`, the R2DBC store and a worker on a bounded scheduler. Wired by the reactive starter.
+
+| Blocking (JDBC, JPA)
+| `JobHandler`, `JobQueuePort`, the JDBC store and a virtual-thread worker. A JPA application uses the JDBC store over the same data source, so an enqueue joins the JPA transaction. Wired by the servlet starter.
+
+| jOOQ
+| Uses the JDBC store over the application's data source; there is no separate jOOQ store, since every transition is one statement.
+
+| REST, typed client, frontend
+| Not generated for jobs an application declares. A job's status belongs to the resource it is about and must be authorized by that resource's rules, so the listing is exposed by the application's own controller, as shown above; a generated client or view calls that controller like any other endpoint. The one job the framework generates — the background derivation of a file attachment — follows the same rule: its handler, its enqueue and a read of its newest status, answering a `JobStatus`, are generated under the attachment's own path (see xref:processors:file-storage.adoc#background-derivation[File Attachments — Deriving in the background]).
+
+| Messaging, CLI, schedules
+| Enqueue from a message listener, a command or a scheduled use case through the same queue port; no separate transport is involved.
+
+| Multi-tenancy
+| Jobs are not tenant-scoped. Put the tenant in the key when one tenant's jobs must be listed apart from another's.
+
+| Kotlin
+| The handlers and ports are plain interfaces, implemented and called from Kotlin as from Java.
+|===
+
+== Counting jobs by state
+
+`JobStatsPort` (and `ReactiveJobStatsPort` on the reactive stack) answers how many jobs are `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED` and `CANCELLED` with one grouped statement and without reading a job; the relational and the R2DBC backend publish it next to the store.
+`GET /api/admin/jobs` exposes it to an operator role: see xref:admin-routes.adoc[Operator routes].
+The counts cover every tenant's jobs and name no job, tenant or payload: they are the operator's view of the queue as a whole, never a tenant's.
+
+== See also
+
+* xref:scheduling.adoc[Scheduling] — running a use case on a cadence rather than on request.
+* xref:admin-routes.adoc[Operator routes] — the job counts by state over HTTP, for an operator role.

@@ -1,0 +1,6 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_bulletin id uuid not null, headline varchar(255) not null, urgency varchar, PRIMARY KEY (id)
+002 create_bulletin_topic bulletin_id uuid not null, topic_id uuid not null, PRIMARY KEY (bulletin_id, topic_id), INDEX idx_bulletin_topic_topic_id (topic_id)
+003 create_topic id uuid not null, name varchar(255) not null, PRIMARY KEY (id)
+004 add_foreign_keys fk_bulletin_topic_bulletin_id FOREIGN KEY (bulletin_id) REFERENCES bulletin (id) ON DELETE CASCADE, fk_bulletin_topic_topic_id FOREIGN KEY (topic_id) REFERENCES topic (id) ON DELETE CASCADE

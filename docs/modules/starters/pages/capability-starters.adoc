@@ -1,0 +1,158 @@
+= Capability Starters
+:description: Opt-in feature families — cache, events, messaging, migrations, observability, API surface, persistence, file attachments, serialization, AI.
+:toc:
+:toclevels: 3
+
+Capability starters are opt-in feature families you add on top of xref:base-starter.adoc[`starter-spring-base`] or any xref:archetypes.adoc[archetype]. Each family follows the same shape:
+
+* **Leaf starters** wire one concrete backend (`starter-spring-cache-redis`, `starter-spring-event-kafka`, …). Depend on the leaf you deploy.
+* **A family aggregator** (`starter-spring-cache`, `starter-spring-event`, …) pulls in every leaf, so a build can select the active backend at runtime instead of at dependency-resolution time.
+
+Depending on a family aggregator puts every backend's client library on the classpath. Prefer a leaf unless you genuinely switch backends per environment from a single artifact.
+
+== Cache
+
+`@Cached` on an entity caches its read path; the runtime backend is a deployment choice, not an annotation choice.
+
+[cols="1,2"]
+|===
+| Starter | Backend
+
+| `starter-spring-cache-caffeine` | In-process Caffeine.
+| `starter-spring-cache-redis` | Redis via Spring Data Redis (Lettuce).
+| `starter-spring-cache-hybrid` | Two-tier: Caffeine near-cache + Redis far-cache, with Redis pub/sub cross-node invalidation.
+| `starter-spring-cache` | Family aggregator (all three).
+|===
+
+See xref:processors:cache.adoc[Caching].
+
+== Events
+
+`@Events` publishes domain events; the delivery backend is selected with `ultima-nexus.events.backend`.
+
+[cols="1,2"]
+|===
+| Starter | Backend
+
+| `starter-spring-event-kafka` | Spring for Apache Kafka.
+| `starter-spring-event-rabbitmq` | Spring AMQP / RabbitMQ.
+| `starter-spring-event` | Family aggregator.
+|===
+
+In-process and outbox delivery need no starter — they ship with the base. See xref:processors:events.adoc[Events].
+
+== Messaging
+
+`@ExposeMessaging` makes an entity's write operations reachable over a broker, through Spring Cloud Stream binders.
+
+[cols="1,2"]
+|===
+| Starter | Binder
+
+| `starter-spring-messaging-kafka` | Spring Cloud Stream Kafka binder.
+| `starter-spring-messaging-rabbitmq` | Spring Cloud Stream RabbitMQ binder.
+| `starter-spring-messaging` | Family aggregator.
+|===
+
+See xref:processors:transports.adoc[Transports].
+
+== Migrations
+
+The framework generates schema migrations from your annotated entities. Spring Boot 4 modularized its auto-configuration, so a bare `flyway-core` / `liquibase-core` dependency no longer activates the runner — these starters wire it.
+
+[cols="1,2"]
+|===
+| Starter | Runner
+
+| `starter-spring-migrations-flyway` | Flyway (+ the PostgreSQL dialect module). Runs the generated scripts under `classpath:/META-INF/db/migration`.
+| `starter-spring-migrations-liquibase` | Liquibase. Runs the generated changelog at `classpath:/META-INF/db/changelog/db.changelog-master.sql`.
+| `starter-spring-migrations` | Family aggregator; for builds that select the runner per environment.
+|===
+
+See xref:processors:migrations.adoc[Migrations].
+
+== Observability
+
+[cols="1,2"]
+|===
+| Starter | What it adds
+
+| `starter-spring-observability-metrics` | Actuator + the Micrometer Prometheus registry; the framework's observation timers and per-operation business metrics on `/actuator/prometheus`, with exemplar-friendly defaults.
+| `starter-spring-observability-tracing` | The OpenTelemetry bridge, so Micrometer Tracing puts `traceId` / `spanId` into MDC, plus the framework's binding of the authenticated principal as the ECS `user.name` field.
+| `starter-spring-observability-json-logging` | Structured JSON console logging (ECS by default) through Spring Boot's built-in encoder; no extra dependencies.
+| `starter-spring-observability` | Family aggregator — correlated metrics, traces, and logs together.
+|===
+
+See xref:processors:observability.adoc[Observability], xref:processors:tracing.adoc[Tracing], and xref:processors:json-logging.adoc[JSON Logging].
+
+== API Surface
+
+[cols="1,2"]
+|===
+| Starter | What it adds
+
+| `starter-spring-api-openapi` | `springdoc-openapi` (spec on `/v3/api-docs`, Swagger UI) plus the framework's OpenAPI auto-configuration, so every generated controller is documented out of the box.
+| `starter-spring-api-openapi-reactive` | Reactive stack (Spring WebFlux): `springdoc-openapi-starter-webflux-ui` (spec on `/v3/api-docs`, Swagger UI), the same OpenAPI auto-configuration and a `WebFilter` for the RFC 9745 / 8594 / 8288 deprecation headers, without Spring MVC or the Servlet API on the classpath. See xref:processors:openapi.adoc#reactive[OpenAPI on the reactive stack].
+| `starter-spring-api-rate-limit` | Servlet stack (Spring MVC): Bucket4j token-bucket rate limiting honouring `@RateLimit`, enforced by a `HandlerInterceptor` and a route filter ahead of Spring Security, with `429` + `Retry-After` + IETF `RateLimit-*` headers and an RFC 9457 body.
+| `starter-spring-api-rate-limit-reactive` | Reactive stack (Spring WebFlux): the same limits and the same `429` response, enforced by `WebFilter`s, without Spring MVC or the Servlet API on the classpath.
+| `starter-spring-api-admin` | Opt-in operator routes for both stacks: list the registered schedules and run one now, the AI quota status, the background-job counts by state. Each route group exists only when `ultima-nexus.admin.<group>.role` names the role that may call it; see xref:application:admin-routes.adoc[Operator routes].
+| `starter-spring-api` | Family aggregator for a servlet application: the OpenAPI starter, the servlet rate-limit starter, and the servlet feature-flag starter.
+|===
+
+See xref:processors:openapi.adoc[OpenAPI] and xref:processors:rate-limiting.adoc[Rate Limiting].
+
+== Persistence
+
+[cols="1,2"]
+|===
+| Starter | What it adds
+
+| `starter-spring-persistence-jooq` | The jOOQ persistence runtime the generated `@PersistJooq` output adapter delegates to, plus Spring Boot's jOOQ starter (which auto-configures a `DSLContext` over the application data source).
+
+| `starter-spring-persistence-jdbc` | The Spring Data JDBC persistence runtime the generated `@PersistJdbc` output adapter delegates to, plus Spring Boot's Spring Data JDBC starter (which auto-configures a `JdbcAggregateTemplate` over the application data source).
+
+| `starter-spring-persistence-jpa` | Hibernate, Jakarta Persistence and Spring Data JPA with the JPA runtime: the Specification-based filter, the natural-id lookup, the on-the-fly projection, and the entity-manager bridges. The classic archetypes include it; an application kept on Spring Data JDBC, jOOQ or R2DBC leaves it out and carries no JPA jar (the JDBC and jOOQ examples fail their build if one appears: `verifyNoJpaOnRuntimeClasspath`).
+|===
+
+R2DBC comes with the reactive stack. See xref:processors:jooq-persistence.adoc[jOOQ Persistence].
+
+== File Attachments
+
+`@StoreFile` attachments stream through a vendor-neutral storage port; the store is a deployment choice. `@ImageRenditions` attachments are rendered through a separate, optional image-renderer leaf.
+
+[cols="1,2"]
+|===
+| Starter | What it adds
+
+| `starter-spring-file-local` | The file contract, its Spring wiring and the local-filesystem store (blocking and reactive), rooted at `ultima-nexus.file.base-path`, plus the xref:processors:file-reconcile.adoc[`files reconcile`] command and the command-line runtime that runs it.
+| `starter-spring-file-s3` | The same over an S3-compatible object store (AWS S3, MinIO, Backblaze B2, …), configured under `ultima-nexus.file.s3.*`.
+| `starter-spring-file-image-ffmpeg` | The ffmpeg renderer behind `@ImageRenditions`: crops, scales and encodes each rendition in a fenced child process. The host must provide ffmpeg — 8 or later to read HEIC and AVIF — named by `ultima-nexus.file.image.ffmpeg.executable` when it is not on the `PATH`. Add it beside a storage leaf.
+| `starter-spring-file-audio-ffmpeg` | The ffmpeg renderer behind `AudioRenditionDerivation` / `@AudioRenditions`: checks an upload is audio and encodes each streamable AAC-in-MP4 rendition in a fenced child process, bounded in time, input duration and output size. The host must provide ffmpeg and ffprobe, named by `ultima-nexus.file.audio.ffmpeg.executable` when not on the `PATH`. Add it beside a storage leaf.
+| `starter-spring-file` | Family aggregator (all four).
+|===
+
+See xref:processors:file-storage.adoc[File Attachments] and xref:processors:file-storage.adoc#image-renditions[Image renditions] and xref:processors:audio-renditions.adoc[Audio renditions].
+
+== Serialization
+
+[cols="1,2"]
+|===
+| Starter | What it adds
+
+| `starter-spring-serialization-dsljson` | DSL-JSON as the JSON stack in place of Jackson on the **servlet** stack: the DSL-JSON serializer, PATCH body deserializer, and pagination-response writers. Its message converter is consulted ahead of Jackson, so JSON serialization runs through DSL-JSON with Jackson kept only as a fallback for types it does not claim.
+
+| `starter-spring-serialization-dsljson-reactive` | The same for the **reactive** stack. WebFlux reads and writes bodies through `Encoder` / `Decoder` codecs rather than the servlet stack's `HttpMessageConverter`, so this starter registers a DSL-JSON encoder and decoder as WebFlux *custom* codecs — consulted ahead of the default Jackson ones — and the codecs decline what they should not claim, so strings, byte arrays and resources still travel through their own codecs.
+|===
+
+Jackson is the base default and needs no capability starter. Adding the matching DSL-JSON starter switches the JSON path; combined with the `feature.dsljson-codegen` convention plugin — which the performance archetype's application build applies automatically — the generated types carry compile-time converters and serialise without reflection. See xref:infrastructure:dsljson.adoc[DSL-JSON].
+
+== AI
+
+[cols="1,2"]
+|===
+| Starter | What it adds
+
+| `starter-spring-ai` | Spring AI as the `@CallAi` backend: the Spring AI BOM plus the framework's AI auto-configuration, giving the generated AI output adapters a `ChatClient`-backed completion/structured port, an embedding port, and a vector-store port.
+|===
+
+The application still adds its chosen `spring-ai-starter-model-<provider>` and configures `spring.ai.<provider>.*`. See xref:processors:ai-output.adoc[AI Output].

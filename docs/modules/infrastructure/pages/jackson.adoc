@@ -1,0 +1,164 @@
+= Jackson
+:description: Jackson JSON serializer in Ultima Nexus JVM.
+:toc:
+:toclevels: 3
+
+Jackson is the standard JSON library for Java, offering maximum flexibility and broad ecosystem integration.
+The `jackson-serializer` module provides the Ultima Nexus `BaseSerializer<String>` implementation backed by Jackson's `ObjectMapper`.
+
+== Module
+
+`infrastructure-jackson-serializer` -- Provides the `JacksonSerializer` class.
+
+== JacksonSerializer
+
+`JacksonSerializer` implements `BaseSerializer<String>` and delegates all operations to a Jackson `ObjectMapper`.
+
+[source,java]
+----
+public final class JacksonSerializer implements BaseSerializer<String> {
+
+    private final ObjectMapper objectMapper;
+
+    public JacksonSerializer(final ObjectMapper objectMapper) {
+        this.objectMapper = objectMapper;
+    }
+}
+----
+
+=== Serialization
+
+Objects are serialized to JSON strings:
+
+[source,java]
+----
+ObjectMapper objectMapper = new ObjectMapper();
+JacksonSerializer serializer = new JacksonSerializer(objectMapper);
+
+String json = serializer.serialize(company);
+// Output: {"id":"...","name":"Acme Corp"}
+----
+
+Throws `SerializationException` if the operation fails.
+
+=== Deserialization
+
+JSON strings are deserialized back into objects:
+
+[source,java]
+----
+Company company = serializer.deserialize(jsonString, Company.class);
+----
+
+The deserializer distinguishes between two types of errors:
+
+* **Binding errors** (`DatabindException`, `StreamReadException`) -- Thrown as `InvalidInputException` with the message "Jackson deserialization failed: Bad or malformed arguments". This typically means the client sent malformed JSON or data that does not match the expected type.
+* **Other processing errors** (`JsonProcessingException`) -- Thrown as `SerializationException`. This indicates an internal serialization problem rather than bad input.
+
+[source,java]
+----
+try {
+    Company company = serializer.deserialize(badJson, Company.class);
+} catch (InvalidInputException e) {
+    // Client sent bad input -- return HTTP 400
+    // e.getCode() -> "invalid_input"
+} catch (SerializationException e) {
+    // Internal error -- return HTTP 500
+    // e.getCode() -> "serialization_error"
+}
+----
+
+This distinction is important: binding errors are the caller's fault (HTTP 400), while serialization errors are the server's fault (HTTP 500).
+
+== Auto-Configuration
+
+The `configuration-spring-jackson-serializer` module auto-configures `JacksonSerializer` when Jackson is on the classpath.
+It uses the `ObjectMapper` bean provided by Spring Boot's auto-configuration, so all your standard Jackson configuration applies.
+
+== When to Use
+
+Choose Jackson when:
+
+* **You need advanced serialization features** -- Polymorphic types (`@JsonTypeInfo`), custom serializers/deserializers, mix-ins, views.
+* **You use Spring HATEOAS** -- HAL links require Jackson for `RepresentationModel` serialization.
+* **You use Swagger/OpenAPI** -- Annotation-based schema generation depends on Jackson.
+* **Third-party libraries depend on Jackson** -- Most Java libraries that work with JSON expect a Jackson `ObjectMapper`.
+
+Choose DSL-JSON instead when:
+
+* Performance is critical and your DTOs are simple POJOs.
+* You are building for GraalVM native images and want to avoid reflection configuration.
+
+== Configuration
+
+Standard Spring Boot Jackson configuration applies.
+Configure the `ObjectMapper` through `application.properties`:
+
+[source,properties]
+----
+spring.jackson.serialization.indent-output=true
+spring.jackson.default-property-inclusion=non-null
+spring.jackson.deserialization.fail-on-unknown-properties=false
+----
+
+Or customize the `ObjectMapper` programmatically:
+
+[source,java]
+----
+@Configuration
+public class JacksonConfig {
+
+    @Bean
+    public Jackson2ObjectMapperBuilderCustomizer customizer() {
+        return builder -> builder
+            .featuresToEnable(SerializationFeature.INDENT_OUTPUT)
+            .serializationInclusion(JsonInclude.Include.NON_NULL);
+    }
+}
+----
+
+The `JacksonSerializer` shares the same `ObjectMapper` instance used by Spring MVC, so any customizations apply everywhere.
+
+== Comparison with DSL-JSON
+
+[cols="1,2,2"]
+|===
+| Feature | Jackson | DSL-JSON
+
+| Wire type
+| `String`
+| `byte[]`
+
+| Reflection
+| Uses reflection by default
+| None (compile-time descriptors)
+
+| Polymorphism
+| Full support (`@JsonTypeInfo`, `@JsonSubTypes`)
+| Limited
+
+| Custom serializers
+| Rich API (`JsonSerializer`, `JsonDeserializer`)
+| Converter-based
+
+| Ecosystem
+| Widely integrated (Spring, Swagger, etc.)
+| Standalone
+
+| Performance
+| Good
+| Better
+
+| Error granularity
+| Distinguishes binding vs. processing errors
+| Single error type
+|===
+
+== ObjectMapper Sharing
+
+`JacksonSerializer` intentionally shares the `ObjectMapper` reference (it does not copy it).
+This means:
+
+* Configuration changes to the `ObjectMapper` after creating the serializer will affect serialization behavior.
+* The serializer benefits from any modules registered on the shared `ObjectMapper` (e.g., `JavaTimeModule`, `Jdk8Module`).
+* Thread safety relies on Jackson's built-in `ObjectMapper` thread safety (which is guaranteed for read operations after configuration).

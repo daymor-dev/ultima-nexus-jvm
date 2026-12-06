@@ -1,0 +1,41 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_checklist id uuid not null, title varchar not null, "owner" varchar, PRIMARY KEY (id)
+002 create_bookmark id uuid not null, title varchar not null, "owner" varchar, PRIMARY KEY (id)
+003 create_note id uuid not null, text varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+004 create_reminder id uuid not null, title varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+005 alter_checklist published boolean
+006 alter_bookmark published boolean
+007 alter_reminder published boolean
+008 create_reminder_step id uuid not null, text varchar(255) not null, "position" integer, reminder_id uuid, PRIMARY KEY (id), INDEX idx_reminder_step_reminder_id (reminder_id)
+009 create_bookmark_note id uuid not null, text varchar not null, bookmark_id uuid, PRIMARY KEY (id), INDEX idx_bookmark_note_bookmark_id (bookmark_id)
+010 create_manual id uuid not null, title varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+011 create_manual_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, content_hash varchar, PRIMARY KEY (id), INDEX idx_manual_file_owner_source (owner_id, source_id)
+012 create_manual_file_blob content_hash varchar not null, storage_key varchar not null, refs integer not null, PRIMARY KEY (content_hash)
+013 create_stretch id uuid not null, label varchar not null, "position" integer, trail_id uuid, PRIMARY KEY (id), INDEX idx_stretch_trail_id (trail_id)
+014 create_reminder_pin id uuid not null, note varchar(255) not null, "owner" varchar(255), reminder_id uuid, PRIMARY KEY (id), INDEX idx_reminder_pin_reminder_id (reminder_id)
+015 create_trail id uuid not null, name varchar not null, PRIMARY KEY (id)
+016 create_ticket_task id uuid not null, text varchar(255) not null, ticket_id uuid, PRIMARY KEY (id), INDEX idx_ticket_task_ticket_id (ticket_id)
+017 create_folder id uuid not null, title varchar(255) not null, "owner" varchar(255), parent_id uuid, PRIMARY KEY (id), INDEX idx_folder_parent_id (parent_id)
+018 create_checklist_item id uuid not null, text varchar not null, checklist_id uuid, PRIMARY KEY (id), INDEX idx_checklist_item_checklist_id (checklist_id)
+019 create_checklist_pin id uuid not null, note varchar not null, "owner" varchar, checklist_id uuid, PRIMARY KEY (id), INDEX idx_checklist_pin_checklist_id (checklist_id)
+020 create_ticket id uuid not null, title varchar(255) not null, PRIMARY KEY (id)
+021 create_brochure id uuid not null, title varchar not null, "owner" varchar, PRIMARY KEY (id)
+022 create_brochure_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, content_hash varchar, PRIMARY KEY (id), INDEX idx_brochure_file_owner_source (owner_id, source_id)
+023 create_brochure_file_blob content_hash varchar not null, storage_key varchar not null, refs integer not null, PRIMARY KEY (content_hash)
+024 create_bookmark_pin id uuid not null, note varchar not null, "owner" varchar, bookmark_id uuid, PRIMARY KEY (id), INDEX idx_bookmark_pin_bookmark_id (bookmark_id)
+025 add_foreign_keys fk_reminder_step_reminder_id FOREIGN KEY (reminder_id) REFERENCES reminder (id) ON DELETE SET NULL, fk_bookmark_note_bookmark_id FOREIGN KEY (bookmark_id) REFERENCES bookmark (id) ON DELETE SET NULL, fk_stretch_trail_id FOREIGN KEY (trail_id) REFERENCES trail (id) ON DELETE SET NULL, fk_reminder_pin_reminder_id FOREIGN KEY (reminder_id) REFERENCES reminder (id) ON DELETE SET NULL, fk_ticket_task_ticket_id FOREIGN KEY (ticket_id) REFERENCES ticket (id) ON DELETE SET NULL, fk_folder_parent_id FOREIGN KEY (parent_id) REFERENCES folder (id) ON DELETE SET NULL, fk_checklist_item_checklist_id FOREIGN KEY (checklist_id) REFERENCES checklist (id) ON DELETE SET NULL, fk_checklist_pin_checklist_id FOREIGN KEY (checklist_id) REFERENCES checklist (id) ON DELETE SET NULL, fk_bookmark_pin_bookmark_id FOREIGN KEY (bookmark_id) REFERENCES bookmark (id) ON DELETE SET NULL
+026 create_dossier id uuid not null, title varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+027 create_dossier_share id uuid not null, dossier_id uuid, inviter varchar(255), invitee varchar(255) not null, status varchar not null, PRIMARY KEY (id), INDEX idx_dossier_share_dossier_id (dossier_id)
+028 create_ledger id uuid not null, title varchar not null, "owner" varchar, PRIMARY KEY (id)
+029 create_ledger_share id uuid not null, ledger_id uuid, inviter varchar, invitee varchar not null, status varchar not null, PRIMARY KEY (id), INDEX idx_ledger_share_ledger_id (ledger_id)
+030 create_binder id uuid not null, title varchar not null, "owner" varchar, PRIMARY KEY (id)
+031 create_binder_share id uuid not null, binder_id uuid, inviter varchar, invitee varchar not null, status varchar not null, PRIMARY KEY (id), INDEX idx_binder_share_binder_id (binder_id)
+032 add_foreign_keys fk_dossier_share_dossier_id FOREIGN KEY (dossier_id) REFERENCES dossier (id) ON DELETE SET NULL, fk_ledger_share_ledger_id FOREIGN KEY (ledger_id) REFERENCES ledger (id) ON DELETE SET NULL, fk_binder_share_binder_id FOREIGN KEY (binder_id) REFERENCES binder (id) ON DELETE SET NULL
+033 create_dossier_entry id uuid not null, text varchar(255) not null, dossier_id uuid, PRIMARY KEY (id), INDEX idx_dossier_entry_dossier_id (dossier_id)
+034 create_ledger_entry id uuid not null, text varchar not null, ledger_id uuid, PRIMARY KEY (id), INDEX idx_ledger_entry_ledger_id (ledger_id)
+035 create_binder_entry id uuid not null, text varchar not null, binder_id uuid, PRIMARY KEY (id), INDEX idx_binder_entry_binder_id (binder_id)
+036 add_foreign_keys fk_dossier_entry_dossier_id FOREIGN KEY (dossier_id) REFERENCES dossier (id) ON DELETE SET NULL, fk_ledger_entry_ledger_id FOREIGN KEY (ledger_id) REFERENCES ledger (id) ON DELETE SET NULL, fk_binder_entry_binder_id FOREIGN KEY (binder_id) REFERENCES binder (id) ON DELETE SET NULL
+037 create_journal id uuid not null, text varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+038 create_booking id uuid not null, topic varchar not null, requester varchar, approver varchar not null, slot varchar, status varchar not null, PRIMARY KEY (id)
+039 create_coupon id uuid not null, code varchar(255) not null, title varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id), UNIQUE (code)

@@ -1,0 +1,174 @@
+= jOOQ Persistence (`@PersistJooq`)
+:description: The jOOQ output adapter fulfils an entity's persistence ports with a generated, type-safe jOOQ DSL adapter over the database-derived tables instead of a JPA repository — proving the framework's persistence ports are not ORM-shaped.
+:toc:
+:toclevels: 3
+
+`@PersistJooq` is a persistence output adapter that sits beside `@PersistJpa` as a peer. Both fulfil the same transport- and storage-neutral output ports the generated use-case core depends on — `OutputPortSave`, `OutputPortFindById`, `OutputPortFindAllFiltered`, `OutputPortCountFiltered`, and the rest — but `@PersistJooq` does so with a generated adapter written against https://www.jooq.org[jOOQ]'s type-safe DSL over the database-derived `Tables.*` classes, rather than a Spring Data repository. Because the core never mentions a repository or an ORM, swapping JPA for jOOQ changes only which output adapter is generated; the service, controller, filter, and pagination surfaces are identical.
+
+== Why it exists
+
+The framework's persistence ports are meant to be backend-agnostic. `@PersistJooq` is the proof: adding a second relational backend required no change to the JPA emission — the jOOQ entity is shaped by its own generator, and the jOOQ adapter implements the same neutral ports through a different library. The read side is the strongest evidence: the framework's `FilterRequest` and `FindAllQuery` translate to a jOOQ `Condition` and offset / keyset-cursor pagination with no JPA `Specification` or `Pageable` anywhere.
+
+== Usage
+
+[source,java]
+----
+@GenerateStack
+@PersistJooq
+public record Account(@Nullable UUID id, String reference) {}
+----
+
+This generates the full CRUD stack — REST controller, service, ports — with the persistence output adapter emitted as a jOOQ `@Repository` over the generated `Tables.ACCOUNT`. Add the framework's jOOQ starter so the runtime `DSLContext` and the persistence runtime are present:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-persistence-jooq")
+----
+
+The starter bundles Spring Boot's jOOQ starter (which auto-configures the `DSLContext` over the application data source) and the framework's jOOQ persistence runtime.
+
+== How the generated adapter works
+
+The generated `\{Entity}OutputPort` is thin and deterministic:
+
+* **Reads** — `selectFrom(table)…fetchInto(Entity.class)` lets jOOQ's record mapper marshal every column into the generated entity POJO by name. `findById` and `existsById` add an `id` predicate.
+* **Writes** — explicit per-column `set(field, value)` statements, so the write path needs no reflection over the immutable builder entity. The `id` is application-assigned (a UUID) on `save` and read back into the returned model.
+* **Filtered find and count** — delegated to the runtime `JooqQueryExecutor`, which translates the framework filter to a jOOQ `Condition` (`JooqConditionFactory`), applies the ordering, paginates by offset or keyset cursor, and assembles the framework `Page`.
+
+The entity itself is generated as a plain POJO — no `@Entity` / `@Table` / `@Column` annotations — so no JPA provider tries to manage the same table. The schema comes only from the generated migration.
+
+== The build: a two-phase compile
+
+A jOOQ adapter is written against the `Tables.*` jOOQ derives from the database schema, but that schema is itself produced by the framework as a generated migration (xref:migrations.adoc[`@GenerateMigration`]). A single compilation cannot both emit the migration and compile against the tables it has not generated yet, so the build runs the processor twice around the code generator:
+
+. **Schema pass** — the annotation processor runs with the migration phase selected (`-Aultimanexus.persist.phase=migrations`) and `-proc:only`, emitting the migration `.sql` but withholding the jOOQ adapter, so it needs no generated tables.
+. **jOOQ codegen** — jOOQ's offline `DDLDatabase` reads those `.sql` scripts — no database, no Docker — and generates `Tables.*` into `build/generated-sources/jooq`.
+. **Full compile** — the processor runs again, now compiling against the generated tables and emitting the jOOQ output adapter.
+
+The code generator reads the migration regardless of which provider rendered it: Flyway versioned scripts under `META-INF/db/migration` and the Liquibase formatted-SQL changelog under `META-INF/db/changelog` are both DDL the offline parser consumes. An entity that overrides its provider with xref:migrations.adoc[`@GenerateMigration(provider = LIQUIBASE)`] therefore still has its tables generated — jOOQ code generation is migration-provider-agnostic, not wired to Flyway alone.
+
+The `feature.jooq-codegen` convention plugin runs all three steps. Apply it, turn on its schema pass, and name the processor option that selects the migration phase:
+
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.feature.jooq-codegen")
+}
+
+jooqCodegenConfig {
+    basePackage = "com.example.app.jooq"
+    schemaFromAnnotationProcessor = true
+    schemaProcessorOption = "ultimanexus.persist.phase=migrations"
+}
+----
+
+`schemaFromAnnotationProcessor` registers an `extractJooqSchema` task that runs the schema pass into a throwaway output, points the code generator's `scriptsDir` at the SQL it emitted, and orders it before `jooqCodegen`, which runs before `compileJava`. There is no task to write and no `scriptsDir` to set.
+
+The schema pass compiles the hand-written sources too, and some of them may use a type only the full build has: the `Tables.*` themselves, or the jOOQ adapter the pass withholds. It therefore tolerates exactly javac's "cannot find symbol" and "package does not exist" errors; the full compile resolves the same sources against the generated tables and fails on a symbol that is still missing. Every other outcome fails the build with the offending diagnostics in the message:
+
+* any other compile error, such as a syntax error, an error the processor reports, or a duplicate type;
+* an annotation processor that throws, with the processor's exception as the cause;
+* a pass that emits no `.sql` file, which would leave jOOQ to generate from a missing schema.
+
+The tolerated diagnostics are written to `build/generated-jooq-schema/javac-diagnostics.txt` and shown at `--info`. The pass reads the main source set without `build/generated-sources/jooq`, so tables an earlier build generated never change what it sees. The plugin reference, xref:ultima-nexus-jvm-gradle-plugins::persistence-plugins.adoc#_schema_emitted_by_an_annotation_processor[jOOQ Codegen Plugin], lists every option.
+
+[NOTE]
+====
+The jOOQ code generator parses the generated migration offline. It never connects to a database at build time, so no Docker or running database is needed to generate the tables.
+====
+
+=== The code generator plugin is framework-agnostic
+
+`feature.jooq-codegen` is a self-contained, general-purpose offline-jOOQ plugin: give it a `scriptsDir` of any SQL the jOOQ `DDLDatabase` parser understands — Flyway scripts, a Liquibase changelog, or hand-written DDL — and it generates the type-safe `Tables.*` with no database and no Docker. It is usable on its own, with no Ultima Nexus dependency: its schema pass runs whichever annotation processor the project declares, selected by the option `schemaProcessorOption` names, and the framework contributes only that option.
+
+Alongside `scriptsDir` and `basePackage`, the `jooqCodegenConfig` extension exposes the common jOOQ generator overrides:
+
+[source,kotlin]
+----
+jooqCodegenConfig {
+    scriptsDir = "src/main/resources/db/migration"
+    basePackage = "com.example.app.jooq"
+    excludes = "audit_log"
+    forcedType {
+        userType = "com.example.Money"
+        converter = "com.example.MoneyConverter"
+        includeExpression = ".*\\.amount"
+    }
+}
+----
+
+`includes` / `excludes` are table-name regexes, and each `forcedType` binds a generated column to a custom Java type (or an `org.jooq.impl.SQLDataType` via `name`) by `includeExpression` / `includeTypes` match.
+
+== Current scope
+
+The jOOQ backend persists an entity with scalar and enum columns, a single id, and its relationships. Composite keys are not yet mapped and are rejected with a clear compile error — model that data with `@PersistJpa`. The filter surface supports the scalar comparison operators (equality, ordering, range, set-membership, string matching with case-insensitive and negated variants, and null tests); collection-cardinality and regular-expression operators do not apply to a flat relational column and are rejected.
+
+A criterion on the row's own columns is rendered as a predicate on the table. A criterion that reaches through a relationship — a leaf of a to-one (`album.title`), of a collection element (`tags.label`) or of an inverse side (`tracks.title`) — is answered in two steps by the generated adapter: the related rows satisfying the rest of the path are looked up first, through the related entity's own output port, and the criterion is replaced by one on the row's own foreign key or identifier (`album_id IN (...)`, or `id IN (...)` among the owners the join table or the child rows point at). The meaning is the one a join gives: an owner matches when a related row satisfies the predicate. Because the lookup is a filtered read of the related entity, the port applies that entity's tenant, row owner and soft-delete restriction, so a filter can never match on, and so never reveal, a value of a row the caller may not read. The path is offered — in the request, the typed client and the GraphQL filter input — only when the related entity is `@Queryable(filterable = true)`. Each lookup is bounded by `RelationshipFilters.MAX_ROWS` (10000 related rows or owners); a predicate matching more is refused as invalid input (`400`) rather than truncated, which would answer a different question. A path matching nothing is the criterion `id IS NULL`, correct under AND and OR. A collection's size, a basic collection and a path into an embeddable have no relational rendering and are left out; a criterion you asked for by name that is left out is reported at compile time as a note.
+
+=== Multi-tenancy
+
+`@TenantScoped` (row-level) confines a jOOQ entity's rows to the request's tenant. The open-source jOOQ edition has no tenant filter (its row-level policies are a commercial feature), so the generated adapter states the tenant explicitly through `JooqTenancy`: every `WHERE` it renders on the table — lookups, existence checks, updates, compare-and-set writes, deletes, soft-delete transitions, trash reads, relationship hydration — carries `tenant_id = <the request's tenant>`, every insert writes it, the upsert's update branch is confined (an id another tenant holds reads as absent, never overwritten), and the query executor's pages, counts and aggregates are built `.confinedTo(tenancy, TENANT_ID)`. References and many-to-many members naming another tenant's row are refused as missing rows. The tenant is read when each statement is built; a request naming no tenant is refused with `400` (`tenant_required`). The migration creates the `tenant_id` column and leads every unique constraint with it. Under `SCHEMA` the tables render without their schema, so the routed connection decides which tenant's table a statement reaches, and a statement is refused with no tenant bound (see xref:multi-tenancy.adoc#_schema_names[Schema names]). See xref:multi-tenancy.adoc#_supported_stores[Supported stores].
+
+=== Relationships
+
+jOOQ has no association mapping and no lazy loading of its own, so every relationship resolves to columns the generated adapter reads and writes explicitly:
+
+* A **to-one** relationship (`@ManyToOne`, `@OneToOne`) owns a foreign-key column on the entity's own table. Saving writes the related row's id — or `null` for an absent association — and reading fetches the related row through that key.
+* A **many-to-many** relationship owns a join table. Saving rewrites the whole membership: the owning row's existing links are deleted and the supplied collection's members inserted. Because jOOQ tracks no changes, the collection you supply is the desired set rather than a delta — a `null` collection means "not supplied" and leaves the existing links untouched, which is what distinguishes it from an empty collection, which clears them.
+* An **inverse side** — a `mappedBy` collection, or a one-to-many — owns no storage. It is read through the owning side's key, so writing it would write the same association twice.
+* A one-to-many declared `@Relationship(patchable = true)` is the exception: it is the owner's whole set of children, replaced by re-parenting them by foreign key. The owner's other children are detached (`<child>.<field>_id` set to `NULL`; a `NOT NULL` column refuses it and the write fails with nothing stored) and the supplied ones attached, in the write that carries the collection. A `null` collection leaves the children alone, and a member of another tenant is refused as a missing row.
+
+The `PUT` / `DELETE` link sub-resource, the paginated `findLinked`, and the link count all work on jOOQ: the generated link output port writes the join table directly and scopes its reads with a correlated subquery over it, so a linked collection pages exactly the way an unlinked one does.
+
+=== Row ownership
+
+An entity declaring xref:security.adoc#row-ownership[`@OwnedBy`] is narrowed on this store exactly
+as on JPA. The generated adapter joins a jOOQ condition on the table's owner column to every statement it runs —
+the lookup, the page and its total, the count and the aggregate — as a conjunct of the caller's filter, so a filter
+combining its criteria with `OR` cannot widen the result. An update, a delete, and the upsert a create performs
+first check the row is one the caller may change, answering `404` otherwise, so another subject's row is neither
+overwritten nor reported as removed. The owner must be a scalar property of the entity itself.
+
+=== Audit columns
+
+`@EntityConfig(auditable = true)` works on jOOQ and maps the same four columns as on JPA: `created_at`, `created_by`, `last_modified_at` and `last_modified_by` (the migration adds them as nullable `timestamptz` and `varchar` columns, so the code generator exposes them as `Tables.X.CREATED_AT` and so on). The domain type carries none of them, and no request can set one.
+
+jOOQ has no auditing of its own, and writes the columns a statement names and no others, so the generated adapter names them:
+
+* A create sets all four columns in the one `INSERT` from a single mark (`AuditStamp.mark()`), so a new row records the same instant and author as created and as last modified. An upsert of an existing id, a rewrite and a conditional write set only `last_modified_at` and `last_modified_by`; no `UPDATE` names `created_at` or `created_by`, so they keep the values the row was created with. A write by field name adds the two last-modification columns to the ones it sets.
+* The instant is the server clock, truncated to the microsecond a `timestamptz` keeps, written as the `OffsetDateTime` jOOQ maps the column to. The author is the application's `AuditorAware<String>` bean -- the one hook the JPA stack resolves its author from -- or `null` when the application declares none. With several `AuditorAware` beans the first write fails rather than choosing one; the auditor is resolved when a write is stamped, so building the adapter cannot fail.
+* The adapter reports the stored `last_modified_at` as the freshness of the row: `findByIdVersioned` for the `Last-Modified` of a read (`If-Modified-Since` answers `304` while it is current), `loadVersionSnapshot` for the precondition of a conditional write, and `saveVersioned` and `updateByIdVersioned` for the instant a write stamped, with no second query.
+
+`Signal` of `example-spring-persistence-jooq` declares the audit columns, and `SignalAuditFT` proves, as a signed-in caller, that the author recorded is the principal the framework's Spring Security auditor resolves, the one-mark creation, that a rewrite and a patch move only the last-modification columns, that the `Last-Modified` header is the stored instant, and that a request naming an audit property is refused. The Spring Security auditor lives in the store-independent `configuration-spring-auditing` module, which `starter-spring-persistence-jooq` brings along, so an application using Spring Security declares nothing; one that wants another author declares its own `AuditorAware<String>` bean.
+
+`versioned = true` is refused on jOOQ at compile time: jOOQ is a statement builder with no optimistic-lock primitive, so the adapter would have to define the version column, its increment and its check in every statement it writes, and the processor names `@PersistJpa`, `@PersistJdbc` and `@PersistR2dbc` instead -- the stores that lock optimistically and answer an `ETag`.
+
+=== Soft delete and restore
+
+`@EntityConfig(softDelete = true)` works on jOOQ, and `@Persistence(restorable = true)` adds the restore and the trash, exactly as on the JPA stack.
+
+jOOQ has no soft delete of its own, so the table carries a `deleted` flag column that the generated adapter writes through the typed `Tables.X.DELETED` field:
+
+* The migration creates the column (`deleted boolean not null`; a table that already holds rows gets it with `false`), so the jOOQ code generator exposes it. The jOOQ backend contributes it, so it needs neither the Hibernate processor nor the JPA stack.
+* `DELETE /\{id}` is one `UPDATE ... SET deleted = true WHERE id = ? AND deleted = false`, so a delete is never a `DELETE FROM`. An id that is unknown or already deleted changes nothing, and nothing can change the row between a check and the write.
+* Every read is confined to the visible rows: the by-id lookups name `deleted = false`, and the query executor is constructed with that condition as its standing condition, so the page, the cursor, the filtered `/count` and `/aggregate`, and the linked page of a many-to-many whose target soft-deletes cannot return a hidden row. A relationship hydrated from a soft-deleted target reads as absent.
+* Every write carries the same condition in its own statement: a replacement, an update, and a conditional write that name a deleted id match no row, so the write answers `404` and the row stays hidden. A row is created live, with the flag written `false` by the insert alone.
+
+For a restorable entity two endpoints join the surface, with the same contract as the JPA stack: `POST /\{id}/restore` (`204`; one `UPDATE ... SET deleted = false WHERE id = ? AND deleted = true`; `404` when no deleted row carries the id) and `GET /deleted` (`200`; the trash in identifier order, hydrated like a page). The generated functional test mixes in `FTSoftDeleteRestoreTest`, the suite the other stacks run. `Buoy` and `Mast` of `example-spring-persistence-jooq` show the declaration with and without a generated model; `BuoySoftDeleteFT` proves the hidden-then-restored cycle, the `404` of a repeated delete and of a restore that matches nothing, and that a write to a deleted buoy neither reaches nor resurrects it. `Lighthouse` links to `Mast` through a join table, and `LighthouseMastSoftDeleteFT` proves a deleted mast leaves the lighthouse's linked page, its count and the lighthouse read back, and returns with the restore.
+
+`softDelete` on an `@OwnedBy` entity is a compile-time error: the owned ports take the caller's scope as an argument and have no restore or trash peer, so those two endpoints would be the one path that does not narrow by owner and could expose another subject's rows.
+
+=== Full-text search
+
+`@Searchable` works on jOOQ. The match compiles to PostgreSQL's `search_vector @@ plainto_tsquery('english', ?)` with the term bound rather than concatenated, and `sort=_searchRank` orders by `ts_rank` against the same term.
+
+The generated column itself is kept out of jOOQ's code generation: its SQL parser accepts neither a stored generated column nor the `tsvector` type. The migration therefore creates the table without it and adds it in a following `ALTER TABLE`, wrapped in the parser's own `-- [jooq ignore start]` / `-- [jooq ignore stop]` markers. PostgreSQL runs both statements and ends up with the complete table, while code generation sees only what it can parse. Nothing is lost: the column holds derived data no adapter writes, and the match names it directly.
+
+== Framework-agnostic design
+
+The persistence ports the jOOQ adapter implements live in the application layer and mention no library. The jOOQ entity generator (`processor-java-jooq`) and the jOOQ runtime (`JooqQueryExecutor` / `JooqConditionFactory`) are the only places jOOQ appears — the core, the JPA processor, and the generated service and controller stay jOOQ-free. Adding a further relational backend (jdbc, R2DBC, …) is a new generator plus a new runtime, not a change to any existing backend. This mirrors how the xref:http-client.adoc[HTTP-client output adapter] and the messaging output adapter keep their concrete library behind a neutral seam.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence] — persistence as one output adapter among peers.
+* xref:migrations.adoc[Database Migrations] — the generated schema the jOOQ codegen consumes.

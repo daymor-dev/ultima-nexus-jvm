@@ -1,0 +1,2 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.logging.LoggingAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.logging.TracingAutoConfig

@@ -1,0 +1,586 @@
+= DTO Topology — `@GenerateDto`, `@DtoNaming`, `@DtoField`
+:toc: left
+:toclevels: 3
+
+The framework treats the user-written record (or class, or interface, or abstract class) as the **business domain**. Around that domain it generates a **persistence entity** (JPA, lives in a `.persistence` sub-package), one or more **wire DTOs** (immutable records, live in a `.dto` sub-package), and the **MapStruct mappers** that bridge them. Three distinct types per CRUD entity at the runtime boundary — the textbook clean / hexagonal shape, with no hand-written mapper code.
+
+When you want a different layering — entity flowing through every layer (current framework behavior preserved), or one combined DTO acting as both request and response — `@GenerateDto(mode = ...)` opts into it.
+
+== Modes at a glance
+
+[cols="1,2,1,1,2"]
+|===
+| Mode | Runtime domain type | Entity location | DTOs generated | Mappers generated
+
+| `NONE`
+| The generated entity (there is no separate domain).
+| Every layer.
+| None.
+| None.
+
+| `SINGLE`
+| The user-written type (record or class), or a generated `\{Entity}Model` impl when the user type is an interface or abstract class.
+| Persistence sub-package only.
+| `\{Entity}Dto` (acts as both request and response).
+| Domain↔Entity, Domain↔Dto.
+
+| `SPLIT` *(default)*
+| Same as `SINGLE`.
+| Persistence sub-package only.
+| `\{Entity}Request`, `\{Entity}Response`, and `\{Entity}PatchRequest` when `@Patch` is present on the entity.
+| Domain↔Entity, Domain↔DTOs.
+|===
+
+`@GenerateDto` is optional. A bare `@GenerateStack` triggers the `SPLIT` topology — production-shape clean architecture with zero additional annotation.
+
+== Choosing a mode
+
+[source,java]
+----
+// Default — split request / response, two mappers, full clean topology.
+@GenerateStack
+public record Company(@Nullable UUID id, @NotBlank String name) {}
+
+// Compact — one Dto record acts as both request and response.
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+public record Tag(@Nullable UUID id, String label) {}
+
+// No DTO — the generated entity is the wire type (current framework behavior).
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.NONE)
+public record AuditEvent(@Nullable UUID id, String detail) {}
+----
+
+[#to-one-references]
+=== To-one references travel as an id reference
+
+Under `NONE` the generated entity is the request and response body. A to-one relationship of a JPA entity (`@ManyToOne`, `@OneToOne`) is lazily loaded, so it never crosses the wire as the related row: reading that row from a response would load it, and a request body naming it would write one. It travels as an id reference in both directions, the same `{"id": "..."}` shape a `SINGLE` or `SPLIT` DTO carries:
+
+[source,java]
+----
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.NONE)
+public record Crate(@Nullable UUID id, String label, @Relationship(type = RelationshipType.MANY_TO_ONE) Pallet pallet) {}
+----
+
+[source,http]
+----
+POST /api/crates
+{"label": "CRT-1", "pallet": {"id": "0199c0e4-..."}}
+
+GET /api/crates/{id}
+{"id": "...", "label": "CRT-1", "pallet": {"id": "0199c0e4-..."}}
+----
+
+* A response renders the reference without loading the pallet, so reading a page of crates costs no query per row; it carries the identifier and nothing else of the pallet.
+* A create and a replacement name the pallet by that reference. Any other member of the object is ignored: a body cannot rewrite the pallet it points at, and an identifier that names no row is answered as the client's mistake.
+* A patch swaps it. RFC 6902 (`{"op": "replace", "path": "/pallet", "value": {"id": "..."}}`), RFC 7396 (`{"pallet": {"id": "..."}}`) and the typed `application/json` patch all accept the same reference, and `null` clears an optional one.
+* A required reference (without `@Nullable`) is written the same way, so an entity with one exposes `SAVE` and `UPDATE_BY_ID` over REST on JPA.
+
+The reactive stack stores a to-one as a foreign-key column and reads it through the persistence adapter, which renders the same `{"id": "..."}` reference on its generated entity.
+
+[#required-references]
+=== Required references on a store that does not read them
+
+A store other than JPA does not read a relationship from the entity's JSON under `NONE`. A required to-one reference (`@Relationship` without `@Nullable`) therefore has no way into a REST create or replacement there, and the store refuses every one for the missing value. Such an entity is refused at compile time while it exposes `SAVE` or `UPDATE_BY_ID` over REST: take `SINGLE` or `SPLIT`, whose request record carries the reference, make the reference `@Nullable`, or leave the REST writes out of its operations and store the rows from your own code. A nullable reference is left out of the body the same way, so the way to file such an entity under its parent over REST is the sub-resource create: `@Relationship(generate = SUB_RESOURCE)` serves `POST /parents/\{parentId}/children`, which takes the parent from the path (see <<sub-resource-create,below>>).
+
+== `@GenerateDto` attributes (behavior dials)
+
+`@GenerateDto` carries the topology mode, the five user-supplied class hatches, and the validation groups. Naming and packaging knobs live on the sibling `@DtoNaming` annotation (next section) — keeping the two concerns separate keeps both annotations focused.
+
+[cols="1,1,2"]
+|===
+| Attribute | Default | Purpose
+
+| `mode`
+| `SPLIT`
+| Topology selector.
+
+| `request`
+| `void.class`
+| User-provided request DTO class. When set, framework skips request-DTO codegen.
+
+| `response`
+| `void.class`
+| User-provided response DTO class.
+
+| `patch`
+| `void.class`
+| User-provided patch-request DTO class.
+
+| `dto`
+| `void.class`
+| User-provided unified DTO class for `SINGLE` mode.
+
+| `mapper`
+| `void.class`
+| User-provided mapper class covering BOTH Domain↔DTO and Domain↔Entity directions in one interface. When set, the framework skips BOTH mapper codegen and wires the supplied class through both adapter and persistence layers. Takes precedence over `dtoMapper` and `entityMapper`; setting either alongside `mapper` produces a compile-time warning.
+
+| `dtoMapper`
+| `void.class`
+| User-provided mapper class covering ONLY the Domain↔DTO direction. When set, the framework skips Domain↔DTO mapper codegen but still emits the Domain↔Entity mapper. Ignored when `mapper` is set.
+
+| `entityMapper`
+| `void.class`
+| User-provided mapper class covering ONLY the Domain↔Entity direction. When set, the framework skips Domain↔Entity mapper codegen but still emits the Domain↔DTO mapper. Ignored when `mapper` is set.
+
+| `validationGroups`
+| `{}`
+| Validation groups every write body is validated against, create and replacement alike (`@Validated(\{groups})` on the generated body parameter). See xref:validation.adoc#validation-groups[Validation groups].
+
+| `createGroups`
+| `{}`
+| Validation groups a create body (`POST`, sub-resource create, bulk create) is additionally validated against. See xref:validation.adoc#per-operation-groups[Per-operation groups].
+
+| `replaceGroups`
+| `{}`
+| Validation groups a full-replacement body (`PUT`, bulk replace, filtered-update template) is additionally validated against. See xref:validation.adoc#per-operation-groups[Per-operation groups].
+|===
+
+== `@DtoNaming` attributes (cosmetic / placement)
+
+`@DtoNaming` is the cosmetic counterpart of `@GenerateDto`. It is entirely optional — the defaults are production-correct and most projects never set anything here. It applies independently of `@GenerateDto(mode = ...)`: the same naming preferences carry across `SINGLE`, `SPLIT`, and across record / class / interface / abstract-class user types. Suffixes for DTOs that the mode does not generate are simply unused.
+
+[cols="1,1,2"]
+|===
+| Attribute | Default | Purpose
+
+| `requestSuffix`
+| `"Request"`
+| Suffix for generated request DTO class.
+
+| `responseSuffix`
+| `"Response"`
+| Suffix for generated response DTO class.
+
+| `patchSuffix`
+| `"PatchRequest"`
+| Suffix for generated patch-request DTO class.
+
+| `dtoSuffix`
+| `"Dto"`
+| Suffix for the generated unified DTO class in `SINGLE` mode.
+
+| `modelSuffix`
+| `"Model"`
+| Suffix for the generated domain-model impl when the user type is interface or abstract class.
+
+| `dtoPackage`
+| `"dto"`
+| Sub-package for generated DTOs, relative to the user-type package.
+
+| `entityPackage`
+| `"persistence"`
+| Sub-package for the generated entity, relative to the user-type package.
+
+| `modelPackage`
+| `""`
+| Sub-package for the generated model impl. Empty = same package as the user type.
+|===
+
+[source,java]
+----
+// Custom DTO suffix and sub-package — single-DTO mode produces "TagPayload" in the "api" sub-package.
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+@DtoNaming(dtoSuffix = "Payload", dtoPackage = "api")
+public record Tag(@Nullable UUID id, String label) {}
+
+// Interface domain — generated impl is named TagImpl instead of TagModel.
+@GenerateStack
+@GenerateDto
+@DtoNaming(modelSuffix = "Impl")
+public interface Tag { String label(); }
+----
+
+== Per-field DTO membership — `@DtoField`
+
+`@DtoField` is a tier-3 (field-level) annotation that controls which generated DTOs include a particular field — the per-field counterpart of the type-level `@GenerateDto`.
+
+=== Auto-defaults (no annotation needed)
+
+[cols="1,2,2"]
+|===
+| Field source | Auto-default DTO membership | Reasoning
+
+| Id field (`@Id` or auto-detected)
+| `RESPONSE` + `PATCH_REQUEST`; excluded from `REQUEST`
+| Server-allocated on create; required for update / patch addressing.
+
+| `@Version`
+| `RESPONSE` + `PATCH_REQUEST`; excluded from `REQUEST`
+| Optimistic-lock token.
+
+| `@CreatedDate`, `@CreatedBy`
+| `RESPONSE` only
+| Server-controlled.
+
+| `@LastModifiedDate`, `@LastModifiedBy`
+| `RESPONSE` only
+| Server-controlled.
+
+| Soft-delete flag (from `@Persistence(softDelete = ...)`)
+| `NONE` (entity-only)
+| Never exposed at the wire.
+
+| `@Formula`-derived field
+| `RESPONSE` only
+| Read-only by definition.
+
+| Everything else
+| `ALL` (every generated DTO)
+| Default.
+|===
+
+=== Explicit per-field control
+
+[source,java]
+----
+import static dev.daymor.ultimanexus.jvm.annotation.DtoTarget.*;
+
+@GenerateStack
+public record User(
+    @Nullable UUID id,                                          // auto: RESPONSE + PATCH_REQUEST
+    @Version Long version,                                      // auto: RESPONSE + PATCH_REQUEST
+    @NotBlank String email,                                     // ALL
+    @DtoField(writeOnly = true) @NotBlank String password,      // REQUEST + PATCH_REQUEST only
+    @DtoField(readOnly = true)  BigDecimal lifetimeRevenue,     // RESPONSE only
+    @DtoField(only = { NONE }) int internalScore,               // entity-only
+    @DtoField(rename = "displayName", in = { RESPONSE }) String fullName,
+    @CreatedDate Instant createdAt                              // auto: RESPONSE only
+) {}
+----
+
+=== Validation rules (enforced at compile time)
+
+The processor rejects the following configurations:
+
+* `only` and `exclude` both non-default on the same field.
+* `readOnly = true` and `writeOnly = true` together.
+* `rename` non-empty with `in` referencing a DTO the field is excluded from.
+* `only = { NONE }` on the id field — the entity cannot be addressed without an id in responses and patches.
+* `only = { REQUEST }` on a `@Version` field — would break optimistic-lock detection.
+* `@DtoField` on a field in a type annotated `@GenerateDto(mode = NONE)` — no DTOs are generated, so the annotation has no effect and the silence would mislead.
+
+== User-type kinds
+
+The processor classifies the user-annotated type and adapts the codegen accordingly. The runtime domain type is the user type itself when instantiable, or a generated `\{Entity}Model` impl class when not.
+
+[cols="1,2,2,1"]
+|===
+| User type kind | Runtime domain type | Generated artifact | Application port type
+
+| `record Company(...) implements Identifiable<I>`
+| `Company` (the user record).
+| `CompanyEntity`, DTOs.
+| `Company`
+
+| `record Company(...) {}` (plain — no `Identifiable`)
+| Generated `CompanyModel implements Identifiable<I>`.
+| `CompanyModel`, `CompanyEntity`, DTOs.
+| `CompanyModel`
+
+| `class Company implements Identifiable<I> { ... }` (concrete)
+| `Company` (the user class).
+| `CompanyEntity`, DTOs.
+| `Company`
+
+| `interface Company extends Identifiable<I> { ... }`
+| Generated `CompanyModel implements Company`.
+| `CompanyEntity implements Company`, `CompanyModel implements Company`, DTOs.
+| `Company` (interface).
+
+| `abstract class Company implements Identifiable<I> { ... }`
+| Generated `CompanyModel extends Company`.
+| `CompanyEntity extends Company`, `CompanyModel extends Company`, DTOs.
+| `Company` (abstract class).
+|===
+
+The application-port type parameter is the runtime domain type in every case. For interface and abstract-class user types, both the persistence entity and the generated model impl implement / extend the user type, so they're interchangeable from the port's perspective; the framework prefers the generated model impl at runtime when it needs to instantiate a domain instance.
+
+[[record-as-spec]]
+=== Plain record as spec (no `Identifiable` boilerplate)
+
+When the source is a `record` that does **not** itself implement `Identifiable`, the framework treats the record as a *spec only* — an annotation-bearing field-set definition that is never instantiated at runtime — and generates a standalone `\{Entity}Model implements Identifiable<I>` (in the `.model/` sub-package) to act as the domain type. Java forbids extending or implementing a record, so the model cannot reuse the record type the way interface / abstract-class sources do; instead it mirrors the record's components as `private final` fields with a hand-rolled builder, JavaBean getters, and id-based `equals` / `hashCode` / `compareTo`.
+
+[source,java]
+----
+// You write only this — no Identifiable, no getId(), no compareTo():
+@GenerateStack(operations = { SAVE, FIND_BY_ID, UPDATE_BY_ID, DELETE_BY_ID })
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+public record Widget(@Nullable UUID id, String name, Double price) {}
+----
+
+The framework generates `WidgetModel implements Identifiable<UUID>` and binds it everywhere the domain type appears — the service, the persistence adapter (`OutputPortSave<WidgetModel>` …), and both MapStruct mappers (`Widget ↔ WidgetDto` becomes `WidgetModel ↔ WidgetDto`; `WidgetModel ↔ WidgetEntity`). If the record already implements `Identifiable` (with its own `getId()` / `compareTo`), the record is used directly as the domain and no `*Model` is generated.
+
+The `Model` suffix and its sub-package are configurable per-entity via `@DtoNaming`:
+
+[source,java]
+----
+@GenerateStack
+@GenerateDto
+@DtoNaming(modelSuffix = "Impl", modelPackage = "domain")
+public interface Tag { String label(); }
+// Generates: com.example.tag.domain.TagImpl
+----
+
+== Escape hatches
+
+Anything the codegen produces can be replaced with user-written code. Set the matching attribute on `@GenerateDto` and the framework skips the codegen for that artifact and wires the user-supplied class through.
+
+=== DTO record hatches: `request`, `response`, `patch`, `dto`
+
+The skip-emit logic operates per-DTO-slot. Set one, two, three, or all four attributes; the framework substitutes the user record into the generated mapper, controller, and adapters for that slot only, and continues to emit every other artifact (records and mappers alike) as usual.
+
+[source,java]
+----
+// Framework generates everything except the request DTO.
+@GenerateStack
+@GenerateDto(request = MyCompanyRequest.class)
+public record Company(@Nullable UUID id, String name) {}
+
+// Mixed mode — user supplies request + response, framework generates
+// the patch record (when @Patch is set) and the Domain↔Dto mapper.
+@GenerateStack
+@GenerateDto(request = MyCouponRequest.class, response = MyCouponResponse.class)
+public class Coupon implements Identifiable<UUID> { ... }
+----
+
+The user-written record must be MapStruct-compatible with the framework-emitted mapper interface: component names match the matching domain getter / accessor, types are assignable, and (on the response side) the record implements `Identifiable<I>` so downstream framework code that binds `M extends Identifiable<I>` accepts it. A `record(UUID id, ...)` works when the domain is also a `record` with the same `id` accessor name; a class-shaped domain (e.g. a Lombok `@Builder` class with a `getId()` accessor) works the same way. See `Discount` + `DiscountRequest` + `DiscountResponse` in the customized example for a runnable reference.
+
+=== Mapper hatches: `mapper`, `dtoMapper`, `entityMapper`
+
+The mapper escape hatch comes in three shapes. Pick the one that matches how much of the mapping you want to take over.
+
+`mapper` (combined)::
++
+One user class covering BOTH the Domain↔DTO and the Domain↔Entity directions. The framework skips both generated mapper interfaces and wires the supplied class into the adapter and persistence layers. Use this when your mapping is so tangled that splitting it across two beans wouldn't help.
++
+[source,java]
+----
+@GenerateStack
+@GenerateDto(mapper = MyCompanyMapper.class)
+public record Company(@Nullable UUID id, String name) {}
+----
+
+`dtoMapper` (split, Domain↔DTO only)::
++
+User-supplied Domain↔DTO bridge; the framework still generates the Domain↔Entity mapper. Use this when only the wire-side mapping needs custom logic (computed fields, enum coercion, locale-aware formatting, …) and the JPA-side mapping is mechanical.
++
+[source,java]
+----
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.SINGLE, dtoMapper = MyCompanyDtoMapper.class)
+public record Company(@Nullable UUID id, String name) {}
+----
+
+`entityMapper` (split, Domain↔Entity only)::
++
+User-supplied Domain↔Entity bridge; the framework still generates the Domain↔DTO mapper. Use this when the persistence-side mapping needs custom logic (e.g. soft-delete bookkeeping outside the generated entity surface, joins to a legacy table) and the wire-side mapping is mechanical.
++
+[source,java]
+----
+@GenerateStack
+@GenerateDto(entityMapper = MyCompanyEntityMapper.class)
+public record Company(@Nullable UUID id, String name) {}
+----
+
+`mapper` takes precedence over `dtoMapper` and `entityMapper`. Setting `mapper` alongside either of the split attributes emits a compile-time warning and the split attributes are ignored. Choose ONE shape per entity.
+
+The user class must be a Spring bean exposing the `toDto` / `toDomain` (and on the entity side, `toEntity` / `toDomain` / `patch`) methods the generated adapters call. The most ergonomic implementation is a MapStruct `@Mapper(config = UltimaNexusMapperConfig.class)` interface, but any `@Component`-annotated class with matching method signatures works — see `ParcelDtoMapperOverride` in the customized example for a runtime-validated `@Component` reference.
+
+== `SINGLE` mode end-to-end
+
+When you set `@GenerateDto(mode = SINGLE)` on an entity, the framework emits a wire-shaped DTO record, a persistence-shaped JPA entity, a Domain↔Dto mapper, a Domain↔Entity mapper, and a `PersistenceAdapter` that bridges the application layer to the persistence module through the domain type. The source can be a plain record (see <<record-as-spec>>) — no `Identifiable` boilerplate. Concretely, given:
+
+[source,java]
+----
+package com.example.widget;
+
+@GenerateStack(operations = { SAVE, FIND_BY_ID, EXISTS_BY_ID, UPDATE_BY_ID, DELETE_BY_ID })
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+public record Widget(@Nullable UUID id, String name, Double price) {}
+----
+
+the framework generates:
+
+[cols="1,2"]
+|===
+| Location | Generated artifact
+
+| `com.example.widget.model.WidgetModel`
+| The application-layer domain type — `implements Identifiable<UUID>` with `id`, `name`, `price`, a hand-rolled builder, JavaBean getters, and id-based identity methods. Generated because `Widget` is a plain record (see <<record-as-spec>>); the `Widget` record itself is spec-only and never instantiated.
+
+| `com.example.widget.dto.WidgetDto`
+| The wire DTO — an immutable record with `id`, `name`, `price`. Acts as both request body and response body.
+
+| `com.example.widget.persistence.WidgetEntity`
+| The JPA entity — generated builder, `@Entity`, the id strategy, audit columns, public setters for the in-place merge, etc.
+
+| `com.example.widget.WidgetDtoMapper`
+| MapStruct mapper: `WidgetModel ↔ WidgetDto`.
+
+| `com.example.widget.persistence.WidgetEntityMapper`
+| MapStruct mapper: `WidgetModel ↔ WidgetEntity`, including an in-place `patch(WidgetModel, @MappingTarget WidgetEntity)` used by the update path. Generated in the entity's `persistence` sub-package so it can drive the entity's setters.
+
+| `com.example.widget.persistence.WidgetPersistenceAdapter`
+| Spring `@Component` exposing `OutputPortSave<WidgetModel>`, `OutputPortFindById<UUID, WidgetModel>`, etc. Wraps the generated repository and weaves the entity mapper at every persistence boundary, so the application layer only ever sees `WidgetModel`.
+
+| `com.example.widget.WidgetService`, `WidgetController`, `WidgetInputAdapter`, etc.
+| Standard CRUD stack — exactly the same shape as `NONE` mode, but parameterised on `WidgetModel` instead of the entity.
+|===
+
+The runtime request / response flow is purely `Widget` and `WidgetDto`. `WidgetEntity` never leaves the persistence sub-package.
+
+=== Updates preserve Hibernate identity, optimistic locking, and auditing
+
+A full update (`PUT /\{id}`) does **not** rebuild a detached entity and `save` it (which would degrade to a merge that bumps `@Version` every call and bypasses audit auto-population). Instead the persistence adapter loads the managed entity, applies the domain's patchable scalars onto it in place, and flushes:
+
+[source,java]
+----
+final WidgetEntity managed = widgetRepository.findById(id).orElseThrow();
+entityMapper.patch(model, managed);   // sets name / price; never touches id, @Version, audit columns
+entityManager.flush();                // Hibernate dirty-checking → @Version increment, @LastModifiedDate refresh
+return entityMapper.toDomain(managed);
+----
+
+Because the merge happens on the managed reference, Hibernate dirty-checking fires: the `@Version` counter increments exactly once per update, optimistic-lock conflicts surface as `409` / `412`, and `@CreatedDate` / `@LastModifiedDate` behave exactly as for a hand-written update. The generated entity exposes `public` setters for its patchable scalar fields (the user-facing domain record stays getter-only — it is the public API, not the entity). Conditional-request validators (`ETag` from `@Version`, `Last-Modified` from auditing) are sourced from this managed entity at the persistence boundary, so DTO-mode responses carry the same validators as `NONE` mode — see xref:etags.adoc[Conditional Requests].
+
+== `SPLIT` mode end-to-end
+
+`SPLIT` is the default — a bare `@GenerateStack` (no `@GenerateDto`) produces it. Where `SINGLE` emits one `\{Entity}Dto` that serves as both request and response, `SPLIT` emits a dedicated **request** record (writable fields only), a **response** record (every field, including server-owned ones), and — when the entity carries `@Patch` — a **patch-request** record backing the `MERGE_DTO` strategy. Each generated DTO carries only the fields whose membership includes its target (see the `@DtoField` auto-defaults above), so server-allocated and read-only fields never appear on the request shapes.
+
+Given:
+
+[source,java]
+----
+package com.example.blog;
+
+@Getter
+@Builder(toBuilder = true)
+@GenerateStack
+@Patch(allowed = { MERGE_DTO, MERGE_PATCH, JSON_PATCH }, mergeNullSemantic = MergeNullSemantic.IGNORE)
+public class BlogPost implements Identifiable<UUID> {
+
+    @Nullable
+    private final UUID id;                              // auto: RESPONSE + PATCH_REQUEST
+
+    private final String title;                         // ALL
+
+    private final String body;                          // ALL
+
+    @DtoField(readOnly = true)
+    @Nullable
+    private final BigDecimal computedTotal;             // RESPONSE only — server-computed
+
+    // getId() + compareTo(...) …
+}
+----
+
+the framework generates:
+
+[cols="1,2"]
+|===
+| Location | Generated artifact
+
+| `com.example.blog.dto.BlogPostRequest`
+| Request body — `title`, `body`. Excludes `id` (server-allocated) and `computedTotal` (`readOnly`). A request carrying either is rejected with `400 Bad Request`.
+
+| `com.example.blog.dto.BlogPostResponse`
+| Response body — `id`, `title`, `body`, `computedTotal`. Every field, including the server-computed total.
+
+| `com.example.blog.dto.BlogPostPatchRequest`
+| Patch body for the `MERGE_DTO` strategy — `id`, `title`, `body`. Excludes `computedTotal` (`readOnly`).
+
+| `com.example.blog.persistence.BlogPostEntity`
+| The JPA entity.
+
+| `com.example.blog.BlogPostDtoMapper`
+| MapStruct mapper: `BlogPost ↔ {BlogPostRequest, BlogPostResponse, BlogPostPatchRequest}`. The reverse (request → domain) directions ignore the fields a request omits.
+
+| `com.example.blog.persistence.BlogPostEntityMapper`
+| MapStruct mapper: `BlogPost ↔ BlogPostEntity`.
+
+| `com.example.blog.persistence.BlogPostPersistenceAdapter`
+| Spring `@Component` exposing the Domain-typed output ports, weaving the entity mapper at every persistence boundary.
+
+| `com.example.blog.BlogPostPatchApplier`
+| Spring `@Component` applying each `@Patch` strategy against the domain. Its `MERGE_DTO` path reads the `BlogPostPatchRequest` — so it touches only `title` and `body`, never the read-only `computedTotal`.
+|===
+
+The `@DtoField(readOnly = true)` on `computedTotal` is what keeps it off both write shapes (`BlogPostRequest` and `BlogPostPatchRequest`) while keeping it on `BlogPostResponse`. The generated patch applier follows the same membership: it only assigns fields present on the patch-request record, so a server-computed field can never be overwritten through a patch.
+
+A `MERGE_DTO` patch that omits a field leaves the stored value untouched whatever the `mergeNullSemantic`: a typed partial cannot carry presence, so a `null` there is read as an omission. The semantic decides what an explicit `null` does on the merge-patch and JSON Patch paths, which do carry it. See xref:patch-strategies.adoc[Patch strategies] for the full contract.
+
+[[sub-resource-create]]
+=== Sub-resource endpoints on a DTO-generating entity
+
+A `@Relationship(generate = SUB_RESOURCE)` on a `@ManyToOne` emits a controller under the parent's
+path — `GET /shelves/\{shelfId}/books`, `POST /shelves/\{shelfId}/books`. When the child also generates
+a DTO topology, that controller speaks the generated records rather than the entity, and two
+consequences are worth knowing because they shape what a client sends.
+
+The created body is the child's request record, so it omits `id` and every other server-owned field
+exactly as the top-level `POST /books` does. The parent reference is supplied by the path, not the
+body: whatever a client sends for the relationship component is replaced by the shelf the path names.
+
+[source,http]
+----
+POST /shelves/3f7c.../books
+{"title": "Dune"}
+----
+
+The listing's `order` parameter is typed on the child's *domain model*, not on its persistence
+entity, which is the same type the top-level listing orders by — so one `Order<Book>` works against
+both endpoints.
+
+Neither is configurable, and neither needs to be: both follow from the topology the entity already
+declared. An entity in `NONE` mode keeps the entity-bodied form, unchanged.
+
+=== Strict request bodies
+
+Because a request DTO deliberately omits server-owned fields, the framework enables Jackson's `FAIL_ON_UNKNOWN_PROPERTIES` so a client that sends one of those omitted fields (or any unrecognised field) gets a `400 Bad Request` rather than having the value silently dropped — sending `{"id": "...", "title": "X", "computedTotal": 99.99}` to `POST /blog-posts` is rejected, because `BlogPostRequest` declares neither `id` nor `computedTotal`.
+
+This is a sensible default for an API whose request contracts are generated and explicit. An application that prefers Jackson's lenient default (ignore unknown fields) opts out by contributing its own `JsonMapperBuilderCustomizer` that disables the feature:
+
+[source,java]
+----
+@Bean
+@Order(Ordered.LOWEST_PRECEDENCE)  // after the framework's customizer
+JsonMapperBuilderCustomizer lenientUnknownProperties() {
+    return builder -> builder.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+}
+----
+
+=== Lifecycle-managed columns in the response
+
+The generated `save` and `updateById` paths flush the persistence context before mapping the entity back to the response, so any value a JPA lifecycle callback (`@PrePersist` / `@PreUpdate`), an optimistic-lock `@Version` increment, or a Spring Data audit listener (`@LastModifiedDate` / `@LastModifiedBy`) writes during the flush is reflected in the body the client receives. The `computedTotal` above — populated by a `@PreUpdate` listener — is therefore correct on the response to a `PATCH` that changes the title, not stale from the previously stored value.
+
+=== Spring component-model wiring
+
+Generated MapStruct mappers in `SINGLE` mode are Spring components. This is wired automatically when your project applies the `dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application` plugin (or, more granularly, `dev.daymor.ultimanexus.jvm.gradle.feature.mapstruct-spring`): the plugin passes `-Amapstruct.defaultComponentModel=spring` to `compileJava` so every generated `*Impl` class is emitted with `@Component` and constructor-injected dependencies. The mapper *interfaces* themselves stay DI-framework-neutral.
+
+No additional configuration is needed — adding `@GenerateDto(mode = SINGLE)` to an entity in an application that already uses the bundle plugin produces a fully wired stack.
+
+=== Validation lifecycle
+
+The `WidgetDto` carries Bean Validation annotations from the user record (`@NotBlank`, `@Email`, …). The generated controller validates on the way in (`@Valid`). The MapStruct mapper does not re-validate. The persistence layer does not re-validate. Validation runs exactly once, at the controller boundary. See xref:validation.adoc[Request-body validation] for the full propagation rules, the auto-config toggle, and custom-constraint support.
+
+== Current capabilities
+
+The annotation surface — `@GenerateDto`, `@DtoNaming`, `@DtoField`, `DtoTarget`, and `GenerateDtoMode` — is available today. Per-attribute defaults match the production-correct topology described above.
+
+The codegen acting on these annotations is delivered incrementally:
+
+- **Model-impl generator** (interface and abstract-class user types) — *available*. The framework emits a `\{Entity}\{modelSuffix}` class that implements the user interface or extends the user abstract class with one `private final` field per property, an all-args constructor, and one `@Override`-annotated delegating getter per property. The suffix (`modelSuffix`) and sub-package (`modelPackage`) come from `@DtoNaming`; defaults are `Model` and the same package as the user type.
+- **`SINGLE`-mode DTO generator + Domain↔Dto / Domain↔Entity mappers + `PersistenceAdapter`** — *available*. Setting `@GenerateDto(mode = SINGLE)` produces the topology shown in the `SINGLE`-mode worked example above. The application layer sees the user-written domain type only; the persistence entity is private to the `.persistence` sub-package.
+- **`SPLIT`-mode DTO generator (request / response / patch-request split) and the default-flip from no-DTO to `SPLIT`** — *available*. A bare `@GenerateStack` (or `@GenerateDto(mode = SPLIT)`) produces the split topology shown in the `SPLIT`-mode worked example above, with `@DtoField` membership applied to every generated DTO and to the generated `MERGE_DTO` patch applier.
+- **Validation propagation + `@Valid` weave on generated controllers + Spring-bean-aware `Validator` auto-config** — *available*. Place any `jakarta.validation` (or custom `@Constraint`-meta-annotated) annotation on the source-type field; it flows onto the generated request/response/patch DTO records unchanged, and the generated controller's `@RequestBody` parameter is marked `@Valid` so violations surface as `400 Bad Request`. See xref:validation.adoc[Request-body validation].
+- **RFC 9457 problem-detail mapping** — *available*. The framework's exception handler converts every `BaseException` subclass, bean-validation rejection (`MethodArgumentNotValidException`, `HandlerMethodValidationException`), JPA `OptimisticLockException`, and Jackson deserialisation failure (`HttpMessageNotReadableException`) rooted in `IllegalArgumentException` into an `application/problem+json` body with `status`, `title`, `detail`, and — when `ultima-nexus.errors.base-uri` is set and the request body class carries `@ProblemType("slug")` — a `type` URI. Per-field validation failures arrive as an `errors[]` extension. Domain invariants (canonical-constructor `IllegalArgumentException`) surface as `422 Unprocessable Entity` in every DTO mode. See xref:infrastructure:error-responses.adoc[Error responses].
+- **`SINGLE`-mode record-as-spec** — *available*. When the user type is a plain `record` that does not implement `Identifiable<I>`, the framework emits a standalone `\{Entity}Model implements Identifiable<I>` and binds it as the domain type. The spec record stays a pure data carrier (no framework interface to implement), and its canonical constructor's invariants run on every domain construction.
+- **Bulk envelope (`SAVE_ALL`, `UPDATE_ALL`, `PATCH_ALL`, `DELETE_ALL_BY_ID`) and filtered writes (`UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED`) under SINGLE / SPLIT** — *available*. The generated `MvcController*All` / `InputAdapter*All` interfaces bind their `IN` generic to the request DTO type and their `M` generic to the domain type. The persistence adapter speaks the entity type behind the mapper boundary; the controller, input adapter, and service speak the domain type. Per-item DTO→domain mapping happens inside the bulk input pipeline via `BulkRequest.map(dtoMapper::toDomain)`.
+
+See the per-feature pages (xref:patch-strategies.adoc[`patch-strategies.adoc`], xref:bulk-operations.adoc[`bulk-operations.adoc`], xref:hateoas.adoc[`hateoas.adoc`], xref:etags.adoc[`etags.adoc`]) for how each adjacent feature behaves under each DTO mode — those sections are filled in as each generator becomes available.
+
+Security composition is uniform across `NONE` / `SINGLE` / `SPLIT`: `@Secured` weaves the generated controllers identically in every mode, and `@RestrictedField` (paired with `@Secured(fieldAccess = true)`) enforces read masking + write guards at the serializer boundary regardless of which DTO carries the field. See xref:security.adoc[Security].

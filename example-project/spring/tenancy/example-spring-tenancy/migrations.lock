@@ -1,0 +1,17 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_project id uuid not null, name varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+002 create_note id uuid not null, text varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+003 create_trip id uuid not null, name varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+004 create_booking id uuid not null, guest varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+005 create_leg id uuid not null, stop varchar(255) not null, trip_id uuid, tenant_id varchar(255) not null, PRIMARY KEY (id), INDEX idx_leg_trip_id (trip_id)
+006 create_ticket id uuid not null, subject varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+007 add_foreign_keys fk_leg_trip_id FOREIGN KEY (trip_id) REFERENCES trip (id) ON DELETE SET NULL
+008 create_receipt id uuid not null, title varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+009 create_receipt_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_receipt_file_owner_source (owner_id, source_id)
+010 create_voucher id uuid not null, code varchar(255) not null, label varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id), UNIQUE (tenant_id, label), UNIQUE (tenant_id, code)
+011 create_shipment id uuid not null, tracking varchar(255) not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+012 create_memo id uuid not null, text varchar(255) not null, tenant_id varchar(255) not null, deleted boolean not null, PRIMARY KEY (id)
+013 create_invitation id uuid not null, email varchar(255) not null, expired boolean not null, tenant_id varchar(255) not null, PRIMARY KEY (id)
+014 alter_receipt_file content_hash varchar
+015 create_receipt_file_blob tenant_id varchar(255) not null, content_hash varchar not null, storage_key varchar not null, refs integer not null, PRIMARY KEY (tenant_id, content_hash)

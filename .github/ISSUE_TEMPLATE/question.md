@@ -1,17 +1,30 @@
 ---
 name: Question
-about: A question about the project
+about: Ask a question about the project
 title: ''
 labels: question
-assignees: malcolmR4
-
+assignees: ''
 ---
 
-**Your question**
-A clear and concise description of what the question is.
+## Question
 
-**Minimal reproducible example**
-If applicable, it can help a lot to have a link to a project.
+A clear and concise description of your question.
 
-**Additional context**
-Add any other context or screenshots about the question here.
+## Context
+
+What are you trying to achieve? Include relevant code, configuration, or generated code output.
+
+## What I've Tried
+
+Steps you've already taken to find the answer (documentation, examples, etc.).
+
+## Environment (if relevant)
+
+- **Java version**:
+- **Ultima Nexus version**:
+
+## Additional Context
+
+Any other context about the question.
+
+> **Tip**: For general questions and discussions, consider using [GitHub Discussions](https://github.com/daymor-dev/ultima-nexus-jvm/discussions) instead.

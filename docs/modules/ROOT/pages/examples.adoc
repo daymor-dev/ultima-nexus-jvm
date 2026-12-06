@@ -1,4 +1,287 @@
 = Examples
-:description: Sakura boot examples
+:description: Walkthrough of the Ultima Nexus JVM example projects -- manual, annotation-driven, and customized.
 
-The example documentation will be updated soon.
+The framework includes three example projects demonstrating different ways to build a REST API with hexagonal architecture. Each project has a distinct purpose — they are intentionally not feature-identical.
+
+== Three Purposes
+
+[cols="1,2,2,2"]
+|===
+| | Manual | Annotation-Driven | Customized
+
+| **Location**
+| `example-project/spring/showcase/example-spring-application/`
+| `example-project/spring/showcase/example-spring-annotation/`
+| `example-project/spring/showcase/example-spring-customized/`
+
+| **Purpose**
+| Framework test harness. Hand-written hexagonal stack that exercises the core framework interfaces through integration, functional, and performance tests.
+| Showcase of every annotation-driven feature. Minimal hand-written code, maximum code generation.
+| Showcase of every customization hook. Same base entities as annotation-example plus hand-written extensions, custom exception handlers, custom JPQL queries, operations subsets, and Tier 1 interface overrides.
+
+| **What you write**
+| Every hexagonal layer by hand, including the JPA entity
+| Domain records annotated with `@GenerateApplication`, `@GenerateStack`, or Tier 1 annotations. Zero manual CRUD code.
+| Domain records annotated with `@GenerateStack` (or `@GenerateEntity` + Tier 1 interfaces), plus extension classes that bolt custom behaviour onto the generated stack.
+
+| **Generated code**
+| None
+| Everything: entities, repositories, output ports, services, input adapters, controllers, and the `@SpringBootApplication` main class
+| Per-entity CRUD stacks (same as annotation-example). Custom behaviour is hand-written alongside.
+
+| **Test coverage**
+| Unit, integration, functional, and performance tests (JaCoCo aggregated); `~80%` target
+| No tests — pure code-generation showcase
+| No tests — pure customization showcase
+
+| **Best for**
+| Full control, custom logic, learning the architecture, framework regression testing
+| Rapid prototyping, standard CRUD, minimal boilerplate
+| Any project that needs to extend the generated behaviour with application-specific logic
+|===
+
+== Running Any Example
+
+[source,bash]
+----
+# Start the database (Docker Compose auto-starts via Spring Boot)
+cd example-project/spring/showcase/example-spring-application  # or any example
+./gradlew bootRun
+----
+
+The API is available at `http://localhost:8080/api`.
+
+=== Examples that render images
+
+`example-spring-store-file` (a recording's cover art) and `example-spring-reactive` (a manifest's photo)
+declare `@ImageRenditions`, whose renditions are rendered by ffmpeg running as a child process. The
+application boots without it, but an image upload needs it on the host: install ffmpeg 8 or later on the
+`PATH`, or point `ULTIMA_NEXUS_FILE_IMAGE_FFMPEG_EXECUTABLE` (the property
+`ultima-nexus.file.image.ffmpeg.executable`) at it. Their functional tests check for it first and fail,
+naming the executable they looked for, when it cannot be started. See
+xref:processors:file-storage.adoc#image-renditions[Image renditions].
+
+`example-spring-store-file` also derives a wide backdrop from the same cover art in the background
+(`derive = Derive.IN_BACKGROUND`): the upload is answered before the backdrop exists, and a job on the
+framework's queue renders it; `GET /api/recordings/\{id}/artworkBackdrop/derivation` reports its state.
+`example-spring-reactive` does the same on the reactive stack for a manifest's photo, on the R2DBC job queue:
+`GET /api/manifests/\{id}/photoBackdrop/derivation`. See
+xref:processors:file-storage.adoc#background-derivation[Deriving in the background].
+
+`example-spring-reactive` also declares a background AI enrichment (`GenreSource`, a fake model, the quota governor and the job queue) driven by the role-gated run-now route; `GenreEnrichmentFT` proves batching, partial answers, the privacy allow-list and the quota stop. A generated `Tune` entity gets its genre as soon as it is created, through an `EnrichmentTrigger`; `TuneGenreTriggerFT` proves the immediate enrichment, the skip of an enriched tune, the re-enrichment of a cleared one, the dedupe with the sweep, the quota stop of the enqueue route and its typed errors. See xref:infrastructure:ai-enrichment.adoc[Background AI enrichment].
+
+`example-spring-semantic-search-reactive` keeps its notes searchable by meaning with the embedding indexer (`NoteEmbeddings`, a fake keyword embedding model, the R2DBC job queue and pgvector store); `NoteIndexingFT` proves the role-gated status and run-now routes, new, changed and deleted notes, live-only counts and the resume after a spent quota. Its team memos are tenant-scoped (the tenant comes from the token's `tenant_id` claim): `MemoTenantSearchFT` proves that a tenant never sees another tenant's memo, its score or that it exists, and that the query vector is cached per tenant. See xref:infrastructure:embedding-indexer.adoc[Embedding Indexer].
+
+=== Soft delete on the reactive stack
+
+`example-spring-reactive` shows `softDelete` with `@Persistence(restorable = true)` over R2DBC on `Dossier`: `DELETE` hides the row, `GET /api/dossiers/deleted` streams the trash, `POST /api/dossiers/\{id}/restore` shows it again, and every read, the filtered `/count` included, sees the visible rows alone. `DossierSoftDeleteFT` proves the hidden-then-restored cycle, the `404` of a repeated delete and of a restore that matches nothing, and that a write to a deleted dossier neither reaches nor resurrects it; the generated `DossierFT` mixes in the framework's `FTSoftDeleteRestoreTest`, the suite the blocking stack runs. `Dossier` is also driven by broker messages: the generated `DossierMessagingFT` mixes in `FTReactiveMessagingRestoreTest`, which deletes a dossier out of view by message and restores it by message. `Jotting` is the same on an `@OwnedBy` entity: the restore and the trash take the caller's scope, `JottingSoftDeleteOwnershipFT` proves with two couriers that neither can restore, list, read or delete the other's jotting, and `JottingMessagingRestoreOwnershipFT` proves the broker restore acts for the configured principal only. See xref:processors:reactive.adoc#reactive-soft-delete[Soft delete and restore].
+
+=== Soft delete on Spring Data JDBC and jOOQ
+
+`example-spring-persistence-jdbc` (`Parcel` with a generated model, `Crate` as its own domain type) and `example-spring-persistence-jooq` (`Buoy`, `Mast`) show `softDelete` with `@Persistence(restorable = true)` on the two blocking non-ORM stores: `DELETE` flags the row, `GET /api/parcels/deleted` lists the trash, `POST /api/parcels/\{id}/restore` shows it again, and every read sees the visible rows alone. `ParcelSoftDeleteFT` and `BuoySoftDeleteFT` prove the hidden-then-restored cycle, the `404` of a repeated delete and of a restore that matches nothing, and that a write to a deleted row neither reaches nor resurrects it; the generated `ParcelFT`, `CrateFT`, `BuoyFT` and `MastFT` mix in `FTSoftDeleteRestoreTest`. `LighthouseMastSoftDeleteFT` adds a many-to-many link to a soft-deleting `Mast` and proves the linked page, its count and the hydrated lighthouse leave a deleted mast out. See xref:processors:jdbc-persistence.adoc#_soft_delete_and_restore[Spring Data JDBC] and xref:processors:jooq-persistence.adoc#_soft_delete_and_restore[jOOQ].
+
+The lookup by `@BusinessKey` is shown on every relational store beyond JPA: `example-spring-persistence-jdbc` (`Pallet`, with a soft delete: `PalletBusinessKeyFT` proves a deleted pallet is outside the lookup until it is restored), `example-spring-persistence-jooq` (`Lantern`, `LanternBusinessKeyFT`) and `example-spring-reactive` (`Receipt`, owned by a courier: `ReceiptBusinessKeyOwnershipFT` proves another courier of the same role answers `404`, as for an unknown reference).
+
+The lookup by `@BusinessKey` is shown on the other transports too: gRPC in `example-spring-grpc` (`Docket`, owned and served through a `SINGLE` DTO, whose `DocketGrpcBusinessKeyFT` proves another subject's docket answers `NOT_FOUND`; `Folio`, with a compound key, whose `FolioGrpcBusinessKeyFT` proves the pair names the row and an unset field answers `INVALID_ARGUMENT`), the command line in `example-spring-cli` (`Consignment`, whose generated `ConsignmentCliFT` saves a row, reads it with `find-by-business-key` and reads an absent key, exit code `4`), and messaging as a request/reply in `example-spring-messaging-group` (`Circular`, blocking) and `example-spring-tenancy-reactive` (`Berth`, reactive and tenant-scoped), whose generated `MessagingFT` asks for the saved key and for an absent one.
+
+=== Business actions and schedules
+
+Three focused applications show `@Action`, `@Schedule` and `@Expires` in isolation:
+
+* `example-spring-action` — actions beside a state machine, on the blocking stack.
+* `example-spring-schedule` — a bulk action fired nightly by the clock, on the blocking stack, and a `LoginAttempt` entity whose rows `@Expires` deletes in bounded batches (`LoginAttemptExpiryFT`, `LoginAttemptExpiryLockFT`), plus `RefreshToken` and `SignInSession` showing `@Expires(spent = ...)` and `@PurgeChildless` (`SessionPurgeFT`).
+* `example-spring-action-reactive` — the same on WebFlux and R2DBC: a playlist with a self-mutation, a query, a static factory, a static query and a bulk sweep, the sweep also scheduled. Every use case answers a publisher, the scheduled run ends when the sweep's publisher completes, and nothing declares `@EnableScheduling`. `PlaylistSweepFT` proves the clock fires the sweep, the cadence is retuned by `ultima-nexus.schedule.tasks.archive-sweep.*`, and `runNowAsync` does not hold the caller. Its `LoginAttempt` entity shows `@Expires` over R2DBC with the same two functional tests, and `RefreshToken` and `SignInSession` show the spent-row and childless rules (`SessionPurgeFT`). See xref:application:expires.adoc[Row retention with @Expires].
+
+== Manual Example
+
+Location: `example-project/spring/showcase/example-spring-application/`
+
+This example hand-writes every hexagonal layer including the JPA entity. No annotation processing is used -- it shows the full architecture.
+
+=== Domain Entity
+
+.CompanyEntity.java
+[source,java]
+----
+@Entity
+@Table(name = "company")
+public class CompanyEntity implements Identifiable<UUID> {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.UUID)
+    @Column(nullable = false)
+    private UUID id;
+
+    @Nullable
+    private String name;
+
+    // Builder, getters, equals, hashCode, compareTo...
+}
+----
+
+=== API Endpoints
+
+[cols="1,2,1"]
+|===
+| Method | Endpoint | Description
+
+| `POST` | `/api/companies` | Create
+| `GET` | `/api/companies/\{id}` | Find by ID
+| `HEAD` | `/api/companies/\{id}` | Check existence
+| `PUT` | `/api/companies/\{id}` | Full update
+| `PATCH` | `/api/companies/\{id}` | Partial update
+| `DELETE` | `/api/companies/\{id}` | Delete
+|===
+
+=== Project Structure
+
+[source]
+----
+example-spring-application/
+  src/main/java/.../
+    CompanyEntity.java          <-- Hand-written JPA entity
+    CompanyController.java      <-- REST controller
+    CompanyInputAdapter.java    <-- Input adapter
+    CompanyOutputPort.java      <-- Output port
+    CompanyRepository.java      <-- Spring Data repository
+    CompanyService.java         <-- Service
+    SpringRestApiApplication.java
+----
+
+== Annotation-Driven Example
+
+Location: `example-project/spring/showcase/example-spring-annotation/`
+
+This project showcases the **maximum** achievable through annotations alone. It is organized into three files that cover the full annotation surface.
+
+=== SpringRestApi.java — Tier 3 `@GenerateApplication`
+
+`SpringRestApi.java` uses `@GenerateApplication` with application-wide `@EntityConfig(versioned = true, auditable = true, softDelete = true)` to demonstrate the common production path. It declares five inner records:
+
+* `Company` — enum field (`CompanyStatus`), auto-detected embeddable `Address`, `@ManyToMany` to `Label` with every `RelationshipFeature` (`LINK`, `FIND`, `EAGER_FIND`, `COUNT`, `EXISTS`), versioning, auditing, and soft delete.
+* `Label` — simple label entity, target of the many-to-many.
+* `Department` — auto-detected `@ManyToOne` to `Company`, with `{FIND, EAGER_FIND, COUNT, SUB_RESOURCE}` feature generation.
+* `Employee` — grouped `@ValueObject("ContactInfo")` (`email` + `phone` → embedded `ContactInfo`), `@ManyToOne` to `Department` with `{FIND, EXISTS}`.
+* `Vehicle` / `Car` / `Truck` — single-table JPA inheritance (`InheritanceStrategy.SINGLE_TABLE`) with per-child `@DiscriminatorValue`.
+
+From this one file the processor emits every JPA entity, repository, output port, service, input adapter, controller, link-join entity (for the M2M), and the `@SpringBootApplication` main class.
+
+=== Tier1Showcase.java — Operations Subsets and `@EntityConfig` Overrides
+
+`Tier1Showcase.java` demonstrates `@GenerateStack(operations = {...})` for fine-grained operation selection plus `@EntityConfig` string overrides:
+
+* `Country` — read-only reference data. `operations = {FIND_BY_ID, EXISTS_BY_ID}` with custom `tableName = "country_ref"` and `path = "/countries"`. The generated controller exposes only `GET /countries/\{id}` and `GET /countries/\{id}/exists`.
+* `AuditLog` — append-only: `operations = {SAVE, FIND_BY_ID, EXISTS_BY_ID}` with `tableName = "audit_log"` and `path = "/audit-logs"`.
+
+=== AdvancedShowcase.java — Advanced Relationships
+
+`AdvancedShowcase.java` covers the less common relationship options:
+
+* `Project` / `Task` — bidirectional `@OneToMany` with `mappedBy = "project"`, `orphanRemoval = true`, and explicit `cascade = {PERSIST, MERGE}`.
+* `UserProfile` / `User` — explicit `RelationshipType.ONE_TO_ONE` with custom `joinColumn = "user_fk"`.
+* `Student` / `Course` — `@ManyToMany` with `joinTable = true` (direct `@JoinTable` variant, no intermediate link entity).
+
+=== Badge.java — Custom DTO Naming
+
+`Badge.java` pairs the default `SPLIT` DTO topology with `@DtoNaming(requestSuffix = "Command", responseSuffix = "View")`: the generated boundary types are `BadgeCommand` and `BadgeView` instead of `BadgeRequest` and `BadgeResponse`, while the REST surface under `/badges` and the generated test suites are unchanged.
+
+== Customized Example
+
+Location: `example-project/spring/showcase/example-spring-customized/`
+
+This project shares its base entities with the annotation-driven example and adds every customization hook the framework supports on top. It answers the question "what *can* I customize when annotation defaults aren't enough?".
+
+=== Base Entities — Same as Annotation-Driven, Different File Layout
+
+The customized example declares each entity as a **top-level** record (rather than inner types of a `@GenerateApplication` class). This is the shape most real applications take.
+
+* `Company.java` — `@GenerateStack(entity = @EntityConfig(versioned = true, auditable = true, softDelete = true))` with `@ManyToMany` tags (same feature flags as annotation-example).
+* `Label.java` — `@GenerateStack`.
+* `Department.java` — `@GenerateEntity` (Tier 1 entity-only) with a matching set of hand-written Tier 1 interfaces (see below).
+* `Employee.java` — `@GenerateStack(entity = @EntityConfig(versioned = true, auditable = true, softDelete = true))` with `@ValueObject("ContactInfo")` grouping `email` + `phone` and auto-detected `@ManyToOne` to `Department`.
+* `Vehicle.java` — `@GenerateStack` (full CRUD on the parent of a `SINGLE_TABLE` hierarchy).
+* `Car.java` / `Truck.java` — `@GenerateEntity` children of `Vehicle`.
+* `ReadOnlyCountry.java` — `@GenerateStack(operations = {FIND_BY_ID, EXISTS_BY_ID}, entity = @EntityConfig(tableName = "ref_country"))`, demonstrating an operations-subset + custom table name.
+* `Campaign.java` — `@GenerateDto(validationGroups = {Default.class, DraftChecks.class}, createGroups = NewCampaignChecks.class, replaceGroups = RevisionChecks.class)`: the generated create and replace endpoints both enforce the name and budget rules and ignore the `LaunchChecks` landing-page rule; only the create requires a budget above zero, and only the replacement requires a revision note. `CampaignValidationGroupsFT` proves both halves of every rule end to end (see xref:processors:validation.adoc#validation-groups[Validation groups]).
+
+* `Carrier.java` — carries only `@LogisticsCrudApi`, a profile the application declares in its own `profile` package. The profile stands for `@GenerateStack`, `@GenerateDto(mode = SINGLE)`, `@Queryable(filterable = true, count = true)`, `@Secured(readRoles = "USER", writeRoles = "ADMIN")`, `@Observed` and `@GenerateTests`; the generated `CarrierFT` exercising `/api/carriers` proves the profile is resolved like a framework one (see xref:annotation-topology.adoc#_custom_profiles[Custom Profiles]).
+
+=== Customization Hook 1 — Tier 1 Interfaces with Custom Methods (`Department`)
+
+The Department stack is hand-written from Tier 1 annotations, with a custom `findByTitle` / `searchByTitle` method chaining through every layer:
+
+[source,java]
+----
+@GenerateRepository  // on DepartmentRepository
+@GenerateOutputPort  // on DepartmentOutputPort
+@GenerateService     // on DepartmentService
+@GenerateInputAdapter // on DepartmentInputAdapter
+@GenerateController(path = "/departments") // on DepartmentController
+----
+
+Each layer declares an abstract getter for its dependency, which the processor-generated Impl supplies via constructor injection. The custom `searchByTitle` endpoint flows through every hexagonal layer unchanged: Controller → InputAdapter → Service → OutputPort → Repository.
+
+=== Customization Hook 2 — Extension Classes on a Generated Stack (`CompanySearch*`)
+
+Alongside the generated `CompanyRepository` / `CompanyService` / `CompanyController`, the project adds hand-written classes that piggyback on the same `CompanyEntity`:
+
+* `CompanySearchRepository` — extends `CompanyRepository` with a derived-query method `findByName(String)`.
+* `CompanySearchService` — hand-written `@Service` that delegates to the custom repository.
+* `CompanySearchController` — hand-written `@RestController` with `GET /companies/search?name=...`.
+
+=== Customization Hook 3 — Custom JPQL via `@Query` (`CompanyAdvanced*`)
+
+When derived queries are not expressive enough, the `CompanyAdvanced` trio shows the explicit JPQL path:
+
+* `CompanyAdvancedRepository` — extends `CompanyRepository` with `@Query("SELECT c FROM CompanyEntity c WHERE c.status = :status ORDER BY c.name ASC")` and a named parameter.
+* `CompanyAdvancedService`, `CompanyAdvancedController` — wire the query into `GET /companies/advanced/by-status?status=ACTIVE`.
+
+=== Customization Hook 4 — Custom Exception Handler (`CustomExceptionHandler`)
+
+`CustomExceptionHandler` extends the framework's `ControllerExceptionHandler` and adds an `@ExceptionHandler(DuplicateNameException.class)` method that returns an RFC 9457 `ProblemDetail` with HTTP 409 Conflict. The application's `@SpringBootApplication` uses `@Import(CustomExceptionHandler.class)` instead of the default framework handler.
+
+`DuplicateNameException` itself extends the framework's `BaseException` with a stable `DUPLICATE_NAME` code.
+
+=== Customization Hook 5 — Operations Subsets via `@GenerateStack(operations = {...})`
+
+`ReadOnlyCountry.java` demonstrates the operations subset feature: only `FIND_BY_ID` and `EXISTS_BY_ID` are generated, so the controller exposes just the read endpoints.
+
+== Test Coverage
+
+Only the manual example (`example-spring-application`) ships tests. It doubles as the framework's own integration test harness, exercising every framework test-fixture interface (`EntityIdentityTest`, `RepositoryFindByIdTest`, `ServiceSaveTest`, `MvcControllerSaveTest`, `FTSaveTest`, `AbstractPTReadableBenchmark`, etc.) against real JPA, real HTTP, and JMH benchmarks.
+
+[cols="1,3"]
+|===
+| Sourceset | What it tests
+
+| `src/test/java` (unit)
+| _(empty — the framework's own unit tests live in the framework modules themselves)_
+
+| `src/integrationTest/java`
+| `@DataJpaTest` slice tests per entity (`CompanyEntityIT`, `DepartmentEntityIT`, `TagEntityIT`, `CompanyRepositoryIT`, `DepartmentRepositoryIT`, `TagRepositoryIT`, `CompanyServiceIT`, `CompanyControllerIT`, `CompanyExceptionHandlerIT`). Covers identity contract, repository fragments, service orchestration, and controller mapping against a real database.
+
+| `src/functionalTest/java`
+| `CompanyFT` — full Spring Boot context + Testcontainers PostgreSQL via `RestTestClient`. Exercises all framework `FT*Test` fixture interfaces plus `FTExceptionHandlerTest`.
+
+| `src/performanceTest/java`
+| JMH benchmarks (`CompanyAdaptablePT`, `CompanyJacksonPT`, `CompanyReadablePT`, `CompanyWritablePT`) measuring adapter, serializer, and CRUD throughput.
+|===
+
+Run the relevant suites:
+
+[source,bash]
+----
+./gradlew :example-spring-application:test \
+          :example-spring-application:integrationTest \
+          :example-spring-application:functionalTest \
+          :example-spring-application:performanceTest
+
+# Or all at once:
+./gradlew :example-spring-application:allTest
+
+# Aggregated JaCoCo coverage report:
+./gradlew :example-spring-application:allTestCodeCoverageReport
+# Open: build/reports/jacoco/allTestCodeCoverageReport/html/index.html
+----
+
+Coverage target: `~80%` for the manual example's business-logic code paths, aggregated across IT + FT + PT. Pure entity builders, main class, and configuration classes are excluded via the default JaCoCo exclusion rules (`**/**Application.class`, builder internals).

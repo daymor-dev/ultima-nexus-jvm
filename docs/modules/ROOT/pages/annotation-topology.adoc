@@ -1,0 +1,298 @@
+= Annotation Topology
+:description: How Ultima Nexus annotations are organized into tiers and why each annotation exists.
+
+Ultima Nexus annotations are organized into **four tiers** by scope of application. Every annotation is optional beyond the trigger annotation (`@GenerateStack` / `@GenerateEntity` / `@GenerateApplication`). Each annotation is bounded at 7 attributes to keep the API scannable.
+
+== Tier 0: Trigger Annotations (frozen)
+
+These are the entry points. A user who wants code generation adds exactly one of these. They are **frozen** at their current attribute counts -- new knobs go into tier 1/2/3 annotations.
+
+[cols="2,1,3"]
+|===
+| Annotation | Attributes | Purpose
+
+| `@GenerateEntity` | 1 | Generate a JPA entity class only
+| `@GenerateStack` | 3 | Generate the full hexagonal stack for one entity
+| `@GenerateApplication` | 5 | Tier 3 umbrella for multi-entity applications
+|===
+
+== Tier 1: Entity Shape
+
+Placed on the source record. Each answers one question about _what the entity is_.
+
+[cols="2,1,3"]
+|===
+| Annotation | Attributes | Purpose
+
+| `@EntityConfig` | 7 (frozen) | Core entity shape: table, suffix, package, versioned, auditable, softDelete, inheritance
+| `@Relationship` | 8 (grandfathered) | Relationship configuration
+| `@Id` | 5 | ID generation strategy, sequence, strongly-typed wrapper
+| `@Persistence` | 6 | Hibernate tuning: immutable, dynamic SQL, listeners, secondary tables, restore
+| `@Schema` | 6 | DB schema hints: indexes, unique constraints, full-text search
+| `@TenantScoped` | 1 | Multi-tenancy opt-in
+|===
+
+== Tier 2: CRUD Concerns
+
+Placed alongside `@GenerateStack` on the source record. Each answers one question about _how the CRUD surface behaves_. Every annotation in this tier is optional.
+
+[cols="2,1,3"]
+|===
+| Annotation | Attributes | Purpose
+
+| `@Queryable` | 7 | Filtering, pagination, projections, HATEOAS, count
+| `@GenerateDto` | 7 | DTO topology (NONE / SINGLE / SPLIT), user DTO overrides, MapStruct mapper, validation groups
+| `@DtoNaming` | 8 | Suffixes (Request / Response / PatchRequest / Dto / Model) and sub-packages (dto / entity / model) for generated DTO + entity + model-impl classes
+| `@Secured` | 7 | Method security: per-op roles, nested `@PreAuth` SpEL, `fieldAccess`, `CsrfMode`, nested `@Cors`
+| `@OwnedBy` | 3 | Row-level ownership: owner property, `sharedRoles`, `sharedReadable`
+| `@Observed` | 4 | Micrometer observability: metrics, tracing, spans
+| `@Cached` | 5 | Spring Cache: backend, TTL, eviction
+| `@Events` | 4 | Domain events, outbox pattern, async
+| `@ApiMeta` | 6 | OpenAPI, versioning, idempotency, deprecation, exports
+| `@RateLimit` | 5 | Bucket4j rate limiting
+| `@GenerateTests` | 4 | Test class generation (UT, IT, FT, data builders)
+| `@Logged` | 7 | Structured SLF4J logging on generated methods
+| `@PersistOnly` | 0 | Persists the entity and exposes no transport at all
+|===
+
+=== `@PersistOnly` -- a stored entity nothing can reach
+
+`@GenerateStack` applies a REST input adapter when no input is named, and every other input kind is
+also a transport, so without this marker an entity cannot be stored by the framework unless it is
+reachable from somewhere. Not every persisted entity is one a client should reach: credentials,
+refresh-token families, audit rows, outbox records and idempotency keys are all written by the
+application itself and belong to no client.
+
+[source,java]
+----
+@GenerateStack
+@PersistOnly
+public record Account(@Nullable UUID id, @Unique String username, String passwordHash) {}
+----
+
+The entity, its output port, its repository and its service are generated as usual, on whichever
+persistence backend applies. No controller, no client and no frontend are generated, and naming this
+marker alongside an explicit transport is a compile error -- the two statements contradict each other,
+and silently honouring one of them is how an entity meant to be unreachable ends up exposed.
+
+TIP: This is stronger than locking the endpoint down with `@Secured`. A secured endpoint is still an
+endpoint: its generated write path still accepts every field the entity declares, which for a
+credential store means accepting a password hash from a caller. An entity with no transport cannot be
+reached wrongly because it cannot be reached at all.
+
+== Tier 3: Field Level
+
+Placed on individual record components.
+
+[cols="2,1,3"]
+|===
+| Annotation | Attributes | Purpose
+
+| `@ValueObject` | 5 (existing) | Inline `@Embeddable` grouping
+| `@Filter` | 5 | Per-field filter operator override (operators, alias, traversable, inverseRegister, inverseTraversable)
+| `@RestrictedField` | 4 | Field-level authorization and masking
+| `@JsonColumn` | 1 | JSON column opt-in
+| `@BusinessKey` | 1 | Natural business key (`@NaturalId`)
+| `@CompositeKey` | 1 | Composite primary key component (`@EmbeddedId`)
+| `@Indexed` | 3 | Type-safe DB index (single or grouped)
+| `@Unique` | 2 | Type-safe unique constraint (single or grouped)
+| `@Check` | 3 | SQL CHECK constraint (column or table, repeatable)
+| `@Masked` | 2 | PII masking in toString and logs
+| `@DtoField` | 6 | Per-field DTO membership (only / exclude / readOnly / writeOnly / rename / in)
+|===
+
+== Capabilities The Reactive Stack Rejects
+
+Four Tier 2 and Tier 3 concerns have only a blocking implementation. Declaring one on a reactive
+entity — `@ExposeReactiveRest` with `@PersistR2dbc` — is a compile error rather than a silent no-op,
+because each would otherwise read as honoured while nothing enforced it:
+
+[cols="1,3"]
+|===
+| Annotation | Why it cannot apply reactively
+
+| `@Cached`
+| Spring's cache abstraction stores whatever a method returns, and a reactive service returns a
+publisher — an unsubscribed recipe, not the value. Caching one replays the recipe, so every "hit"
+re-runs the query it was meant to avoid. The service tier is refused; the HTTP `Cache-Control` half
+needs no stored value and is supported with `@Cached(service = CacheTier.OFF)`, see
+xref:processors:cache.adoc#reactive[`@Cached` on the reactive stack].
+
+| `@Observed`
+| The observation is opened and closed around the method's return, which on a reactive service
+happens before any work runs — the recorded timing would measure assembly rather than execution.
+
+| `@Secured(fieldAccess = true)`
+| Per-field authorization is registered against the entity's generated DTO, and the reactive REST
+adapter serializes the entity itself, so the lookup never matches. Every restricted field would be
+disclosed in full to every caller.
+
+| `@BusinessKey`
+| The unique constraint it implies *is* emitted on every backend, but the `findByXxx` lookup it also
+promises is generated only by the blocking stack. Declare `@Unique` on the field instead and query it
+with a filter.
+|===
+
+Each of these is a correctness or security failure that looks like success, which is why the
+processor names it while you are still looking at the annotation. The error message states what to
+do instead: remove the annotation, or move the entity to a blocking stack (`@ExposeRest` with a
+blocking `@Persist*` adapter), where it is enforced.
+
+Entity-wide `@Secured` roles — `readRoles`, `writeRoles`, `deleteRoles`, `preAuthorize` — apply to
+both stacks and need no change; only the per-field opt-in is refused. A reactive request's
+authenticated principal is resolved for the framework's own consumers too, so principal-stamped
+logging and authorization checks behave as they do on the blocking stack.
+
+== Predefined Profiles
+
+The framework ships three opinionated meta-annotation profiles so beginners never need to learn the individual annotations.
+
+[cols="2,3,2"]
+|===
+| Profile | Composes | For
+
+| `@CrudApi`
+| `@GenerateStack` + `@Queryable(filterable, count)`
+| Full CRUD + filtering + counting -- the one-liner
+
+| `@SecuredCrudApi`
+| `@CrudApi` + `@Secured` + `@Observed`
+| Same + security + observability
+
+| `@ReadOnlyApi`
+| `@GenerateStack(read-only ops)` + `@Persistence(immutable)` + `@Cached` + `@Queryable(filterable)`
+| Reference data (Country, Currency, Status)
+|===
+
+A profile is read from its compiled annotation class in the framework's jar: every annotation a profile carries is `CLASS`-retained and may target an annotation type, so it survives into the profile's class file. `@SecuredCrudApi` shows the nesting — it carries `@CrudApi`, which carries the stack trigger — and a `@Secured` written beside it replaces the profile's authentication-only rule:
+
+[source,java]
+----
+@SecuredCrudApi
+@Secured(readRoles = "USER", writeRoles = "ADMIN")
+public record Ledger(@Nullable UUID id, String name) {}
+----
+
+Each profile declares a `path` member of its own, because the `@GenerateStack` it carries is fixed in the profile's declaration. It maps the entity's REST endpoints under that path instead of the one derived from the record's name; a `path` written on a `@GenerateStack` placed directly on the record takes precedence:
+
+[source,java]
+----
+@CrudApi(path = "/catalogue")   // served under /api/catalogue, not /api/products
+public record Product(@Nullable UUID id, String name) {}
+----
+
+The generated tests read the path the same way, so they call the endpoints where the application serves them.
+
+=== Progressive Disclosure
+
+[source]
+----
+Tier 0: @CrudApi                                      (beginner)
+Tier 1: @SecuredCrudApi / @ReadOnlyApi                 (team)
+Tier 2: @CrudApi + @Cached(backend="REDIS", ttl="30m") (customize)
+Tier 3: @GenerateStack + individual annotations          (full control)
+----
+
+=== Custom Profiles
+
+An application declares its own profile the same way the framework does: an annotation, in the application's own package, meta-annotated with the framework annotations it stands for. A type carrying it generates exactly what it would with those annotations written directly on it:
+
+[source,java]
+----
+package com.acme.catalog.profile;
+
+@GenerateStack
+@Queryable(filterable = true, count = true)
+@Secured(readRoles = "CLERK", writeRoles = "CLERK")
+@Retention(RetentionPolicy.CLASS)
+@Target(ElementType.TYPE)
+public @interface TeamCrudApi {}
+----
+
+[source,java]
+----
+@TeamCrudApi
+public record Company(@Nullable UUID id, String name) {}
+----
+
+A custom profile may carry a framework profile (`@CrudApi`), or another custom profile, and those compose transitively. Each annotation is visited once, so profiles that reference each other do not loop. The walk skips the language's own annotations (`java.*`, `javax.*`, `jdk.*`, `kotlin.*`), which describe annotations rather than compose them. Kotlin sources work the same way with an `annotation class`.
+
+==== Retention: declare a profile `CLASS` or `RUNTIME`
+
+A profile used in the module that declares it is read from source, so everything it carries is visible. A profile used from another module is read from its class file, and only annotations retained in class files survive there:
+
+* **Declare every custom profile with `@Retention(RetentionPolicy.CLASS)` or `RUNTIME`** — the default for a Java `@interface` with no `@Retention` and for a Kotlin `annotation class`. A custom profile that carries framework annotations and is declared `@Retention(SOURCE)` is rejected with a compile error, because a profile composing it — or a type using it from another module — would silently lose what it carries.
+* **Every framework annotation is retained in class files**, so what a profile carries reaches the types using it whichever module declares the profile. The framework annotations are `CLASS`-retained rather than `RUNTIME`-retained: the code generators read them at compile time, and nothing reads them by reflection at runtime.
+
+==== What a profile can carry
+
+A profile stands for the type-level annotations it carries, and the generators read every one of them as if it were written on the type — a directly written annotation still wins over the same annotation carried by a profile, and a profile wins over the profiles it composes. That covers:
+
+* the generation triggers (`@GenerateStack`, `@GenerateEntity`) and the framework profiles (`@CrudApi`, `@SecuredCrudApi`, `@ReadOnlyApi`);
+* the transports (`@ExposeRest`, `@ExposeReactiveRest`, `@ExposeMessaging`, `@ExposeReactiveMessaging`, `@ExposeCli`, `@ExposeStream`, `@ExposeGraphQl`, `@ExposeGrpc`) and the persistence and outbound adapters (`@PersistJpa`, `@PersistJooq`, `@PersistJdbc`, `@PersistR2dbc`, `@CallHttp`, `@CallHttpReactive`, `@CallAi`, `@SendNotification`) — so a profile can select a stack, not only configure one;
+* the client and frontend declarations (`@GenerateClient`, `@GenerateFrontend`, `@ListView`, `@DetailView`, `@Wizard`);
+* the type-level configuration annotations — security, caching, querying, observability, logging, persistence policy, table checks (`@Check`), value objects (`@ValueObject`), entity configuration such as soft delete — and every other annotation the generators read from the entity type.
+
+[source,java]
+----
+@GenerateStack
+@ExposeMessaging(destination = "catalog")
+@PersistR2dbc
+@Retention(RetentionPolicy.CLASS)
+@Target(ElementType.TYPE)
+public @interface EventDrivenCatalog {}
+----
+
+A profile does not carry:
+
+* **field-level annotations** (`@Masked`, `@Indexed`, `@Unique`, `@DtoField`, …): a profile is written on a type, so what applies to one field is written on that field;
+* **the application-level declarations** `@GenerateGateway`, `@Saga` and `@GeneratePage`: each declares one application artefact of its own rather than configuring an entity, so it is written directly on the class it declares.
+
+==== Sharing a profile between modules
+
+A profile shared by several modules lives in a library module of its own. That module compiles against the framework's annotation module, and so does every module using the profile: javac reads the framework annotations again from the profile's class file, and a build treating warnings as errors fails with `Cannot find annotation method` when the annotation module is missing from that compilation. Neither module needs the annotations at runtime, so the library exposes the annotation module through `compileOnlyApi`, which reaches its consumers' compile classpath and no runtime classpath:
+
+[source,kotlin,subs="attributes+"]
+----
+// profiles/build.gradle.kts — declares @TeamCrudApi
+plugins { `java-library` }
+
+dependencies {
+    compileOnlyApi("dev.daymor.ultimanexus.jvm:annotation-jvm:{release-version}")
+}
+----
+
+[source,kotlin,subs="attributes+"]
+----
+// catalog/build.gradle.kts — uses @TeamCrudApi on its records
+dependencies {
+    implementation(project(":profiles"))
+    annotationProcessor("dev.daymor.ultimanexus.jvm:processor-java-spring-hibernate:{release-version}")
+}
+----
+
+The processor runs in the module whose records use the profile, never in the module declaring it. The Gradle plugins wire this for you: `bundle.ultima-nexus-jvm-library` adds the annotation module through `compileOnlyApi`, and `bundle.ultima-nexus-jvm-application` adds it through `compileOnly` on every source set, test suites included, since each of them compiles against the annotated main classes.
+
+Profiles are read recursively with cycle detection. Direct placement overrides profile defaults.
+
+A profile makes a type a generated entity everywhere a directly-annotated one would be — including where the type is *referenced* rather than declared. A field typed by a `@CrudApi` record is the same relationship it would be under `@GenerateStack`, and resolves to a foreign key rather than an inlined embeddable:
+
+[source,java]
+----
+@CrudApi
+public record Product(@Nullable UUID id, String name, @Nullable Region region) {}
+
+@ReadOnlyApi
+public record Region(@Nullable UUID id, String name) {}
+----
+
+== Contributor Decision Tree
+
+When adding a new feature, ask:
+
+. **Does it change runtime behavior** (batch size, cache TTL, CORS origins)? -> `application.properties` via `ultima-nexus.*`
+. **Does it change what is generated** (new field, new endpoint, new annotation on entity)? -> Annotation attribute
+. **Does the target annotation have < 7 attributes?** -> Add the attribute there
+. **Does it have 7 already?** -> Create a new annotation in the appropriate tier
+. **Is it entity-shape or CRUD-surface?** -> Tier 1 or Tier 2 respectively
+. **Is it per-field?** -> Tier 3

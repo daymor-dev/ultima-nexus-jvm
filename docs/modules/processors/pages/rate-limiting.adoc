@@ -1,0 +1,406 @@
+= Rate Limiting (`@RateLimit`)
+:description: A single @RateLimit annotation on a CRUD entity turns on token-bucket rate limiting for its generated controller, backed by Bucket4j. Exhausted clients receive 429 Too Many Requests with Retry-After, the IETF RateLimit-* headers, and an RFC 9457 problem body. Single-instance deployments use an in-memory Caffeine backend; clustered deployments share state through Redis.
+:toc:
+:toclevels: 3
+
+Protecting an API from abusive or runaway clients is a 2026 baseline. The framework wires the industry-standard https://github.com/bucket4j/bucket4j[Bucket4j] token-bucket algorithm behind one annotation: place `@RateLimit` on a `@GenerateStack` entity and its generated controller is throttled per client, with a correct, draft-aligned wire contract — no hand-written interceptor, filter, or bucket bookkeeping.
+
+== Quick start
+
+[source,java]
+----
+@GenerateStack
+@RateLimit("100/minute")
+public record Company(@Nullable UUID id, String name) {}
+----
+
+Add the rate-limit starter that matches the application's web stack:
+
+[source,kotlin]
+----
+// Servlet application (@ExposeRest, Spring MVC)
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-api-rate-limit:<version>")
+
+// Reactive application (@ExposeReactiveRest, Spring WebFlux)
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-api-rate-limit-reactive:<version>")
+----
+
+Each starter brings only its own web stack, so a WebFlux application never gets Spring MVC or the Servlet
+API on its classpath — which would make Spring Boot start it as a servlet application.
+
+Every endpoint on the generated `CompanyController` now allows 100 requests per minute per client (by default, the authenticated principal). The 101st request within the window is rejected with `429 Too Many Requests`.
+
+== The annotation
+
+`@RateLimit` is a source-level marker the code generator reads; it is legal on a `@GenerateStack` entity (class-level — the whole controller shares one policy) and on a hand-written controller method (method-level — that one endpoint, overriding any class-level policy).
+
+[cols="1m,1,3",options="header"]
+|===
+| Attribute | Default | Meaning
+
+| value
+| (empty)
+| The steady-rate limit as `"<count>/<window>"`, where `<window>` is `second`, `minute`, `hour`, or `day` (e.g. `"100/minute"`). An empty value disables the limit.
+
+| keyBy
+| `USER`
+| The strategy identifying the client a bucket belongs to: `USER`, `API_KEY`, `IP`, or `TENANT`.
+
+| tier
+| `{}`
+| Per-tier overrides of `value`, as `"<tier>=<count>/<window>"` pairs (e.g. `"free=100/minute"`, `"pro=10000/minute"`). The client's tier is read from the `X-RateLimit-Tier` request header.
+
+| burst
+| `0`
+| Extra tokens above the steady `value` capacity a client may spend in a single burst before the steady refill rate throttles them.
+
+| onExceed
+| `REJECT`
+| `REJECT` responds immediately with `429`. `THROTTLE` holds the request until a token refills, then serves it — within a configurable maximum wait; see <<throttle>>.
+|===
+
+The 5-attribute surface stays under the framework's annotation cap; backend selection, header names, trusted proxies and route limits are runtime properties (below), not annotation attributes.
+
+== Client identification (`keyBy`)
+
+Each client gets its own bucket; the `keyBy` strategy decides what "client" means. The default resolver covers four strategies, all falling back to the caller's IP when their identifying value is absent — so a missing principal or header never silently disables the limit:
+
+[cols="1m,3",options="header"]
+|===
+| Strategy | Bucket key
+
+| USER
+| The authenticated principal's name; the client IP for anonymous requests.
+
+| API_KEY
+| The `X-API-Key` request header; the client IP when absent.
+
+| IP
+| The caller's IP, decided by the trusted-proxy rule below: the socket remote address, unless that address is a configured trusted proxy.
+
+| TENANT
+| The `X-Tenant-ID` request header; the client IP when absent.
+|===
+
+Applications can plug in any other strategy by registering their own `@Bean RateLimitKeyResolver`; the framework default backs off via `@ConditionalOnMissingBean`.
+
+=== The caller's address and trusted proxies
+
+`X-Forwarded-For` is written by whoever sends the request. A hosting proxy appends to it rather than
+overwriting it, so its leftmost value is whatever the caller chose — reading it would let one caller
+present a fresh address on every attempt and escape every per-address limit.
+
+The framework therefore lets the socket peer decide first:
+
+* With no trusted proxy configured (the default), `X-Forwarded-For` is ignored entirely and the socket
+  address is the caller's address. This is the only safe choice for a directly exposed server.
+* When the peer is a configured trusted proxy, the address taken is the *rightmost* hop of
+  `X-Forwarded-For` that is not itself a trusted proxy — the last one a trusted party wrote, and the
+  first one a caller cannot forge, since anything it prepends sits to the left. When every hop is
+  trusted, the peer is used.
+
+[source,properties]
+----
+# Behind a reverse proxy at 10.0.0.1: believe X-Forwarded-For from that address only.
+ultima-nexus.rate-limit.trusted-proxies = 10.0.0.1
+----
+
+Trusted proxies are listed by IP address; both IPv4 and IPv6 literals are accepted and compared in
+canonical form (`::1` and `0:0:0:0:0:0:0:1` are the same proxy). A host name fails startup, because
+resolving it would put a DNS lookup on every request and make a trust decision depend on a resolver.
+The same rule applies to the `IP` strategy, to every fallback to the client IP, and to the route
+limits below, on both web stacks.
+
+NOTE: When the server itself already resolves forwarding — `server.forward-headers-strategy=native`
+behind a proxy the server trusts — the socket address the framework sees is the resolved client;
+leave `trusted-proxies` empty in that case rather than trusting the same proxy twice.
+
+== Tiered limits
+
+A `tier` entry overrides `value` for clients whose `X-RateLimit-Tier` header matches:
+
+[source,java]
+----
+@GenerateStack
+@RateLimit(value = "100/minute", tier = {"free=100/minute", "pro=10000/minute"})
+public record Report(@Nullable UUID id, String title) {}
+----
+
+A request sending `X-RateLimit-Tier: pro` is governed by `10000/minute`; one sending `free` (or no tier header) uses the base `100/minute`.
+
+== The rejection response
+
+When a client exhausts its bucket the request is rejected with the full 2026 wire contract:
+
+* status `429 Too Many Requests`;
+* a `Retry-After` header (whole seconds until a token is available);
+* the IETF draft `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` observability headers — also added to *successful* responses so well-behaved clients can self-pace;
+* an `application/problem+json` (RFC 9457) body:
+
+[source,json]
+----
+{
+  "type": "about:blank",
+  "title": "Too Many Requests",
+  "status": 429,
+  "detail": "Rate limit exceeded. Retry after the indicated number of seconds.",
+  "retryAfter": 12
+}
+----
+
+[[throttle]]
+== Throttling instead of rejecting
+
+`onExceed = "THROTTLE"` turns an exhausted bucket into a short wait: the request is held until the next
+token refills, then proceeds as if it had arrived in time. It suits callers that would simply retry —
+a batch client, a sync job, a burst of UI requests — where a `429` only moves the wait to the client.
+
+[source,java]
+----
+@GenerateStack
+@RateLimit(value = "10/second", keyBy = "USER", onExceed = "THROTTLE")
+public record Report(@Nullable UUID id, String title) {}
+----
+
+The wait is bounded. `ultima-nexus.rate-limit.throttle.max-wait` (five seconds by default) caps how long
+any throttled request may be held; a request whose token refills later than that is refused with the
+same `429` response a `REJECT` policy writes. The cap is one deployment-wide setting rather than a
+per-endpoint attribute because what it protects is shared: every held request occupies request
+capacity, and the cap is what keeps a flood of throttled callers from occupying all of it. `PT0S` makes
+every throttled policy refuse at once.
+
+A request that waited is answered normally, with `RateLimit-Remaining: 0` — it spent the token that
+refilled.
+
+How each stack waits:
+
+* *Servlet* — the request thread reserves the next token with Bucket4j's blocking API and parks until it
+  refills. Concurrent waiters are served in arrival order, and a reservation that would end past the cap
+  is declined at once without spending anything. Parking is cheap on virtual threads
+  (`spring.threads.virtual.enabled=true`); on a platform thread pool the cap bounds how many threads a
+  burst can hold.
+* *Reactive* — the exchange is delayed by the refill the bucket reported and spends again, never parking
+  an event-loop thread. Each retry spends its wait out of the same budget, so the delay never exceeds the
+  cap.
+
+Route limits throttle the same way — `ultima-nexus.rate-limit.routes.<name>.on-exceed = throttle`. The
+federated broker's built-in route always rejects: its routes serve callers nobody has authenticated yet,
+and holding them would let an anonymous flood occupy the waiting capacity. An application that wants
+otherwise declares its own `federated-broker` route in properties, which replaces the built-in one.
+
+== Both web stacks
+
+The limit is enforced on the servlet stack and on the reactive stack, and a caller cannot tell which
+one refused it: the status, the `Retry-After`, the IETF `RateLimit-*` headers and the RFC 9457 body
+are produced from one shared definition.
+
+The generated controller carries the same class-level `@RateLimited` marker on both stacks: an entity's
+`@RateLimit` is copied onto the generated `@RestController` whether it is exposed with `@ExposeRest` or
+`@ExposeReactiveRest`, and the generated functional test exhausts and asserts the limit on either.
+
+The two stacks differ in exactly one place, because they have to:
+
+[cols="1,3"]
+|===
+| Stack | How the policy is enforced
+
+| Servlet (`@ExposeRest`)
+| A `HandlerInterceptor`, which consumes a token before the handler runs.
+
+| Reactive (`@ExposeReactiveRest`)
+| A `WebFilter`, because WebFlux runs no interceptor chain. It resolves the request's handler through
+the registered `HandlerMapping` beans, so a method-level or class-level `@RateLimited` is found the
+same way.
+|===
+
+Each stack has its own starter, and each stack's auto-configuration is also conditional on the web
+type, so an application gets the enforcement that matches it and nothing else. The split matters: Spring
+Boot deduces a servlet application whenever Spring MVC is on the classpath, so a reactive application
+that pulled in the servlet modules would silently start as a servlet one. The reactive starter brings no
+Spring MVC or Servlet API type.
+
+[cols="1,2,2",options="header"]
+|===
+| Module | Stack | Contents
+
+| `spring-web-rate-limit`
+| Both
+| The `@RateLimited` marker, `RateLimitPolicy`, `RateLimitWindow`, `RateLimitThrottle`, the
+`BucketProvider` SPI, `RouteRateLimit` / `RouteRateLimits`, `ClientAddresses`, the verdict headers and
+the problem body — package `dev.daymor.ultimanexus.jvm.infrastructure.spring.web.ratelimit`.
+
+| `configuration-spring-rate-limit`
+| Both
+| `RateLimitCoreAutoConfig`: binds `ultima-nexus.rate-limit.*` and registers the bucket backend, the
+trusted-proxy rule, the route limits and the throttle cap.
+
+| `spring-web-mvc-rate-limit` +
+`configuration-spring-mvc-rate-limit`
+| Servlet
+| The `HandlerInterceptor`, the servlet key resolver, the problem writer and the route filter, registered
+only in a servlet web application.
+
+| `spring-webflux-rate-limit` +
+`configuration-spring-webflux-rate-limit`
+| Reactive
+| The `WebFilter`, the reactive key resolver and the route `WebFilter`, registered only in a reactive web
+application.
+|===
+
+The bucket backend is declared once, by the stack-neutral auto-configuration both stacks order after,
+rather than by each stack — a single limit is never counted by two independent sets of buckets.
+
+The client key is the one genuinely stack-specific seam. On the reactive stack it is resolved through
+`ReactiveRateLimitKeyResolver`, whose `resolve` answers a `Mono<String>`: the most useful key is the
+authenticated principal, and on WebFlux the principal lives in the Reactor context rather than in a
+thread local, so a blocking signature would have forced every implementation that wants the user to
+either block an event-loop thread or give up and key on the address.
+
+[source,java]
+----
+@Bean
+ReactiveRateLimitKeyResolver tenantKeyResolver() {
+
+    return (exchange, keyBy) -> Mono.just(exchange.getRequest().getHeaders().getFirst("X-Tenant-Id"));
+}
+----
+
+== Limiting routes by path
+
+`@RateLimit` is enforced once a request has been mapped to a handler. Routes answered by filters —
+Spring Security's sign-in, the federated broker, anything served inside the security chain — never
+reach a handler, so a handler-level limit cannot count them. A *route limit* applies by request path
+instead, is checked ahead of Spring Security's filter chain, and counts per client address under the
+trusted-proxy rule above.
+
+Declare routes in properties:
+
+[source,properties]
+----
+ultima-nexus.rate-limit.routes.auth.paths = /api/auth/**
+ultima-nexus.rate-limit.routes.auth.limit = 20/minute
+ultima-nexus.rate-limit.routes.auth.burst = 5
+ultima-nexus.rate-limit.routes.auth.on-exceed = reject
+----
+
+or contribute them as beans — which is how a framework module ships a limit on routes it owns:
+
+[source,java]
+----
+@Bean
+RouteRateLimit signInRateLimit() {
+
+    final RateLimitPolicy twentyPerMinute
+        = new RateLimitPolicy(20, 20, RateLimitWindow.MINUTE, RateLimitPolicy.ExceedAction.REJECT);
+
+    return new RouteRateLimit("sign-in", List.of("/api/auth/**"), twentyPerMinute);
+}
+----
+
+* `paths` are Spring `PathPattern` expressions, relative to the context path; a route may list several.
+* `limit` uses the same `<count>/<window>` format as `@RateLimit`; an expression that does not parse
+  fails startup with a message naming the property.
+* Routes are checked in order — properties first, in declaration order, then contributed beans — and
+  the first match wins.
+* A route declared in properties under the name of a contributed bean *replaces* that bean, so an
+  application retunes a framework-contributed limit (the federated broker's `federated-broker` route,
+  for example) without code. Two contributed beans under one name fail startup.
+* Each route counts in buckets of its own, keyed by route name and client address — exhausting a route
+  never refuses an unrelated endpoint, and a refusal carries the same `429` response described above.
+
+On the servlet stack the limit is a servlet filter registered just ahead of Spring Security's filter
+chain (and behind the framework's CORS filter, so a preflight never spends a token); on the reactive
+stack it is a `WebFilter` ordered ahead of Spring Security's `WebFilterChainProxy`. Each is registered
+by its stack's starter.
+
+== Backends
+
+The bucket state lives behind the `BucketProvider` SPI; the backend is selected by a property.
+
+[cols="1m,3",options="header"]
+|===
+| `ultima-nexus.rate-limit.backend` | Backend
+
+| in-memory (default)
+| A Bucket4j Caffeine cache — correct for a single application instance. Idle buckets are evicted automatically, and the cache never holds more than `buckets.max-count` buckets: bucket keys carry a caller-influenced address, so an unbounded cache would let a flood of distinct addresses decide how much memory the limiter costs.
+
+| redis
+| A Bucket4j compare-and-swap proxy manager over a Lettuce connection — bucket state is shared across every instance, the correct choice for a clustered deployment where a per-instance cache would let a client exceed the global limit by spreading requests across instances.
+|===
+
+To use the Redis backend, add the Bucket4j Lettuce module and a Lettuce client to the classpath and set the property:
+
+[source,properties]
+----
+ultima-nexus.rate-limit.backend = redis
+----
+
+[source,kotlin]
+----
+implementation("com.bucket4j:bucket4j_jdk17-lettuce:<version>")
+----
+
+Applications can also register their own `@Bean BucketProvider` to plug in any other Bucket4j distributed backend (Hazelcast, Ignite, …); the framework defaults back off via `@ConditionalOnMissingBean`.
+
+== Runtime properties
+
+[cols="2m,1m,3",options="header"]
+|===
+| Property | Default | Meaning
+
+| ultima-nexus.rate-limit.enabled
+| true
+| Disable the whole sub-system without removing the dependency.
+
+| ultima-nexus.rate-limit.backend
+| in-memory
+| `in-memory` (Caffeine) or `redis`.
+
+| ultima-nexus.rate-limit.buckets.max-idle
+| PT1H
+| How long an idle client's bucket is kept before eviction.
+
+| ultima-nexus.rate-limit.buckets.max-count
+| 100000
+| The most buckets the in-memory backend holds at once; beyond it, those least likely to be used again are evicted.
+
+| ultima-nexus.rate-limit.throttle.max-wait
+| PT5S
+| The longest a request under a `THROTTLE` policy waits for its token; past it, the request is refused with `429`.
+
+| ultima-nexus.rate-limit.headers.api-key
+| X-API-Key
+| The header the `API_KEY` key strategy reads.
+
+| ultima-nexus.rate-limit.headers.tenant
+| X-Tenant-ID
+| The header the `TENANT` key strategy reads.
+
+| ultima-nexus.rate-limit.trusted-proxies
+| (empty)
+| The IP addresses of the proxies whose `X-Forwarded-For` is believed. Empty means the header is never read.
+
+| ultima-nexus.rate-limit.routes.<name>.paths
+| —
+| The path patterns route `<name>` limits.
+
+| ultima-nexus.rate-limit.routes.<name>.limit
+| —
+| The route's rate, as `<count>/<window>`.
+
+| ultima-nexus.rate-limit.routes.<name>.burst
+| 0
+| Extra requests above the rate a client may make at once on the route.
+
+| ultima-nexus.rate-limit.routes.<name>.on-exceed
+| reject
+| `reject` refuses an exhausted client at once; `throttle` holds its request until a token refills, within `throttle.max-wait`.
+|===
+
+== Native image
+
+The runtime-retained `@RateLimited` marker the generator stamps is read reflectively at request time. The framework registers the reflection metadata through `RateLimitRuntimeHintsRegistrar` (wired via `META-INF/spring/aot.factories`), so rate limiting works unchanged in a GraalVM native image — see xref:ROOT:native-image.adoc[Native Image].
+
+== Generated tests
+
+When a `@RateLimit` entity also carries `@GenerateTests`, the generated functional test implements `FTRateLimitTest`: it drives requests until the bucket is exhausted and asserts the `429` rejection, the `Retry-After` and `RateLimit-*` headers, and the RFC 9457 body — proving the wire contract end-to-end with no hand-written test. A `THROTTLE` entity gets `FTRateLimitThrottleTest` instead: it sends more requests than the `probe` tier's bucket holds and asserts every one is served while the bucket reports itself empty along the way — so the requests past it were held, not refused. That tier must refill well within `throttle.max-wait`. See xref:test-generation.adoc[Test Generation].

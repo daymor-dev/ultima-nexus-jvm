@@ -1,0 +1,3 @@
+org.springframework.boot.EnvironmentPostProcessor=\
+dev.daymor.ultimanexus.jvm.configuration.spring.jpa.runtime.JpaRuntimeDefaultsPostProcessor,\
+dev.daymor.ultimanexus.jvm.configuration.spring.jpa.runtime.PersistenceRuntimeWrapperPostProcessor

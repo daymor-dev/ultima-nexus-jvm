@@ -1,0 +1,50 @@
+/*
+ * Copyright (C) 2025 daymor.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package dev.daymor.ultimanexus.jvm.configuration.spring.discovery;
+
+import java.util.List;
+import java.util.Map;
+
+import org.jspecify.annotations.Nullable;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+/**
+ * The static service instances of an application under the {@code ultima-nexus.discovery} prefix.
+ *
+ * <p>
+ * DiscoveryInstancesPostProcessor translates the key into the Spring-native setting named on the matching component.
+ * The
+ * native key keeps working and wins where an application sets both. A key left unset contributes nothing.
+ * </p>
+ *
+ * {@snippet lang=properties :
+ * # application.properties
+ * ultima-nexus.discovery.instances.billing = http://localhost:9201
+ * ultima-nexus.discovery.instances.logistics = http://localhost:9202,http://localhost:9203
+ * }
+ *
+ * @param  instances the base URIs of each service, keyed by service name; each URI translates into
+ *                   {@code spring.cloud.discovery.client.simple.instances.<service>[n].uri}.
+ * @author           Malcolm Rozé
+ * @since            0.9.0
+ */
+@ConfigurationProperties(prefix = DiscoveryInstancesProperties.PREFIX)
+public record DiscoveryInstancesProperties(@Nullable Map<String, List<String>> instances) {
+
+    /** The configuration-property prefix. */
+    public static final String PREFIX = "ultima-nexus.discovery";
+}

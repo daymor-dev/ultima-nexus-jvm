@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::pageContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Saga executions</h1>
+</th:block>
+<th:block th:fragment="pageContent">
+    <p class="un-saga-attention" id="un-saga-attention"
+       th:text="${unSagasNeedingAttention} + ' execution(s) need attention'">0 execution(s) need attention</p>
+    <table class="un-saga-status" id="un-saga-status">
+        <thead>
+        <tr>
+            <th th:text="#{ultima-nexus.ui.saga}">Saga</th>
+            <th th:text="#{ultima-nexus.ui.status}">Status</th>
+            <th th:text="#{ultima-nexus.ui.consistency}">Consistency</th>
+            <th th:text="#{ultima-nexus.ui.failed.step}">Failed step</th>
+            <th th:text="#{ultima-nexus.ui.steps}">Steps</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="entry : ${unSagaExecutions}">
+            <td th:text="${entry.sagaName()}">saga</td>
+            <td th:text="${entry.status()}">COMPLETED</td>
+            <td th:text="${entry.consistent()} ? 'Consistent' : 'Needs attention'">Consistent</td>
+            <td th:text="${entry.failedStep()}"></td>
+            <td th:text="${#strings.listJoin(entry.steps().![name() + ':' + status()], ', ')}">step</td>
+        </tr>
+        </tbody>
+    </table>
+</th:block>
+</body>
+</html>

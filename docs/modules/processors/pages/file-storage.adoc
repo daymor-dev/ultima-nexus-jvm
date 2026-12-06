@@ -1,0 +1,919 @@
+= File Attachments (`@StoreFile`)
+:description: @StoreFile generates attachment endpoints under an entity's resource — upload a multipart file, list what is attached, stream one back, and delete it — persisting only the metadata row while the bytes cross a vendor-neutral FileStoragePort to the local filesystem, an S3-compatible store, or any backend the deployment wires. Server-computed attachments add content checks before storing, files derived by the server, and reads addressed without a file id.
+:toc:
+:toclevels: 3
+
+`@StoreFile` gives an entity file attachments. Annotate the entity and the framework generates a file sub-resource controller, a file-metadata entity, and its repository — three REST endpoints under the entity's own resource that upload, download, and delete attachments. The bytes never touch the entity's own table: they cross a vendor-neutral `FileStoragePort` to whichever storage backend the deployment wires, while only a small metadata row (id, owner id, storage key, filename, content type, size) is persisted.
+
+== When to use it
+
+Use `@StoreFile` when a resource owns binary attachments — an invoice's scanned PDF, a profile's avatar, a dossier's supporting documents. The storage backend is a deployment choice, not an annotation choice: the same annotated entity writes to the local filesystem in development and an S3-compatible object store in production, selected by configuration.
+
+[source,java]
+----
+@GenerateStack
+@StoreFile
+public record Dossier(@Nullable UUID id, @NotBlank String reference) {}
+----
+
+Generating `Dossier` now emits, alongside the full CRUD stack, a `DossierFileSubResourceController` exposing the four attachment endpoints below.
+
+== What is generated
+
+The generated controller is mounted under the entity's resource at `/\{id}/files`:
+
+[cols="1m,1,3",options="header"]
+|===
+| Endpoint | HTTP | Behaviour
+
+| /\{id}/files
+| POST
+| Uploads a `multipart/form-data` `file` part. The bytes stream to the `FileStoragePort`; a metadata row is persisted. Returns `201 Created` with the new file's id.
+
+| /\{id}/files
+| GET
+| Lists what is already attached, as `StoredFile` rows carrying each attachment's `id`, `filename`, `contentType` and `size`. This is how a caller learns the file ids the other operations take. Metadata only — no content is transferred — and an empty list for a record with no attachments, never a `404` (for an entity declaring `@OwnedBy`, a record the caller cannot read answers `404`, see <<owned-files>>). Ordered by filename, so a listing is stable between calls.
+
+| /files/by-owners?ownerIds=a&ownerIds=b
+| GET
+| Lists the attachments of many owners in one request, so a list of records resolves its file ids without one request per row. The rows are those of each owner's own listing (the current upload of a single-file attachment, the checksum of a deduplicating one), each labelled with its owner in `ownerId`. An owner with no files contributes no row, a repeated id is listed once, and more than 500 owners answer `400`. A named attachment serves it at `/<name>/by-owners`. Beside the collection rather than under an owner id, so it never competes with `/\{id}/files`.
+
+| /\{id}/files/\{fileId}
+| GET
+| Streams the file back with its original filename and stored content type, rendered in place or downloaded per <<_download_disposition>>. Honours a `Range` header, answering `206 Partial Content` for a ranged request. `404` when the file does not belong to the owner.
+
+| /\{id}/files/\{fileId}
+| DELETE
+| Removes the stored object and its metadata row. Returns `204 No Content`.
+|===
+
+The file id is always a `UUID`; the owner id path variable is the entity's own id type.
+
+== Range requests
+
+Every download endpoint supports byte ranges (RFC 9110), so a client can seek into a large
+attachment instead of fetching it whole. A media player scrubbing to the middle of a recording, or
+a download resuming after a dropped connection, both depend on this.
+
+A whole-object response advertises the capability with `Accept-Ranges: bytes`. When the request
+carries a `Range` header the endpoint answers `206 Partial Content` with a `Content-Range` naming
+the bytes sent and the object's full length:
+
+[source,http]
+----
+GET /api/tracks/{id}/files/{fileId}
+Range: bytes=1048576-2097151
+
+206 Partial Content
+Accept-Ranges: bytes
+Content-Range: bytes 1048576-2097151/8388608
+Content-Length: 1048576
+----
+
+All three range forms are accepted — `bytes=0-1023` (closed), `bytes=1024-` (open-ended), and
+`bytes=-500` (the trailing bytes). Two behaviours are worth knowing because they are what the RFC
+requires rather than what a naive implementation would do:
+
+* A range that **overhangs** the end of the object is satisfied up to the last byte rather than
+  rejected, so `bytes=900-5000` on a 1000-byte object answers `bytes 900-999/1000`.
+* A **malformed** `Range` header is ignored and the whole object is sent with `200 OK`, so a
+  broken client still receives its bytes.
+
+A range lying entirely outside the object is refused with `416 Range Not Satisfiable` and a
+`Content-Range: bytes */<length>` header telling the client what it may ask for instead.
+
+Only the first range of a multi-range request is served. Answering several at once means composing
+a `multipart/byteranges` body, which media players do not request and which every storage backend
+would then have to assemble.
+
+**The range reaches the storage backend, not just the response.** `FileStoragePort` takes a
+`retrieve(FileRef, ByteRange)` alongside the whole-object `retrieve(FileRef)`, so each backend
+performs a real seek: the local filesystem positions its channel, and the S3 backend puts the range
+on the `GetObject` request so the leading bytes never leave the bucket. A custom backend implements
+the method rather than inheriting a default, because a default that read from the start and
+discarded would look range-capable while costing exactly the I/O the range exists to avoid.
+
+== Download disposition
+
+The `Content-Disposition` header decides whether a browser renders a download or saves it, and the
+right answer follows from what the file is: a track or a cover image should play or render in place,
+a scanned invoice should be saved. A stream URL that downloads instead of playing cannot be used in
+an `<audio>` element or opened for a quick check.
+
+By default the endpoint decides per file from its stored content type — `audio/*`, `video/*`,
+`image/*`, `text/*` and `application/pdf` are sent `inline`, everything else as an `attachment`.
+Override it for every file of an entity with the `disposition` member:
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(disposition = FileDisposition.INLINE)
+public record Track(@Nullable UUID id, @NotBlank String title) {}
+----
+
+The filename is always encoded rather than concatenated into the header, so a name carrying a quote
+or non-ASCII characters travels as the RFC 5987 `filename*=UTF-8''…` form instead of corrupting the
+response.
+
+NOTE: The stored content type is whatever the uploading client declared. A client that sends
+`application/octet-stream` — `curl` does unless told otherwise — gets `attachment` under the
+automatic policy, because that is genuinely all the server knows about the bytes.
+
+== Annotation members
+
+[cols="1m,1,3",options="header"]
+|===
+| Member | Default | Effect
+
+| bucket
+| `""`
+| The storage bucket / container name. Empty auto-derives it from the entity name.
+
+| maxSize
+| `""`
+| The maximum accepted upload size, as a data-size string (for example `10MB`). Empty leaves the servlet default.
+
+| contentTypes
+| `{}`
+| The accepted MIME types. Empty accepts any content type.
+
+| disposition
+| `AUTO`
+| Whether a download renders in place or saves. `AUTO` decides per file from its stored content type; `INLINE` and `ATTACHMENT` force one.
+
+| single
+| `false`
+| The attachment holds one file: an upload replaces the previous one, and `GET /\{id}/<name>/current` serves it without a file id. See <<_server_computed_attachments>>.
+
+| inspectors
+| `{}`
+| `FileContentInspector` beans that read an upload's bytes before anything is stored; a refusal answers `415` and keeps nothing. Requires `maxSize`.
+
+| derivedFrom
+| `""`
+| Makes the attachment derived: the server computes its files from the named attachment of the same entity, and it gets read endpoints only.
+
+| derivation
+| `void.class`
+| The `FileDerivation` bean computing a derived attachment's files. A derived attachment names it or `image`.
+
+| image
+| none
+| `@ImageRenditions(aspect, sizes, format, quality)`: the derived attachment's files are resized copies of the image stored in its source, rendered by a generated derivation. See <<image-renditions>>.
+
+| derive
+| `ON_UPLOAD`
+| When a derived attachment's files are computed: `ON_UPLOAD`, inside the upload of its source, or `IN_BACKGROUND`, by a durable job once the upload is answered. See <<background-derivation>>.
+
+| dedupe
+| `NONE`
+| `CHECKSUM` stores files with identical bytes once, identified by their SHA-256, and counts the files that reference each object. See <<dedupe>>.
+|===
+
+=== How the limits are enforced
+
+Both limits are checked by the generated endpoint, on the servlet and reactive stacks alike.
+
+`contentTypes` is matched against the uploaded part's declared type, ignoring parameters and case, so
+`audio/mpeg; charset=binary` matches `audio/mpeg`. An entry ending in `/*` accepts any subtype of that
+group, so `image/*` accepts `image/webp`. An upload whose type matches nothing is refused with
+`415 Unsupported Media Type`, and the response names the accepted types.
+
+`maxSize` is resolved to a byte count while generating, so a malformed value fails the build rather than
+the first upload. Units are binary multiples: `KB` is 1024 bytes. An upload past the ceiling is refused
+with `413 Content Too Large`.
+
+[NOTE]
+====
+On the reactive stack the ceiling is checked twice: once from the part's declared length, before any
+bytes are read, and again as the buffers pass. The first check is what lets the refusal carry a status —
+once a response body has begun streaming its status is already committed. The second is what actually
+enforces the limit, because a client may declare no length or an untrue one; an upload caught there
+fails the request mid-body.
+====
+
+== Server-computed attachments
+
+Some attachments are not uploaded as they are served: a cover is uploaded once and shown at several sizes, a document is uploaded and previewed as an image, a photograph is checked before it is kept. Three members of `@StoreFile` give these a generated shape instead of a hand-written storage decorator.
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(name = "artwork", contentTypes = "image/png", maxSize = "5MB", single = true,
+    inspectors = PngSignature.class)
+@StoreFile(name = "artworkRendition", derivedFrom = "artwork", derivation = ArtworkRenditions.class)
+public record Track(@Nullable UUID id, String title) {}
+----
+
+=== Checking the bytes: `inspectors`
+
+The content type an upload declares is only the client's word. Each class named in `inspectors` is a bean implementing `FileContentInspector`; after the declared type and size are accepted, the generated upload path hands it the `UploadedFile` — name, declared type, size, and a source that reopens the content for every reader — before a byte is stored. An inspector refuses by throwing `UnsupportedFileTypeException`, which answers `415 Unsupported Media Type`: no object is stored and no row is inserted.
+
+[source,java]
+----
+@Component
+public class PngSignature implements FileContentInspector {
+
+    private static final byte[] SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+
+    @Override
+    public void inspect(final UploadedFile upload) {
+
+        try (InputStream content = upload.openStream()) {
+
+            if (!Arrays.equals(content.readNBytes(SIGNATURE.length), SIGNATURE)) {
+
+                throw new UnsupportedFileTypeException(upload.contentType(), List.of("image/png"));
+            }
+        } catch (final IOException exception) {
+
+            throw new UncheckedIOException(exception);
+        }
+    }
+}
+----
+
+=== Computing files: `derivedFrom` and `derivation`
+
+A derived attachment is written by the server only. Whenever a file is stored in its source, its `derivation` — a bean implementing `FileDerivation` — turns the source into `DerivedFile`s, and the framework stores each and records it against the same owner. A derivation that cannot read the source refuses the upload the same way an inspector does. The derived files replace those derived from the previous source file, and removing the source file removes them.
+
+Each derived file's name is also its *variant*: it is read at `GET /\{id}/<name>/variants/\{variant}` — for example `/tracks/\{id}/artworkRendition/variants/small.webp` — so a screen asks for "this track's small cover" without listing the attachment first. A derived attachment has no upload and no delete endpoint (a `POST` answers `405 Method Not Allowed`), and neither the typed client nor the generated screens offer one; its listing and its downloads by file id remain.
+
+[[image-renditions]]
+=== Image renditions: `image = @ImageRenditions`
+
+The commonest derivation — a picture uploaded once and shown at several sizes: a cover in a list row and in a player, an avatar, a thumbnail — needs no hand-written bean. A derived attachment declares the renditions instead of a `derivation`:
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(name = "cover", contentTypes = {"image/png", "image/jpeg", "image/webp", "image/heic", "image/avif"},
+    maxSize = "20MB", single = true)
+@StoreFile(name = "coverRendition", derivedFrom = "cover",
+    image = @ImageRenditions(aspect = "1:1", sizes = {144, 512, 840}))
+public record Album(@Nullable UUID id, String title) {}
+----
+
+Whenever a cover is stored, the image is decoded — bytes that are not a decodable image refuse the upload with `415 Unsupported Media Type`, whatever type they were sent as, and nothing is kept — then, for each size, cut to the largest centred region of the declared shape, scaled, stripped of every piece of metadata (a phone photo records where it was taken, and renditions are served to everyone who can read the record) and encoded. Each rendition is stored and recorded against the album before the upload is answered, like any derived file.
+
+[cols="1m,1,3",options="header"]
+|===
+| Member | Default | Effect
+
+| aspect
+| `""`
+| The shape every rendition is cropped to, as `width:height` in whole numbers (`1:1`, `16:9`, `3:2`). Empty keeps each image's own shape.
+
+| sizes
+| (required)
+| The sizes to render, each the length of the rendition's **longer side** in pixels — its side, for a square. `sizes = 512` with `aspect = "16:9"` renders `512×288`. Every rendition has exactly that size: a smaller source is enlarged, so a screen can rely on the dimensions a variant names.
+
+| format
+| `WEBP`
+| `WEBP`, `JPEG`, `PNG` (lossless) or `AVIF`.
+
+| quality
+| `82`
+| The default encoding quality, `1`–`100`. Ignored by `PNG`. A deployment overrides it per attachment (see below).
+|===
+
+A deployment tunes the quality without a rebuild, under the entity's and the rendition attachment's names in kebab case; the declared `quality` is the default, and a value outside `1`–`100` fails startup:
+
+[source,properties]
+----
+ultima-nexus.file.image.renditions.album.cover-rendition.quality = 70
+----
+
+Stored renditions keep the quality they were rendered at; the new value applies to the next upload.
+
+==== Variant names and the generated constants
+
+A rendition is named `<size>.<extension>` — `144.webp`, `512.jpg`, `840.avif` — which is both its stored filename and the variant it is read by: `GET /albums/\{id}/coverRendition/variants/144.webp`, with the same `ETag` and `304 Not Modified` handling as every read addressed by purpose.
+
+The processor generates the derivation as `\{Entity}<Name>ImageRenditions` — `AlbumCoverRenditionImageRenditions` above — a bean implementing `FileDerivation` that hands every upload to the application's `ImageRenditionPort`. It publishes the rendition set and every variant name as constants, so a screen, a client or a test never spells a name out:
+
+[source,java]
+----
+public static final String VARIANT_144 = "144.webp";
+public static final String VARIANT_512 = "512.webp";
+public static final String VARIANT_840 = "840.webp";
+public static final ImageRenditionSpec SPEC = ImageRenditionSpec.of("1:1", ImageFormat.WEBP, 82, 144, 512, 840);
+----
+
+[source,java]
+----
+String small = "/api/albums/" + id + "/coverRendition/variants/" + AlbumCoverRenditionImageRenditions.VARIANT_144;
+----
+
+The same names travel beyond the server. The generated controller's `\{variant}` parameter carries them as the OpenAPI schema's allowed values (`"enum": ["144.webp", "512.webp", "840.webp"]`), and both typed clients nest an enum per image-renditions attachment — `AlbumClient.CoverRenditionVariant`, with `SIZE_144`, `SIZE_512`, `SIZE_840` — whose `download<Name>Variant` and `<name>VariantUrl` take it instead of a string:
+
+[source,java]
+----
+ClientFile small = albums.downloadCoverRenditionVariant(id, AlbumClient.CoverRenditionVariant.SIZE_144);
+----
+
+Each constant's `wireName()` (Kotlin: `wireName`) is the variant's name in the path, and `fromWireName` reads one back on Kotlin. An attachment derived by an application's own `FileDerivation` names its variants at runtime, so its variant parameter stays a `String` and its OpenAPI parameter an open string.
+
+==== The renderer: `ImageRenditionPort`
+
+The generated derivation depends only on the neutral `ImageRenditionPort` from `application-contract-file`:
+
+[source,java]
+----
+List<DerivedFile> render(UploadedFile source, ImageRenditionSpec spec);
+----
+
+It returns one `DerivedFile` per size, in the order of `spec.sizes()`, named `spec.variant(size)` and typed with the format's media type. Bytes it cannot decode are refused with `UnsupportedFileTypeException` (answered `415`); a renderer that cannot run at all — its tool missing — fails with any other exception, answered as a server error, because that is the deployment's fault, not the upload's. An application declaring its own `ImageRenditionPort` bean — over libvips, a cloud image service, or anything else — replaces the shipped one; nothing generated changes.
+
+==== The ffmpeg renderer
+
+`file-image-ffmpeg` renders with https://ffmpeg.org[ffmpeg], run as a separate process: an image decoder is the part of a server most exposed to hostile input, and in its own process a decoder that crashes or is tricked takes down one rendering, not the server. The run is fenced:
+
+* its arguments are passed as a list, never through a shell; its standard input is closed and both output streams are collected in files, so it can neither wait on input nor block on a full pipe;
+* `-protocol_whitelist file` and an image-only `-format_whitelist` precede the input, so only local files can be opened and only image demuxers can read the upload — a playlist posing as an image, the classic way to make ffmpeg read a server's own files into its output, is refused before it is parsed;
+* `-max_pixels` refuses an image larger than a bound before it is decoded, so a small file declaring an enormous image cannot exhaust the host's memory. A tiled HEIC or AVIF — the way recent phones store a photograph — is a grid of separately decoded tiles, each of which would pass that bound; the size the grid declares for its assembled picture is therefore read first with the `ffprobe` installed beside ffmpeg (same fences, headers only), and a picture past the bound is refused before a tile is decoded;
+* `-map_metadata -1` drops every piece of metadata from each rendition;
+* a hard timeout kills the process (`destroyForcibly`) and refuses the upload; ffmpeg's last diagnostic lines are kept as the refusal's cause.
+
+The first and last of those guarantees come from `process-runner`, a small module with no dependencies that any adapter wrapping a command-line tool can reuse — an audio transcoder, a thumbnailer for another format. `ProcessRunner` runs a program to the end and answers a `ProcessResult` (exit status, output, a bounded `diagnosticsTail`); a run that cannot finish raises `ProcessFailure`, whose `reason()` tells a program that is not installed (`NOT_STARTED`) from one that outlived its timeout (`TIMED_OUT`):
+
+[source,java]
+----
+ProcessResult result = new ProcessRunner(Duration.ofMinutes(5))
+    .run(List.of("ffmpeg", "-i", source.toString(), "-c:a", "aac", target.toString()), workDirectory);
+
+if (!result.succeeded()) {
+    throw new IllegalStateException("ffmpeg refused the file: " + result.diagnosticsTail(400));
+}
+----
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:process-runner")
+----
+
+It decodes JPEG, PNG, WebP, GIF (first frame), BMP and TIFF, and — from **ffmpeg 8.0** — HEIC and AVIF, including the tiled photographs recent phones take. It encodes WebP through libwebp, JPEG, PNG, and AVIF through libaom, so a build lacking one of those encoders cannot render that format.
+
+Add the starter beside the storage starter:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-file-local")
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-file-image-ffmpeg")
+----
+
+[cols="2m,1m,3",options="header"]
+|===
+| Property | Default | Effect
+
+| ultima-nexus.file.image.ffmpeg.executable
+| ffmpeg
+| The ffmpeg to run: a path, or a name looked up on the `PATH`. The `ffprobe` beside it is run too: the same path with `ffmpeg` in the file name read as `ffprobe`.
+
+| ultima-nexus.file.image.ffmpeg.timeout
+| 30s
+| The longest one rendering may take; past it ffmpeg is killed and the upload refused with `415`.
+
+| ultima-nexus.file.image.ffmpeg.max-pixels
+| 100000000
+| The most pixels one uploaded image may decode to (up to `2147483647`); a larger one is refused before it is decoded.
+|===
+
+*Deployment.* The host — or the container image — must provide ffmpeg; nothing checks at startup, so an application boots without it and the first image upload fails with a server error naming the executable it looked for. A distribution package is often older than 8.0 and then reads no HEIC or AVIF upload; a static build (see https://ffmpeg.org/download.html[ffmpeg.org/download]) installs as one file, even in an image without a package manager. The renderer is shared by the servlet and the reactive stack: rendering is blocking work, and the reactive pipeline already runs every derivation on a bounded worker pool.
+
+[[image-renditions-frontends]]
+==== On the generated screens
+
+The first attachment declaring `image` is the record's picture on every generated frontend, on both data
+bindings — the in-process service and the typed client. The variant names, widths and shape all come from
+the declaration; no screen spells one out.
+
+[cols="1,3",options="header"]
+|===
+| Surface | What it draws
+
+| Vaadin
+| Each row of the list grid leads with an `Image` whose `srcset` offers every rendition with its width, and
+  whose `sizes` hint names the thumbnail's width (48 CSS pixels on its longer side), so the browser fetches
+  the smallest rendition that stays sharp on the screen. It loads lazily, decodes asynchronously, keeps the
+  declared shape while it loads, and is described by the row's first column.
+
+| htmx
+| The same thumbnail as an `<img srcset sizes loading="lazy" decoding="async">` in a leading cell of the
+  list table. Its addresses are resolved like every other link of the page, so an application served under
+  a context path still reaches them.
+
+| Compose
+| A thumbnail leading each row and a larger picture on the detail screen, each loaded through the typed
+  client's `download<Name>Variant` read at the rendition fitting the drawn size, plus the crop-then-upload
+  control — see xref:ROOT:multiplatform-frontend.adoc#a-records-picture[A Record's Picture].
+|===
+
+The server-rendered frontends read a rendition at `<api-prefix><rest-path>/\{id}/<name>/variants/<variant>`,
+the generated read; the prefix is `ultima-nexus.web.api-prefix`, the one the REST controllers are mounted
+under. The browser reads it with the page's own credentials: an application whose API authenticates by a
+bearer token alone configures the bearer-token cookie
+(`ultima-nexus.security.filter-chain.jwt.bearer-token-cookie`) so an image request, which carries no header,
+is authenticated. A record without a picture answers `404`, and the thumbnail box shows its alt text on a
+muted surface.
+
+Deliberate limits, and why:
+
+* **Vaadin and htmx offer no in-browser crop.** They upload the file as picked (see <<screen-uploads>>) and the
+  server crops every image to the centre of the declared shape; the framework chooses no browser crop
+  component. The Compose screens crop on the device before sending.
+
+A frontend-only application (no `@GenerateStack`, `@GenerateFrontend(dataAccess = CLIENT)`) draws the same
+picture. Its renditions live on the remote backend, whose address — and a credential for it — belong to the
+server alone, while the browser holds only the frontend's session. The processor therefore generates a
+`\{Entity}RenditionProxy` controller in the frontend application, answering the very address its screens load
+(`<api-prefix>/<resource>/\{id}/<name>/variants/<variant>`) by reading the rendition through the typed client
+and streaming it back with `Cache-Control: no-cache, private`. A variant the declaration does not name, or a
+rendition the backend does not have, answers `404`; any other refusal from the backend answers `502`.
+
+==== Constraints on image renditions
+
+The processor rejects, with a diagnostic naming the attachment:
+
+* `image` together with `derivation` — declare one or the other;
+* `image` without `derivedFrom`;
+* a source whose `contentTypes` admit anything but raster images: every entry must be a concrete `image/…` type other than `image/svg+xml`, which is a drawing rather than pixels. An empty list (any type) or `image/*` is refused, because an upload of another type would be stored and then refused by the renderer;
+* no size, a size that is not positive, or a size listed twice — two equal sizes would store two files under one variant name;
+* an `aspect` that is not `width:height` in positive whole numbers.
+
+[[screen-uploads]]
+=== Uploads on the generated screens
+
+A record's edit screen — the Vaadin form and the htmx page — offers one upload per attachment clients upload
+to, in declaration order; a derived attachment is never offered, and a record being created has none yet
+(a file belongs to a record, which needs its id). Each upload is labelled like a field of the same name
+(`ultima-nexus.field.<Entity>.<name>` translates it) and tells the browser the declared `contentTypes` and
+`maxSize`, so a wrong file is refused before it is sent.
+
+The file is handed to a generated `\{Entity}FrontendAttachmentAccessor`, which stores it exactly as the REST
+upload does: on the service binding through the generated `\{Entity}<Name>FileAttachments`, on the client
+binding through the typed client's `upload<Name>File`. The declared type and size, the inspectors and the
+derivations therefore apply, and a refused file is reported like any other failed action — a notification
+on Vaadin, the error page on htmx.
+
+[cols="1,3",options="header"]
+|===
+| Screen | How the file travels
+
+| Vaadin
+| An `Upload` per attachment (`AttachmentUploads`, element id `un-upload-<name>`) streams the file to a
+  temporary file (`UploadHandler.toTempFile`), so memory stays flat whatever its size; the temporary file is
+  deleted once the attachment has taken or refused it.
+
+| htmx
+| The edit page loads the uploads as a partial (`hx-get="<ui-base>/\{id}/attachments"`, `hx-trigger="load"`)
+  from a generated `\{Entity}HtmxAttachmentController`: a `multipart/form-data` form per attachment
+  (`un-upload-<name>`) posting to `<ui-base>/\{id}/attachments/<name>`, which returns to the edit screen naming
+  the file it added. The forms carry the anti-forgery token like every other form of the page.
+|===
+
+A screen bound to a reactive service offers no upload: its attachment service answers with a publisher, while
+the screens hand the file over on a blocking request thread. Upload through the REST endpoint or the Compose
+screens there. A frontend-only application offers every upload a full-stack one does: its screens hand the file
+to the typed client's `upload<Name>File`, which carries it to the remote backend.
+
+[[background-derivation]]
+=== Deriving in the background: `derive = Derive.IN_BACKGROUND`
+
+A derivation runs inside the upload by default, so the client waits for it — right for a thumbnail, wrong for a large rendition, a video poster or anything slow enough that a client would time out. `derive = Derive.IN_BACKGROUND` moves it onto the framework's durable job queue:
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(name = "artwork", contentTypes = {"image/png", "image/jpeg", "image/webp"}, maxSize = "5MB", single = true)
+@StoreFile(name = "artworkBackdrop", derivedFrom = "artwork", derive = Derive.IN_BACKGROUND,
+    image = @ImageRenditions(aspect = "16:9", sizes = 640))
+public record Recording(@Nullable UUID id, String title) {}
+----
+
+Any derived attachment may derive in the background, whether it names a `derivation` or declares `image`.
+
+==== What the upload answers
+
+The upload stores and records the artwork, makes it the recording's current one and announces it (see <<_reacting_to_a_stored_file_attachmentstored>>) exactly as before, and then enqueues the derivation and answers `201 Created`. The backdrop does not exist yet: until the job has run, `GET /recordings/\{id}/artworkBackdrop/variants/640.webp` answers `204 No Content` and the backdrop's listing is empty. The upload no longer reads the artwork before storing it — unless an inspector or a derivation run on upload does — so on the reactive stack its bytes stream to the store as they arrive.
+
+The job is enqueued only once the upload is current: a job claimed any earlier would find another upload current and derive nothing. A conditional `attachIfEmpty` enqueues only when it won the empty slot. If the job cannot be enqueued, the upload stays stored and current and the failure is reported to the caller; uploading again schedules the derivation anew.
+
+==== The job
+
+Each background derivation is a job kind, `<entity>.<name>.derive` with the entity name in lower case (`recording.artworkBackdrop.derive`), run by a generated handler, `\{Entity}<Name>Derivation` (`RecordingArtworkBackdropDerivation`) — a `JobHandler` bean on the servlet stack, a `ReactiveJobHandler` on the reactive one, which the job worker discovers like any hand-written handler. The handler publishes the kind as its `KIND` constant.
+
+A job's key is the owner's id and its payload the upload's id, and the kind uses `JobKeyPolicy.REPLACE`: a newer upload of the same record cancels the derivation of an older one still waiting. When the worker runs a job, the handler:
+
+. completes without doing anything when the upload is no longer the record's current one — a newer upload replaced it, and that upload's own job derives the newer file;
+. removes whatever an earlier attempt of the job recorded for that upload, rows first, then objects, so a retried job never leaves two sets of derived files;
+. reads the stored source through the storage port as the `UploadedFile` the derivation expects — opened lazily on the servlet stack, staged on disk one buffer at a time in an owner-only temporary file on the reactive one (never collected in memory) — and derives the files, on Reactor's bounded worker pool on the reactive stack;
+. stores and records each derived file against the owner and the upload, exactly as a derivation inside the upload does, taking back everything it wrote when a write fails;
+. takes back what it wrote when the upload stopped being current while it derived, since the newer upload's replacement may have run before those rows existed.
+
+Background-derived files share their upload's `source_id` like any derived file, so replacing or removing the artwork removes its backdrop with it.
+
+A derived file may live on disk (`DerivedFile.ofFile`): it is then streamed to the store in chunks and never read whole, on both stacks, and the generated code releases it (`DerivedFile.release`) once it is stored, failed or cancelled, so a derivation can return the output of an external tool without holding it in the heap. Releasing is idempotent and a derivation run on upload is released the same way. Two inputs are still read whole by design: an upload that is inspected or derived on upload (the bytes must be checked before anything is stored), which is bounded by the attachment's `maxSize`.
+
+A derivation may attach a few bounded facts to each file it returns (`DerivedFile.metadata()`: at most 16 entries of short text). Once the files are recorded and the upload is still the current one, the job announces them in a `DerivedFilesStored` application event (entity, attachment, owner, upload, and per stored file its id, name, type, size and metadata), so a value computed while deriving (an audio duration) reaches the application. It is announced after the rows are written, on the job's thread, at least once: a retried job announces again.
+
+==== Lifecycle events
+
+Besides `DerivedFilesStored` (success), the job announces `DerivationLifecycle` events (`STARTED`, `RETRYING`, `FAILED`) after the corresponding state change is recorded, with the entity, attachment, owner, upload, attempt and the sanitised reason the status route shows. `FAILED` comes from the job queue's single give-up path, so a refusal, the last attempt, a missed deadline and a crashed worker all announce it once. They are at least once and best effort: consumers must be idempotent. See xref:audio-renditions.adoc#_lifecycle_events[Lifecycle events] for the table, the mapping to an application's state machine and the guarantees.
+
+==== Tuning the job
+
+The job runs with the queue's defaults. `ultima-nexus.file.derivation.jobs["<entity>.<attachment>.derive"]` sets its `concurrency`, `deadline`, `max-attempts`, `initial-delay`, `multiplier` and `max-delay`; whatever is not set keeps the default, and a value no job could run with fails the start. See xref:audio-renditions.adoc#_tuning_the_job[Tuning the job].
+
+==== Retries and failures
+
+A job that throws is retried on the job queue's default schedule — five attempts, backing off from 30 seconds up to an hour — and each attempt is stopped after ten minutes. A derivation that refuses the source — the `UnsupportedFileTypeException` that answers `415` on upload, or an `IllegalArgumentException` — fails the job at once with no retry, since the stored bytes are the same on every attempt: the artwork stays stored and current without a backdrop, and a new upload schedules a new derivation. The job's `lastError` names the file and gives the refusal's own reason: `The derivation refused the stored file cover.png: <the refusal's message>`. A failed derivation is retried by hand with `JobQueuePort.retry`. See xref:audio-renditions.adoc[Audio Renditions] for a derivation that types its failures this way. The same refusal that makes an upload fail with `415` when deriving on upload therefore makes the job end `FAILED` when deriving in the background, and a generated screen or client keeps working with the backdrop absent.
+
+==== Reading where it stands: `GET /\{id}/<name>/derivation`
+
+The derived attachment gains one read, beside its listing and downloads, reporting on the newest derivation scheduled for the record:
+
+[source,http]
+----
+GET /api/recordings/7f6c…/artworkBackdrop/derivation
+
+200 OK
+{"state":"SUCCEEDED","attempts":1,"lastError":null}
+----
+
+`state` is one of `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED` or `CANCELLED` (a derivation cancelled by a newer upload's), `attempts` how many times a worker claimed the job, and `lastError` why the last attempt failed, or `null`. The body is a `JobStatus` from `application-contract-job`: the job's identifier, key and payload are never exposed. It answers `404` when no derivation is recorded for the record — none was ever scheduled, or its record was purged once finished, after `ultima-nexus.job.retention` (seven days by default). The read sits under the attachment's path, so the entity's security rules guard it like every other read of the attachment; a `lastError` is the failure's message, which a hand-written derivation should keep free of anything a client must not read. A client waiting for the derived files polls this read until it answers `SUCCEEDED`, then reads the variants.
+
+==== The job queue it runs on
+
+Background derivation runs on the framework's durable job queue (see xref:application:background-jobs.adoc[Background Jobs]):
+
+* The job contract, `dev.daymor.ultimanexus.jvm:application-contract-job`, must be on the compile classpath: the upload enqueues through `JobQueuePort` (`ReactiveJobQueuePort` on WebFlux) and the handler implements `JobHandler` (`ReactiveJobHandler`). The processor refuses a background derivation when it cannot resolve the contract, naming the coordinate to add.
+* The queue itself — its store, its worker — comes with the servlet and reactive starters, over the application's own database, and stays inert until a handler exists; the generated handler is one. How often the worker polls, how long a claim lasts and how long finished jobs are kept are the `ultima-nexus.job.*` properties.
+* The owner's id travels as text, so background derivation supports entities keyed by `UUID`, `Long`, `Integer` or `String`; the processor refuses it on any other id type.
+
+==== Every surface
+
+[cols="1,3",options="header"]
+|===
+| Surface | Coverage
+
+| Servlet stack (JPA, jOOQ)
+| The upload enqueues through `JobQueuePort`; the generated `JobHandler` derives on the job worker's virtual thread and records through the attachment's repositories, whose unlocked read of the current upload it checks.
+
+| Reactive stack (R2DBC)
+| The upload enqueues through `ReactiveJobQueuePort`; the generated `ReactiveJobHandler` collects the source, derives on the bounded worker pool and records through the entity template.
+
+| REST and WebFlux
+| `GET /\{id}/<name>/derivation` on both, answering a `JobStatus` or `404`.
+
+| Typed client
+| `<name>Derivation(id)` returning the `JobStatus`, for example `artworkBackdropDerivation(id)`, beside the attachment's listing and downloads.
+
+| Kotlin Multiplatform client
+| The same `<name>Derivation(id)`, answering the runtime's `KmpJobStatus`.
+
+| Vaadin, htmx and Compose screens
+| Not changed, deliberately. The screens already draw a record without a picture — Vaadin and htmx leave the thumbnail's box to its alt text, Compose remembers an absent picture for a short while and asks again — so a backdrop still being derived shows as no picture and appears on a later load. Polling the derivation's state from a screen would add a request per row for no visible difference.
+
+| Events
+| The stored source is announced as `AttachmentStored` before the derivation is enqueued; the derived files are not announced, as derived files never are.
+|===
+
+=== The order an upload is written in
+
+The generated attachment service (below) writes an upload in one defined order, so an upload answered `201 Created` is one whose derived files exist — every derived file except those derived in the background (see <<background-derivation>>), which the upload leaves out of these steps and schedules once it is current:
+
+. The declared content type and size are checked.
+. Every inspector reads the file, then every derivation computes its files. Nothing has been written yet, so a refusal leaves nothing behind.
+. The file is stored, then its row is recorded.
+. Each derived file is stored, then its row is recorded against the same owner.
+. For an attachment holding one file, the upload becomes the owner's current one, and the rows it replaced — the previous file and the files derived from it — are removed, then their objects. A reader therefore sees the previous file or the new one, never neither.
+
+The database decides which upload is current. Each file row records the upload it belongs to (`source_id`: an uploaded file and the files derived from it share it), and an attachment holding one file — or one other attachments are derived from — gets a `<entity>_<name>_current` table (`track_artwork_current`; `<entity>_current` for the unnamed attachment) with one row per owner naming its current upload. Step 5 claims that row in one transaction: an `INSERT … ON CONFLICT (owner_id) DO NOTHING` for the first upload, otherwise the row is locked (`SELECT … FOR UPDATE`) and moved to the new upload, which returns the upload it replaced. Only that upload's rows are removed. Two uploads that overlap are therefore ordered by the database: the later one to claim the row wins, the earlier one's files are removed by the later one, and the attachment holds exactly one complete upload — never none and never two. Reads of such an attachment (its listing, `/current`, `/variants/\{variant}`) go through the current row, so a file recorded by an upload that has not yet claimed it is never served.
+
+A failure at step 3 or 4 takes back every write made so far — rows newest first, then objects — and the original failure is the one reported, with any cleanup failure attached to it as suppressed.
+
+=== Writing from the server: the generated attachment service
+
+Every attachment clients upload to gets a generated `\{Entity}<Name>FileAttachments` bean (`TrackArtworkFileAttachments` above) holding that pipeline. The generated endpoint goes through it, and so can server-side code — a cover extracted from an uploaded audio file is checked and derived exactly like one a person uploads:
+
+[source,java]
+----
+trackArtworkFileAttachments.attach(trackId, UploadedFile.ofBytes("cover.png", "image/png", extracted));
+----
+
+On the servlet stack `attach` returns the recorded metadata row and `detach(id, fileId)` answers whether there was a file to remove. On the reactive stack both return a `Mono`, and inspection and derivation run on Reactor's bounded worker pool, never on the event loop.
+
+=== Filling an empty attachment: `attachIfEmpty`
+
+An attachment holding one file — or one other attachments are derived from — also gets `attachIfEmpty(id, file)` on its generated service: it stores the file only when the record holds none, and otherwise leaves the current one alone. A file the server found for itself — a cover extracted from an audio file's tags, say — then yields to one a person chose, whichever arrives first:
+
+[source,java]
+----
+Optional<TrackArtworkFileEntity> stored = artwork.attachIfEmpty(trackId, extractedCover); // empty: a cover is there
+----
+
+The decision is the database's: the upload is written exactly as `attach` writes it and then claims the record's empty slot with the same `INSERT … ON CONFLICT DO NOTHING` a first upload promotes with. An upload that finds the slot taken removes what it wrote and answers empty, so two uploads racing to fill an empty attachment never both win, and nothing is read-then-written. On WebFlux it answers a `Mono` that completes empty.
+
+=== Reacting to a stored file: `AttachmentStored`
+
+Once a file is recorded — and, for an attachment holding one file, once it is the current one and the upload it replaced is gone — the generated attachment service publishes an `AttachmentStored` (from `application-contract-file`) as a Spring application event. It names the entity (`Track`), the attachment's path segment (`audio`; `files` for the unnamed one), the owner id, the upload id its derived files share, and the stored file — a `StoredFile` with its id, name, type and size. Every way a file arrives is covered: the upload endpoint, a streamed upload on WebFlux, and a server-side `attach`.
+
+[source,java]
+----
+@EventListener(condition = "#stored.isOf('Track', 'audio')")
+void convert(final AttachmentStored stored) {
+
+    jobs.enqueue(JobRequest.of("track.transcode", stored.ownerId().toString(), stored.file().id().toString()));
+}
+----
+
+The listener runs on the thread that stored the file, after its rows are written; on WebFlux that is the thread completing the write, so the listener hands anything slow to a job queue or a scheduler rather than blocking it. A reaction that must survive a restart belongs on the durable job queue, as above.
+
+=== Reacting to a removed file: `AttachmentRemoved`
+
+Once `detach(id, fileId)` has removed a file — called by the generated `DELETE /\{id}/<name>/\{fileId}` route or by server code — and its row, the rows derived from it and the objects no other file uses are gone, the generated attachment service publishes an `AttachmentRemoved` (from `application-contract-file`) as a Spring application event, on the servlet and the reactive stack alike. It names the entity, the attachment's path segment, the owner id, the upload id the file belonged to, the removed file as it was recorded — a `StoredFile` with its id, name, type, size and, for a deduplicating attachment, checksum — and the `FileRef` its bytes were stored under: the attachment's bucket and the storage key the server minted. With `dedupe = Dedupe.CHECKSUM` another file may still use that object, which then stays.
+
+[source,java]
+----
+@EventListener(condition = "#removed.isOf('Track', 'audio')")
+void forget(final AttachmentRemoved removed) {
+
+    processings.clear(removed.ownerId());
+}
+----
+
+An application reacts to a removal with a listener rather than by watching the route. What is announced, and what is not:
+
+* **Exactly once per removed file**, after the rows and objects are gone, on the thread completing the removal: each step in a transaction of its own, unless the caller wraps `detach` in one, in which case a `@TransactionalEventListener` waits for that commit. On WebFlux the listener runs on the thread completing the removal, so it hands anything slow to a job queue or a scheduler.
+* **Never for a refused or unfounded removal.** A request the security rules refuse (`401`, `403`) never reaches `detach`; a file that is not the owner's, or is already gone, answers `404` and announces nothing; a removal that fails part-way (the store cannot delete an object) answers the failure and announces nothing.
+* **Not for the files that go as a consequence of another announced change.** An upload replaced by a newer one in an attachment holding one file is announced by the newer upload's `AttachmentStored` — announcing it as a removal would make a listener undo what the newer upload just started. The files that go with their owner (the owner's deletion, `OwnedDataErasure`) are announced by that deletion. Derived files go with their source and are not announced one by one.
+
+The event carries no URL and nothing a client sent besides the recorded file name: the storage key is minted by the server, and the event stays inside the application.
+
+=== Reading without a file id: `single` and `current`
+
+`single = true` makes an attachment hold one file. Every upload replaces it, and `GET /\{id}/<name>/current` serves it without the caller learning its id first.
+
+[#_a_record_without_a_file]
+==== A record without a file
+
+A record that holds no file is not an error. The reads addressed by purpose, `GET /\{id}/<name>/current` and `GET /\{id}/<name>/variants/\{variant}`, answer `204 No Content` when the attachment holds nothing to send (https://www.rfc-editor.org/rfc/rfc9110#name-204-no-content[RFC 9110 section 15.3.5]: the request succeeded and there is no content), on the servlet and the reactive stack alike. A screen drawing a list of records, some of which have no picture, therefore asks once per row and gets no failed request: a `404` is logged by every browser as a failed network request, one per row on every load. The typed Java client returns an empty `ClientFile` of size `0` for it, the multiplatform client an empty body (`RenditionImages` treats it as "draw the placeholder" and remembers that for a short while), and a server-rendered page's picture proxy answers `204` too.
+
+What stays a `404`: a record that does not exist (`204` means the record is there and holds no file, so an entity without an ownership or tenant scope has its record read, once, only when no file is found, and a record that is not there is the entity's own not-found), a file asked for by its own identifier (`GET /\{id}/<name>/\{fileId}`) that is not there, a stored object that went missing, and a record the caller may not read (the ownership check runs first and answers a row that is not theirs exactly as a missing row). A variant name that is not one of the declared variants is refused with `404` before any lookup, on the servlet and the reactive stack, so a typo is never mistaken for a record without a picture; the page's picture proxy refuses it the same way. Checked 2026-11: RFC 9110 section 15.3.5 defines `204` as a successful answer with no content, so a client is not told "failed" for a resource that legitimately has no representation yet.
+
+Every download carries an `ETag` naming the stored file it serves. A stored file never changes — a replacement is a new file with a new id — so the reads addressed by purpose, `/current` and `/variants/\{variant}`, answer `304 Not Modified` when the `If-None-Match` the client sends still names the file the address resolves to, before the store is read. Once the attachment is replaced the tag no longer matches and the new file is sent. Every download and every `304` also carries `Cache-Control: no-cache, private`: a client (a browser, an image cache) may keep the file, but revalidates it on each use — a cheap `304` that also re-checks the caller's access — and no shared cache stores a file read by an authorised caller.
+
+=== Constraints the processor enforces
+
+A declaration that would generate something that compiles and misbehaves is rejected at build time:
+
+* `derivedFrom` names another attachment of the same entity that clients upload to, declared with `single = true` — derived files replace the previous ones, which only means something with one source file.
+* `derivedFrom` comes with either `derivation` or `image`, and neither comes without it.
+* A derived attachment declares no `contentTypes`, `maxSize`, `single`, `inspectors` or `dedupe`: they describe uploads.
+* An inspected attachment, and one others derive from, declares `maxSize`: its bytes are read whole — on the reactive stack the upload is held in memory for the readers, and a background derivation reads the stored file whole — and an unbounded read is a way to exhaust the server.
+* `derive = Derive.IN_BACKGROUND` comes with `derivedFrom`, needs the job contract on the compile classpath, and an entity keyed by `UUID`, `Long`, `Integer` or `String` (see <<background-derivation>>).
+
+=== Every surface
+
+* **Events**: `AttachmentStored` and `AttachmentRemoved` are published by both stacks and by every persistence backend an attachment is stored for, the same way; they are in-process application events — an application that must tell another service relays them itself (messaging, a webhook), because a file's storage key and owner are not something every consumer may see.
+* **Servlet and reactive** stacks both generate the pipeline, the reads and the `ETag` handling; the reactive stack streams an unexamined upload as before and holds only an examined one, within its declared `maxSize`.
+* **Typed client** (Java and Kotlin Multiplatform): a derived attachment gets its listing and downloads, plus `download<Name>Variant(id, variant)` and the resolve-only `<name>VariantUrl(id, variant)` — the address an image component loads — and no upload or delete method. An attachment holding one file adds `downloadCurrent<Name>File(id)` and `current<Name>FileUrl(id)`. For image renditions, the variant is the client's nested `<Name>Variant` enum (see <<_variant_names_and_the_generated_constants>>).
+* **Image renditions** render the same way on both stacks, through the one `ImageRenditionPort` bean; the renderer is blocking and the reactive pipeline calls it off the event loop.
+* **Background derivation** covers both stacks, the REST and WebFlux reads of its state and both clients; the screens are deliberately unchanged (see the surfaces table under <<background-derivation>>).
+* **Compose screens** give every attachment clients upload to its own section on the detail screen — its files, an attach control and a remove button per file — headed by the attachment's name (the unnamed one by "Attachments"), with state members named after it (`recordingFiles`, `loadRecordingFiles`, `attachRecordingFile`, `RECORDING_ACCEPTED_CONTENT_TYPES`; the unnamed attachment keeps `files`, `loadFiles`, `attachFile`). A derived attachment gets none, and the picture's source is shown as the picture instead. The first image rendition set is the record's picture: every list row leads with a thumbnail, and the detail screen shows it larger with a control that frames a newly chosen image to the declared `aspect` on the device and sends only the confirmed crop (see <<image-renditions-frontends>>).
+* **Vaadin and htmx** lead every list row with the record's picture, drawn from the first image rendition set (see <<image-renditions-frontends>>), and offer an upload for every attachment clients upload to on the edit screen of an existing record (see <<screen-uploads>>).
+* **Security**: for an entity declaring `@OwnedBy`, every file route, the many-owner lookup and the in-process screen upload are narrowed to the caller like the row itself (see <<owned-files>>).
+* **GraphQL** does not serve files; attachments stay on the REST surface.
+
+[[dedupe]]
+== Storing identical content once: `dedupe = Dedupe.CHECKSUM`
+
+Importing the same track twice should not store it twice. An attachment declaring `dedupe = Dedupe.CHECKSUM` identifies each upload by the SHA-256 of its bytes and keeps one stored object per distinct content:
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(name = "audio", contentTypes = "audio/*", maxSize = "200MB", dedupe = Dedupe.CHECKSUM)
+public record Recording(@Nullable UUID id, String title) {}
+----
+
+The default, `Dedupe.NONE`, stores every upload as an object of its own, exactly as before.
+
+=== How it works
+
+* **One read.** The upload streams to the object store through a hashing stream, so the checksum is known the moment the store has consumed the bytes; nothing is read a second time.
+* **A ledger of shared objects.** The attachment gains a table, `<entity>_<name>_file_blob`, with one row per distinct content: the checksum (its primary key), the storage key of the object holding it and `refs`, how many files reference it. The store has no conditional create to rely on across backends, so the database's primary key is the arbiter: of two uploads of the same bytes racing, one inserts the row and the other adds a reference to it. Two simultaneous uploads of identical bytes end with one object and two references.
+* **Duplicates are dropped at once.** When the content is already held, the object the upload just wrote is deleted and the file's row points at the existing one. Every file keeps its own row, name and content type; only the bytes are shared.
+* **Reference-counted removal.** Deleting a file, replacing the file of a `single` attachment, and a failed upload that is taken back give one reference back. The ledger row, and then the object, go only when no file references the content: a row is dropped `WHERE refs <= 0`, and a later upload of the same bytes after that stores a new object under a key of its own, so removing the old object can never remove the new one.
+* **The checksum is metadata.** The file table gains a nullable `content_hash` column, the listing's `StoredFile` carries it as `checksum` (lower-case hexadecimal), and so does the `AttachmentStored` event.
+
+=== Tenants
+
+On a `@TenantScoped` entity the ledger is the tenant's own, so one tenant's upload never shares an object with, or tells anything about, another tenant's: see <<_multi_tenancy>>.
+
+=== Existing applications
+
+Enabling `dedupe` on an attachment that already holds files is additive: the file table gains the nullable `content_hash` column and the ledger table is created, both through a new migration script at the next version (the migration lock keeps the earlier scripts as they were). Files stored before keep working unchanged: they have no checksum, own their object, and are removed together with it. Only uploads after the change are shared.
+
+=== Renditions and the current upload
+
+Renditions (`@ImageRenditions`) and other derived attachments are derived from the shared source per upload, exactly as before; their own files are not deduplicated, and removing the source file removes them. An attachment that is `single` replaces its file as before, releasing the replaced file's reference.
+
+=== The dependency it needs
+
+On the reactive stack the ledger ships with the R2DBC persistence runtime the generated adapters already need. On the servlet stack the ledger is a small JDBC class, so a deduplicating attachment needs the `file-dedupe-jdbc` module and a relational stack with a JDBC `DataSource` (JPA, Spring Data JDBC or jOOQ):
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:file-dedupe-jdbc")
+----
+
+The ledger's statements use `INSERT … ON CONFLICT DO NOTHING`, as the current-upload table does, so the database must support it (PostgreSQL).
+
+=== Constraints
+
+* `dedupe` belongs to an attachment clients upload to; a derived attachment declares none.
+* It is generated on the servlet stack over JPA, Spring Data JDBC and jOOQ (the ledger is `JdbcContentBlobs`) and on the reactive stack over R2DBC (the ledger is `R2dbcContentBlobs`, the same table and the same statements). The reactive upload streams to the store through `HashedContent`, which feeds a SHA-256 digest with the very chunks the store consumes, so nothing is buffered or read twice; the ledger then decides which object the row points at, an object written for a duplicate is dropped at once, and a failed write gives its references back. Removals, replacements of a `single` attachment and an owner's erasure release references through the same ledger.
+* Deleting a record removes its attachments too, and gives back the references they held: see <<delete-removes-files>>.
+
+[[delete-removes-files]]
+== Deleting a record removes its files
+
+Deleting an entity that declares `@StoreFile` deletes its attachments with it, with nothing to switch on. `DELETE /\{id}` (the service's `deleteById`, with or without a precondition) and the bulk `deleteAllById` ask, for the deleted row, each uploaded attachment's generated `\{Entity}<Name>FileAttachments` service to `detachAll`: the attachment rows go, and so do the rows derived from them (renditions) and the `single` attachment's current marker. With `dedupe = Dedupe.CHECKSUM` each file gives its reference back, so an object another record's file still uses stays.
+
+The order keeps the delete's own rules intact. The files are touched only after the row itself was deleted, so an id that addresses no row (`404`), a failed `If-Match` precondition, a refused write guard or a row outside the caller's ownership scope leaves every attachment alone. The attachment rows go inside the delete's transaction; the stored objects are deleted **after it commits**, so a rolled-back delete loses neither rows nor objects. A store that cannot delete an object does not undo the row delete, which is already committed: the failure is logged at error level with the objects concerned, and they stay in the store until cleaned up.
+
+The generated service overrides the `cascadeDelete` seam of its delete services (`ServiceDeleteCascade`, `ReactiveServiceDeleteCascade`), so a hand-written service keeps plain deletes unless it overrides the seam itself. It is generated on every stack that has an attachment service: servlet over JPA, Spring Data JDBC and jOOQ, and R2DBC.
+
+Not covered:
+
+* An entity declaring `@SoftDelete` keeps its row, and so its files, until it is restored; its delete removes nothing.
+* The filtered bulk delete (`deleteAllFiltered`) removes the matching rows in the store, without the single-row delete the attachments hang off, so it leaves their attachments; delete by id to remove them.
+
+[[owned-files]]
+== Files of an owned row
+
+The files of an entity declaring `@OwnedBy` (or `@OwnedThrough`) are exactly as visible as the row they hang off.
+Every generated file route first reads the row through the entity's own generated service, narrowed to the caller
+by the same ownership predicate as every other read of the entity, on every backend and on both stacks:
+
+[cols="2,1,3",options="header"]
+|===
+| Routes | Scope the row is read in | A caller outside it gets
+
+| The listing, a download (with or without `Range`), `/current`, `/variants/\{variant}`, `/derivation`
+| The caller's read scope: their own rows, the shared rows, the published, granted and second-party rows the
+  declaration opens to them
+| `404`
+
+| An upload (which also replaces the file of a `single` attachment) and a removal
+| The rows only the owner may change: their own, plus the shared rows for a holder of a `sharedRoles` role — the
+  scope the entity's own update and delete use
+| `404`
+
+| `/<name>/by-owners`
+| Each owner in the caller's read scope
+| No rows for that owner
+|===
+
+What is guaranteed:
+
+* A row the caller cannot reach answers exactly what a row that does not exist answers: the entity's
+  `NotFoundException`, `404`, through the same single scoped query, so neither the status nor the work done tells a
+  stranger the row exists. The many-owner lookup lists nothing for such an owner, as for a missing one.
+* The check runs before anything else of the route: before the declared type and size are checked, before a byte
+  of the uploaded file is read on the reactive stack, before anything is stored, inspected, derived, written to the
+  current upload or announced. A refused upload or removal leaves no row, no object, no derived file and no
+  `AttachmentStored` or `AttachmentRemoved` event behind.
+* A file added on a generated Vaadin or htmx screen bound to the service in-process is checked the same way, in the
+  owner-only scope, before it reaches the attachment service; a screen bound to the typed client goes through the
+  routes above.
+* An entity with neither `@OwnedBy` nor `@TenantScoped` keeps every route exactly as before: the role `@Secured` names is the only check. A tenant-scoped entity's routes are confined to the caller's tenant the same way (see <<_multi_tenancy>>).
+* An owned entity declaring `@StoreFile` must offer the `FIND_BY_ID` operation, the read the routes narrow the row
+  through; the processor refuses the declaration otherwise.
+
+The generated attachment service itself (`\{Entity}<Name>FileAttachments`) does not check the caller: it is what
+server code, the delete cascade and the owner eraser call, and server code decides for itself whom it acts for.
+
+This follows the OWASP API Security Top 10 2023, API1 (Broken Object Level Authorization), checked 2026-11: the
+right to act on the record is checked in every function that takes a record id from the client, and RFC 9110
+section 15.5.4 lets a server answer `404` instead of `403` to hide that a forbidden resource exists.
+
+[[owner-erasure]]
+== Erasing an owner removes the owner's files
+
+An entity declaring `@OwnedBy` and `@StoreFile` is erased with its files. `OwnedDataErasure.eraseAll(owner)` (and `ReactiveOwnedDataErasure` on R2DBC) asks, for every row the owner owns, each uploaded attachment's generated `\{Entity}<Name>FileAttachments` service to `detachAll`: the attachment rows go, and so do the rows derived from them (renditions) and the `single` attachment's current marker. With `dedupe = Dedupe.CHECKSUM` each file gives its reference back, so an object another owner's file still uses stays.
+
+The rows are removed inside the erasing transaction, before the owner's own rows; the stored objects are not. Deleting an object is not transactional, so the eraser registers the deletion to run **after the transaction commits**: a rolled-back erasure loses neither rows nor objects, and a committed one removes both. When no transaction is active the objects are deleted at once. Every object is tried even if one fails; the failure is raised after all were tried, and by then the rows are already gone, so it names objects to clean up, never data to lose.
+
+This is covered on JPA, Spring Data JDBC, jOOQ and R2DBC, including entities owned through a parent. An attachment derived from another needs no entry of its own.
+
+== The vendor-neutral storage port
+
+The generated controller depends only on the neutral `FileStoragePort` — `store` / `retrieve` / `delete`, with content crossing the seam as an `InputStream`, never buffered whole in memory. `retrieve` comes in two forms: the whole object, and a `ByteRange` of it (see <<_range_requests>>). The framework ships two backends, selected by configuration:
+
+* **Local filesystem** (`file-storage-local`) — the default, writing under a configurable base directory.
+* **S3-compatible object store** (`file-storage-s3`) — an alternative backend for a cloud object store.
+
+An application can supply its own `FileStoragePort` bean to target any other store; the generated endpoints are unchanged. A backend that also implements `FileInventoryPort` (`list`, `stat`, `remove`; all four shipped backends do) can be reconciled with the database: see xref:file-reconcile.adoc[Reconciling stored files].
+
+=== Adding the stack
+
+Each backend has a starter pulling the neutral contract, its Spring wiring and that backend together, so adopting `@StoreFile` is one coordinate:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-file-local")   // server filesystem
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-file-s3")      // S3-compatible store
+----
+
+Moving between stores swaps the coordinate and the `ultima-nexus.file.*` properties, and nothing else — the generated endpoints name only the neutral port. A build that selects its store per environment can take `starter-spring-file`, which aggregates both leaves.
+
+== Reactive stack
+
+When the entity is reactive — it carries `@ExposeReactiveRest` (WebFlux) and `@PersistR2dbc` — `@StoreFile` generates a fully non-blocking file stack instead of the servlet one, chosen automatically from the entity's adapter plan. Nothing else changes on the annotation: the same `@StoreFile` drives both stacks.
+
+The reactive controller streams both ways without blocking the event loop: an upload arrives as a WebFlux `FilePart` whose `Flux<DataBuffer>` chunks are piped to the store as they arrive, and a download is returned as a `Flux<DataBuffer>` streamed straight off the store — a large attachment never materializes in the heap and no thread blocks on I/O. Every endpoint returns a `Mono<ResponseEntity<…>>`. The metadata row is persisted through R2DBC (`R2dbcEntityTemplate`) rather than JPA, so the reactive file stack pulls in no servlet or ORM dependency.
+
+The reactive controller supports `Range` exactly as the servlet one does, answering `206 Partial Content` off a ranged read rather than trimming a whole-object stream.
+
+The reactive controller depends only on the neutral `ReactiveFileStoragePort` — the non-blocking twin of `FileStoragePort` whose methods return a `Flow.Publisher` and whose bytes cross the seam as a `Flow.Publisher<ByteBuffer>`, keeping the port free of any reactive-library type. It carries the same two `retrieve` forms, whole and ranged. The framework ships the two reactive backends, selected by the same `ultima-nexus.file.provider` property:
+
+* **Reactive local filesystem** (`file-storage-local-reactive`) — the default, streaming chunks to and from a `java.nio` directory tree through non-blocking asynchronous file I/O.
+* **Reactive S3-compatible object store** (`file-storage-s3-reactive`) — streaming through the AWS SDK v2 async S3 client (`AsyncRequestBody.fromPublisher` up, `AsyncResponseTransformer.toPublisher` down).
+
+An application can supply its own `ReactiveFileStoragePort` bean to target any other store. No extra dependency is needed for the two shipped backends: each `starter-spring-file-*` carries both its blocking and its reactive backend, and their auto-configurations are mutually exclusive on the web-application type, so exactly one registers and the same starter coordinate serves either stack.
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveRest
+@PersistR2dbc
+@StoreFile
+public record Manifest(@Nullable UUID id, String reference) {}
+----
+
+== Configuration
+
+[source,yaml]
+----
+ultima-nexus:
+  file:
+    provider: local          # local (default) | s3
+    base-path: /var/data/attachments   # local backend root; defaults to a temp dir
+    image:
+      ffmpeg:                # only with file-image-ffmpeg on the classpath
+        executable: ffmpeg   # a path, or a name on the PATH
+        timeout: 30s
+        max-pixels: 100000000
+    audio:
+      ffmpeg:                # only with file-audio-ffmpeg on the classpath: see Audio Renditions
+        executable: ffmpeg
+----
+
+The required modules are `application-contract-file`, `configuration-spring-file`, and the chosen backend (`file-storage-local` or `file-storage-s3`).
+
+== Finding orphaned files
+
+A file whose upload died before its row was recorded, or whose row was deleted by hand, stays in the store. `files reconcile` lists the stored files no row refers to and the rows whose file is gone, and with `--delete` removes the old orphans; it is dry-run by default. See xref:file-reconcile.adoc[Reconciling stored files].
+
+== Typed client
+
+When the entity also carries `@GenerateClient`, the generated typed client gains file methods — `uploadFile`, `listFiles`, `listFilesByOwners` (the listing of many owners in one request), `downloadFile`, `deleteFile`, one set per declared attachment, named after it (`uploadArtworkFile` for `@StoreFile(name = "artwork")`) — that call these endpoints over the vendor-neutral `ClientTransport`, streaming the bytes both ways. A derived attachment gets no upload or delete method, and gains `download<Name>Variant`; an attachment holding one file gains `downloadCurrent<Name>File`; one derived in the background gains `<name>Derivation`, answering where its newest derivation stands (see <<_server_computed_attachments>>). See xref:typed-client.adoc#_file_attachments[Typed Client — File attachments].
+
+== See also
+
+* xref:typed-client.adoc[Typed Client (`@GenerateClient`)] — the file methods that call these endpoints.
+* xref:batch.adoc[Batch Jobs] — file imports stage a multipart upload through the same neutral seam.
+
+== Multi-tenancy
+
+The files of a `@TenantScoped` row are exactly as visible as the row, on every store that confines the row (JPA, Spring Data JDBC, jOOQ and R2DBC), under both strategies (see xref:multi-tenancy.adoc#_supported_stores[Supported stores]). Every generated file route reads the row through the entity's own generated service first, and that by-id read is confined to the request's tenant:
+
+[cols="2,3",options="header"]
+|===
+| Routes | Another tenant naming the row's id gets
+
+| The listing, a download (with or without `Range`), `/current`, `/variants/\{variant}`, `/derivation`, an upload (which also replaces the file of a `single` attachment) and a removal
+| `404`, exactly what a row that does not exist answers
+
+| `/<name>/by-owners`
+| No rows for that owner
+|===
+
+What is guaranteed:
+
+* The check runs before anything else of the route, as for an owned row (see <<owned-files>>): a refused upload or removal leaves no row, no object, no derived file and no `AttachmentStored` or `AttachmentRemoved` event behind.
+* A file added on a generated Vaadin or htmx screen bound to the service in-process reads the row through the same tenant-confined service before it reaches the attachment service.
+* *Objects are the tenant's own.* Every object of a tenant-scoped entity's attachment is stored under its tenant's key prefix, `<tenant>/<id>-<filename>`, whichever store and strategy, on the local and the S3 backends, blocking and reactive, for derived files and renditions too (a background derivation runs under the tenant it was enqueued under). The tenant is written as a path-safe segment (`TenantObjectKey`: every byte outside `A-Z a-z 0-9 - _` is escaped as `%XX`, so `..`, a separator or a control character never reaches a path, and two tenants never share a prefix). Two tenants therefore never share an object, a directory or a bucket key, whatever their row ids are.
+* *Under `ROW_LEVEL`* the file rows are keyed by the row's id, one primary key names one row of one tenant, so a file is reached only through a row found in the caller's tenant; the file table carries no tenant column.
+* *Under `SCHEMA`* the file table, the current-upload table and the deduplication ledger live in each tenant's own schema (the routed connection selects them, and the generated attachment service refuses to run with no tenant bound), and the objects sit under the tenant's prefix of the one bucket, so two tenants' identical record ids and file names never collide.
+* *Deduplication is per tenant* (`dedupe = Dedupe.CHECKSUM`). The ledger of shared objects is the tenant's own, so the cross-user deduplication side channel is closed: whether a file with some content already exists tells a tenant nothing about what another tenant stores, and one tenant's upload never makes another's `deduplicated`. Under `ROW_LEVEL` the ledger table has a `tenant_id` column and the primary key `(tenant_id, content_hash)`, every ledger statement states the tenant of the unit of work and fails closed with `TenantRequiredException` (`400`, `tenant_required`) when none is bound; under `SCHEMA` each schema holds its own ledger. Two uploads of the same bytes by one tenant still share one object and count two references; the same bytes uploaded by two tenants are two objects with one reference each.
+* *`files reconcile` visits each tenant.* Under `SCHEMA` the file tables exist once per schema, so the reconciliation (see xref:file-reconcile.adoc#_tenants[Reconciling stored files - Tenants]) reads each tenant of the application's `TenantDirectory` with that tenant bound and compares that tenant's tables only with the objects under that tenant's prefix: `--delete` can never take another tenant's object. An object under no listed tenant's prefix is reported and never removed. Without a `TenantDirectory` the command refuses to run for these attachments. Under `ROW_LEVEL` the one shared table is read once, as for an entity no tenant owns.
+* *Background derivations follow the tenant.* A job runs under the tenant it was enqueued under (see xref:application:background-jobs.adoc#tenant[background jobs]); under `SCHEMA` each tenant's schema holds a queue of its own and the worker polls the default schema's queue and then each listed tenant's, recording every outcome in the queue the job came from, so the derived files of a tenant are written, recorded and announced in that tenant's schema and prefix. The application must publish a `TenantDirectory`; a worker without one refuses to start rather than leave the jobs of every tenant unrun.
+* An entity both `@OwnedBy` and `@TenantScoped` is narrowed by both: a write still needs the owner-only scope.
+
+The processor refuses, naming the remedy, a tenant-scoped entity with `@StoreFile` that does not offer `FIND_BY_ID`, the read the routes confine the row through.
+
+Shown by `PalletTenantFT` (R2DBC, `ROW_LEVEL`, a tenant-scoped `@StoreFile(name = "note")`) in `example-spring-tenancy-reactive`, `ReceiptFileTenantFT` and `ReceiptDedupeTenantFT` (JPA) in `example-spring-tenancy`, `TenantFileAccessFT`, `ManifestDedupeTenantFT` and `InvoiceDedupeTenantFT` (Spring Data JDBC and jOOQ, `ROW_LEVEL`) in `example-spring-tenancy-relational`, `SchemaFileFT` (Spring Data JDBC and jOOQ, `SCHEMA`) in `example-spring-tenancy-schema` and `SackFileSchemaFT` (R2DBC, `SCHEMA`) in `example-spring-tenancy-schema-reactive`, and `DocketDedupeTenantFT` (R2DBC, `ROW_LEVEL`, deduplicated) in `example-spring-tenancy-reactive`. Checked 2026-11: the OWASP Multi-Tenant Security Cheat Sheet (tenant-prefixed object keys, per-tenant keys for shared stores) and the cross-user deduplication attacks (Harnik, Pinkas and Shulman-Peleg) that a per-tenant ledger answers.

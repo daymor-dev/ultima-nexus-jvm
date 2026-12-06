@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.saga.initialize-schema",
+      "type": "java.lang.Boolean",
+      "description": "Whether the saga-log tables are created at startup when missing. Set to false when the generated migration chain (sagas) owns the table.",
+      "defaultValue": true
+    }
+  ]
+}

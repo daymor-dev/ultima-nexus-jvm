@@ -1,5 +1,12 @@
-name: sakura-boot
-version: 'latest'
-title: Sakura Boot
+name: ultima-nexus-jvm
+version: latest
+title: Ultima Nexus JVM
 nav:
   - modules/ROOT/nav.adoc
+  - modules/domain/nav.adoc
+  - modules/processors/nav.adoc
+  - modules/application/nav.adoc
+  - modules/adapter/nav.adoc
+  - modules/infrastructure/nav.adoc
+  - modules/starters/nav.adoc
+  - modules/test/nav.adoc

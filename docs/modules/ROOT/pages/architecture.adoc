@@ -1,0 +1,207 @@
+= Architecture
+:description: Hexagonal architecture in Ultima Nexus JVM — layers, dependency rules, and practical guidance.
+
+Ultima Nexus JVM implements **hexagonal architecture** (also called Ports & Adapters), ensuring that business logic remains independent from technical concerns.
+
+== The Hexagonal Model
+
+[source]
+----
+                    ┌─────────────────────────────────────────────────────┐
+                    │                Configuration Layer                  │
+                    │  ┌─────────────────────────────────────────────┐    │
+                    │  │       Infrastructure & Adapter Layers       │    │
+                    │  │  ┌─────────────────────────────────────┐    │    │
+                    │  │  │         Application Layer            │    │    │
+                    │  │  │  ┌─────────────────────────────┐    │    │    │
+                    │  │  │  │       Domain Layer           │    │    │    │
+                    │  │  │  │    (No Dependencies)         │    │    │    │
+                    │  │  │  └─────────────────────────────┘    │    │    │
+                    │  │  └─────────────────────────────────────┘    │    │
+                    │  └─────────────────────────────────────────────┘    │
+                    └─────────────────────────────────────────────────────┘
+
+                    Dependencies flow INWARD only →
+----
+
+== Layer Overview
+
+[%autowidth.stretch,cols="1,2,2,1"]
+|===
+| Layer | Responsibility | Can depend on | Modules
+
+| **Domain**
+| Core business logic and entities. Pure Java — no framework annotations.
+| Nothing (zero dependencies)
+| `domain-*`
+
+| **Application**
+| Use case definitions. Ports (interfaces) for input and output. Contracts (DTOs).
+| Domain
+| `application-*`
+
+| **Adapter**
+| Translates between external formats and application logic. Input/output transformations.
+| Application, Domain
+| `adapter-*`
+
+| **Infrastructure**
+| Technical implementations: Spring Data repositories, services, MVC controllers, serializers.
+| Application, Domain
+| `infrastructure-*`
+
+| **Configuration**
+| Wires everything together. Spring Boot auto-configuration.
+| All layers
+| `configuration-*`
+
+| **Starter**
+| Dependency aggregation bundles. No code -- just dependency management.
+| All layers
+| `starter-*`
+
+| **Annotation**
+| Compile-time annotations that drive code generation (`@GenerateEntity`, `@GenerateStack`, `@GenerateApplication`, and per-layer annotations).
+| Nothing (zero dependencies)
+| `annotation-jvm`
+
+| **Processor**
+| Annotation processors that generate hexagonal layers at compile time. No reflection, no runtime proxies.
+| Annotation
+| `processor-*`
+|===
+
+== The Dependency Rule
+
+The single most important rule in hexagonal architecture:
+
+[IMPORTANT]
+====
+**Dependencies must point inward.** Inner layers cannot depend on outer layers.
+====
+
+[cols="1,1,1"]
+|===
+| Layer | Allowed Imports | Forbidden Imports
+
+| Domain
+| `java.*`, `jspecify`
+| Spring, Jakarta, other layers
+
+| Application
+| Domain
+| Infrastructure, Adapter
+
+| Adapter
+| Application, Domain
+| Infrastructure
+
+| Infrastructure
+| Application, Domain
+| Adapter
+|===
+
+== Why This Matters
+
+=== Testability
+
+Domain and application logic can be tested in pure unit tests — no Spring context, no database, no HTTP server.
+
+=== Flexibility
+
+Swap PostgreSQL for MongoDB by replacing the infrastructure layer. Business logic doesn't change.
+
+=== Maintainability
+
+Clear boundaries prevent "spaghetti architecture" where everything depends on everything.
+
+=== Framework Independence
+
+Your business logic survives framework upgrades. Migrating from Spring Boot 3 to 4? Only the infrastructure layer changes.
+
+== Ports and Adapters
+
+The application layer defines **ports** — interfaces that describe what the application needs:
+
+* **Input ports**: What the outside world can ask the application to do (e.g., `InputPortSave`, `InputPortFindById`)
+* **Output ports**: What the application needs from the outside world (e.g., `OutputPortSave`, `OutputPortFindById`)
+
+The infrastructure and adapter layers provide **implementations**:
+
+* **Infrastructure**: Implements output ports with real technology (Spring Data JPA repositories)
+* **Adapters**: Implement input ports by translating between external formats and application models
+
+[source,java]
+----
+// Application layer — defines the contract
+public interface OutputPortFindById<I, M> {
+    M findById(I id);
+}
+
+// Infrastructure layer — implements with Spring Data
+@NoRepositoryBean
+public interface RepositoryFindById<M, I>
+    extends Repository<M, I>, OutputPortFindById<I, M> {
+
+    @Override
+    Optional<M> findById(I id);
+}
+----
+
+== Practical Mapping
+
+|===
+| What you're building | Where it goes | Why
+
+| Entity class (`Company`)
+| Domain
+| Business concept, no framework dependencies
+
+| Service interface
+| Application (input port)
+| Defines the use case contract
+
+| Repository interface
+| Application (output port)
+| Defines the data access contract
+
+| Spring Data repository
+| Infrastructure
+| Implements the output port with JPA
+
+| Service implementation
+| Infrastructure
+| Orchestrates ports to fulfill use cases
+
+| REST controller
+| Infrastructure
+| Handles HTTP and delegates to services
+
+| Request/response DTOs
+| Application (contracts)
+| Data transfer objects for layer boundaries
+
+| Auto-configuration
+| Configuration
+| Wires beans together
+
+| Starter dependency
+| Starter
+| Bundles modules for easy consumption
+|===
+
+== Code Generation as an Alternative
+
+The annotation processor layer provides an alternative to hand-writing every hexagonal layer. Instead of manually creating entity, repository, output port, service, input adapter, and controller classes, you can annotate a single record and let the processor generate the entire stack at compile time.
+
+This does not bypass the architecture -- the generated code follows the same hexagonal rules as hand-written code. It just automates the repetitive parts.
+
+Code generation supports customization through inheritance. Place a per-layer annotation on your own interface or abstract class, and the processor generates an implementation that extends your type while adding standard CRUD methods. Your custom methods are inherited by the generated class. This lets you mix generated and hand-written logic in the same layer without giving up either. See xref:annotation-processors.adoc#custom-base-mode[Custom Base Mode] for details.
+
+== Further Reading
+
+* xref:domain:index.adoc[Domain Layer] — Pure business logic
+* xref:application:index.adoc[Application Layer] — Ports and contracts
+* xref:adapter:index.adoc[Adapter Layer] — Input/output transformations
+* xref:infrastructure:index.adoc[Infrastructure Layer] — Spring implementations
+* xref:starters:index.adoc[Starters] — Dependency bundles

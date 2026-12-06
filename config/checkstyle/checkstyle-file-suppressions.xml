@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<!DOCTYPE suppressions PUBLIC
+        "-//Checkstyle//DTD SuppressionFilter Configuration 1.2//EN"
+        "https://checkstyle.org/dtds/suppressions_1_2.dtd">
+
+<suppressions>
+    <!-- Performance tests use magic numbers in JMH annotations -->
+    <suppress files="[\\/]performanceTest[\\/]" checks="MagicNumber"/>
+    <suppress files="[\\/]performanceTest[\\/]" checks="ConstantName"/>
+    <suppress files="QueryConfig\.java" checks="RecordComponentNumber"/>
+    <suppress files="AdapterPlan\.java" checks="RecordComponentNumber"/>
+    <suppress files="AdapterPlan\.java" checks="MethodCount"/>
+    <suppress files="AdapterPlan\.java" checks="ParameterNumber"/>
+    <suppress files="ClientOperationDescriptor\.java" checks="RecordComponentNumber"/>
+    <suppress files="SpringRestApi\.java" checks="WhitespaceAround"/>
+</suppressions>

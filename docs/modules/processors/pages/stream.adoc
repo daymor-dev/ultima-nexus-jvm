@@ -1,0 +1,233 @@
+= Live Change Feeds (`@ExposeStream`)
+:description: A client-facing live feed of an entity's committed changes, delivered over Server-Sent Events. One annotation turns the entity's existing domain events into a stream a UI subscribes to, so a view updates the instant a change commits — without polling.
+:toc:
+:toclevels: 3
+
+A change feed pushes a notification to connected clients every time an entity changes — "this row was created", "that row was deleted" — so a dashboard or list view updates live instead of polling. `@ExposeStream` is the streaming member of the `@Expose*` transport family: where `@ExposeRest` drives the use cases over request/response HTTP, `@ExposeStream` exposes the entity's committed changes as a one-way feed.
+
+== One annotation
+
+`@ExposeStream` rides the entity's existing domain-event stream, so it is paired with `@Events`:
+
+[source,java]
+----
+@GenerateStack
+@ExposeStream
+@Events
+@PersistJpa
+public record LiveOrder(@Nullable UUID id, String reference) {}
+----
+
+This generates a `GET /live-orders/stream` endpoint. A client subscribes once and receives a `ChangeEvent` for every create, update, and delete to a `LiveOrder` as it commits. The base path is the entity's REST resource path, so the stream sits beside the entity's other endpoints at `\{basePath}/stream`.
+
+`@ExposeStream` requires `@Events`: the feed streams the entity's committed change events, so the entity must publish them. An entity that declares `@ExposeStream` without `@Events` is rejected at compile time with an actionable diagnostic.
+
+[[dependencies]]
+== Dependencies and generated names
+
+An `@ExposeStream` project needs no hand-added artifact when it builds on a framework starter. The starter of each stack already carries the change-feed backend and the controller base the generated code compiles against:
+
+[cols="2,3"]
+|===
+|Stack |Carried by
+
+|Servlet (Spring MVC)
+|`starter-spring-base` (and so every servlet archetype starter): `spring-web-mvc-stream`, `spring-changefeed`, `configuration-spring-changefeed`
+
+|Reactive (WebFlux)
+|`starter-spring-reactive` (and so the reactive archetype starters): `spring-webflux-stream`, `spring-changefeed`, `configuration-spring-changefeed`
+|===
+
+The generated controller is `\{Entity}StreamController` on both stacks, and the name says nothing about the web stack. What differs is the base it implements: `MvcControllerStream` on a servlet entity, `ReactiveControllerStream` on a reactive one (the processor picks it from the entity's persistence adapter). Both render events through the same `StreamEvents`, so the wire format below is identical. An application that assembles its own dependency list instead of using a starter adds those three artifacts for its stack by hand. `MvcControllerStream` and the `spring-web-mvc-stream` artifact keep their names: a hand-written controller that implements them still compiles, and the artifact also holds the encoding the reactive base reuses; a project regenerated against this release switches to the reactive base on its own.
+
+== The neutral contract
+
+The feed is built on a vendor-neutral contract that names no transport and no reactive library. A subscriber connects to `ChangeFeedPort`, which hands back a JDK-native `Flow.Publisher`:
+
+[source,java]
+----
+public interface ChangeFeedPort {
+
+    Flow.Publisher<ChangeEvent> subscribe(ChangeFeedRequest request);
+}
+----
+
+Each committed change is a `ChangeEvent` carrying the entity type, the id that changed, the lifecycle kind, and — for a create or update — the entity snapshot the client renders without a follow-up fetch. A delete carries no payload, only the id, so a client knows which row to drop.
+
+[source,java]
+----
+public record ChangeEvent(String entityType, String entityId, EventType kind, @Nullable Object payload) {}
+----
+
+Because the contract is `Flow.Publisher`, the neutral core never depends on a reactive library. The framework's event bridge translates each committed `EntityEvent` into a `ChangeEvent` after the write commits, so a subscriber never sees a change that later rolled back.
+
+A backend that can resume a subscriber implements `SequencedChangeFeedPort`, which adds `subscribeSequenced(request, lastSequence)`: it hands back `SequencedChange` items (a change with its feed sequence, or a resync signal) and is what the SSE controllers use to honour `Last-Event-ID`. A plain `ChangeFeedPort` still works: the stream then carries the entity id as the SSE id and cannot resume.
+
+== Server-Sent Events
+
+The default — and, in this release, the only generated — transport is Server-Sent Events. SSE is the right fit for a change feed: it is one-way (server to client), HTTP-native, works through ordinary proxies, and reconnects automatically, resuming from the last event id.
+
+The generated controller returns a `Flux<ServerSentEvent<Object>>` at `text/event-stream`, a return type Spring renders on both the servlet and the reactive web stacks.
+
+[[wire-format]]
+=== Wire format
+
+A client of any language implements the feed from this description alone. The request is `GET \{basePath}/stream` with `Accept: text/event-stream`, plus the usual `Authorization` header when the entity is `@Secured`, and, on a reconnect, a `Last-Event-ID` header. The response is a standard SSE stream (`id:`, `event:`, `data:` lines, a blank line ending each event). There are two kinds of event.
+
+*A change* —
+
+[cols="1,3"]
+|===
+|`id`
+|The feed sequence number of the change: a decimal integer that strictly increases with every change the server publishes (across all entity types, so a client sees increasing but not contiguous numbers). It starts at the server's start-up time in microseconds, so it stays below 2^53 and a restarted server never reuses an earlier number.
+
+|`event`
+|The lifecycle kind in lowercase: `created`, `updated` or `deleted`.
+
+|`data`
+|The JSON of one `ChangeEvent`: `{"entityType":"LiveOrder","entityId":"<id>","kind":"UPDATED","payload":{...}}`. `payload` is the entity snapshot for a create or update and `null` for a delete, which carries only the id. `kind` is the upper-case enum name.
+|===
+
+[source]
+----
+id:1790000000042
+event:updated
+data:{"entityType":"LiveOrder","entityId":"7b1f...","kind":"UPDATED","payload":{"id":"7b1f...","reference":"A-1"}}
+----
+
+*A resync* —
+
+[cols="1,3"]
+|===
+|`event`
+|`resync`
+
+|`id`
+|The server's current head sequence.
+
+|`data`
+|`{"sequence":<head>,"reason":"replay-window-exceeded"}`
+|===
+
+[source]
+----
+id:1790000000310
+event:resync
+data:{"sequence":1790000000310,"reason":"replay-window-exceeded"}
+----
+
+A client that receives `resync` discards what it knows of the entity, reloads it (for instance from the entity's REST list) and keeps the connection open: live changes follow, numbered after `sequence`.
+
+[[resume]]
+=== Resuming after a disconnect
+
+The in-process feed keeps its latest changes in a bounded in-memory replay buffer. A browser `EventSource` (and any client that follows the SSE specification) reconnects automatically and sends the `id` of the last event it saw as `Last-Event-ID`. The server then answers in one of three ways:
+
+* *No `Last-Event-ID`* (a first connection): live changes only, nothing is replayed.
+* *An id still inside the buffer*: every change after it that the caller may read is replayed in order, then the stream continues live. Nothing is skipped and nothing is repeated.
+* *An id the buffer cannot replay* — older than the retained window, from before the last server restart (or from another instance), or not a sequence number at all (an id from a client written against the older entity-id format): a single `resync` event, then live changes. The client reloads the entity state instead of resuming.
+
+Replay honours ownership and tenancy exactly as the live feed does: a resumed client is only replayed the changes it is entitled to read.
+
+The buffer is sized by `ultima-nexus.changefeed.replay-size` (default `1000`, minimum `1`): the number of latest changes, across all entities, that can be replayed. Size it for the longest disconnect worth resuming at your change rate; a longer disconnect costs one reload, not correctness. The buffer lives in the JVM: it is lost on restart, and a multi-instance deployment behind a load balancer should either route a client to one instance or accept a `resync` when a reconnect lands on another (sequences are per process, so a number from another instance is recognised as unreplayable rather than misread).
+
+[source,javascript]
+----
+const feed = new EventSource("/live-orders/stream");   // reconnects with Last-Event-ID by itself
+feed.addEventListener("updated", e => upsertRow(JSON.parse(e.data)));
+feed.addEventListener("deleted", e => dropRow(JSON.parse(e.data).entityId));
+feed.addEventListener("resync", () => reloadEverything());
+----
+
+A client that is not a browser (the SSE reader in a mobile or desktop app) keeps the last `id` it processed and sends it back as `Last-Event-ID` on every reconnect.
+
+The generated Kotlin Multiplatform client does this for you: an `@ExposeStream` entity's client gets a `changes()` flow with reconnect, backoff and `Last-Event-ID` resume built in (see xref:ROOT:multiplatform-client.adoc#stream[Following Changes Live]).
+
+`@ExposeStream(transport = WEBSOCKET)` is a declared option for a deployment that already speaks WebSocket, but it is not yet generated; selecting it is rejected at compile time. Use the default SSE transport, which delivers the same feed.
+
+== Security and multi-tenancy
+
+The feed composes with the rest of the stack automatically:
+
+* *Security* — the stream endpoint has its own path, so a `@Secured` entity streams only to a caller authorized for that path, enforced by the framework's security filter chain exactly as for the entity's REST reads.
+* *Multi-tenancy* — a `@TenantScoped` entity routes each change only to subscribers of the owning tenant. The feed reads the current tenant at publish time and fans a change out only to matching subscriptions.
+* *Row ownership* — an `@OwnedBy` entity streams each caller only the changes to the rows its REST list would return. See <<owned-entities>>.
+
+[[owned-entities]]
+=== Owned entities
+
+`@ExposeStream` composes with `@OwnedBy`. The feed applies the same rule as the entity's generated list: the subscriber's `OwnershipScope` is resolved from the authenticated principal when the stream opens, and a change reaches the subscriber only when that scope may read the changed row. A user never receives another user's events.
+
+A row opened to named subjects reaches them too. The audience also carries the row's second subject (`alsoReadableBy`) and the identity a read grant opens (`readableVia`): the subscriber named in the second-subject property receives the row's events, and so does a grantee, for as long as the grant holds. A servlet stream asks again for the subscriber's granted rows for every change, so revoking a share (or moving it out of the status it holds in) stops the delivery at once, without the client reconnecting. A reactive stream resolves the grants when it opens: a grant revoked meanwhile takes effect when the client reconnects.
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+@Events
+@ExposeStream
+@Secured(readRoles = "USER", writeRoles = "USER")
+@OwnedBy("owner")
+public record LiveNote(@Nullable UUID id, String text, @Nullable String owner) {}
+----
+
+The publishing side stamps every change with the row's audience (`ChangeAudience`): the owner read from the committed snapshot by the entity's declared owner path, and the published flag when `publishedProperty` is declared. The subscribing side compares it with the scope:
+
+[cols="2,3"]
+|===
+|Row of the changed entity |Delivered to
+
+|owned by the subscriber
+|the subscriber
+
+|owned by another subject
+|that subject only
+
+|owned by another subject, `publishedProperty` flag set
+|every subscriber whose scope includes published rows, as the REST list does
+
+|no owner (a shared row), `sharedReadable = true` (the default)
+|every subscriber, owned or not
+
+|no owner, `sharedReadable = false`
+|nobody; a shared row of such an entity is a defect and is not broadcast
+
+|owner cannot be read from the snapshot
+|nobody (the feed fails closed)
+|===
+
+There is no separate administrator rule: a role listed in `sharedRoles` may *write* shared rows, and the scope the framework resolves for it is the scope the REST list uses, so the feed shows precisely what the list shows. An entity owned through a parent (`@OwnedThrough`) follows its parent's owner and published flag, read through the child's parent reference; a child whose snapshot does not carry the parent reaches nobody.
+
+An anonymous or unresolvable caller gets the closed scope and receives nothing. An entity that declares no `@OwnedBy` is unchanged: its feed is shared, narrowed only by tenant. The generated controller wires this on both stacks: on the servlet stack the scope is resolved on the request thread, on the reactive stack from the Reactor context inside the returned stream.
+
+An in-process subscriber that is not a caller (a live frontend view inside the same application) opens the feed without a scope and sees every change; it reloads through the data accessor, which applies the caller's scope itself.
+
+== Frontend consumption
+
+Any client — a browser `EventSource`, a mobile app, another service — subscribes to the SSE endpoint and reacts to changes directly. The framework's own generated frontend also consumes the feed to live-update its views: pair `@ExposeStream` with `@GenerateFrontend(live = true)` and the generated list view refreshes the instant a change commits anywhere, with no polling.
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+@Events
+@ExposeStream
+@GenerateFrontend(live = true)
+public record LiveOrder(@Nullable UUID id, String reference) {}
+----
+
+Each renderer live-updates the way that fits it:
+
+* *Vaadin* enables server push on the live view's UI and subscribes to the change feed; every committed change reloads the grid over the push channel. Push is enabled per live view, so an application with no live entity keeps push off.
+* *htmx* installs the htmx Server-Sent-Events extension on the list, pointed at the entity's stream endpoint, and reloads the list fragment on each change event.
+
+Both bindings reload through the view's data accessor rather than trusting a pushed row, so a burst of changes coalesces into one refresh and the view never renders a partial update. In the *mono-repo* (SERVICE) binding the view subscribes to the in-process change feed; in the *multi-repo* (CLIENT) binding it consumes the remote entity's stream endpoint over Server-Sent Events. `live = true` requires the entity to expose a stream (mono-repo) — the compiler reports a clear error otherwise.
+
+== Fan-out scope
+
+The default backend fans out *in-process*: a change on a JVM reaches every subscriber connected to that JVM. This is exactly right for a single-instance deployment. A multi-instance deployment that needs a change on instance A to reach a client on instance B backs the feed with a broker-backed change-feed bean, which replaces the in-process default — the neutral `ChangeFeedPort` contract stays the same, so no generated code changes.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence]
+* xref:notifications.adoc[Notifications]

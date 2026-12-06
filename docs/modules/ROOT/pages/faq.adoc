@@ -1,0 +1,142 @@
+= FAQ
+:description: Frequently asked questions about Ultima Nexus JVM.
+
+== General
+
+=== What Java version is required?
+
+Java **{java-version}** or later. The framework uses modern Java features and is compiled with the latest LTS release.
+
+=== Does Ultima Nexus lock me into Spring Boot?
+
+The domain and application layers are framework-independent. Only the infrastructure layer uses Spring. If you ever need to migrate, your business logic stays the same.
+
+== Architecture
+
+=== Why hexagonal architecture?
+
+It provides clear separation of concerns, makes business logic testable in isolation, and allows you to change technical implementations without touching core logic. See xref:architecture.adoc[Architecture] for details.
+
+=== Can I use only some modules?
+
+Yes. The framework is modular — pick only the layers and features you need. See xref:modules-overview.adoc[Modules Overview] for the full catalog.
+
+== Build
+
+=== Checkstyle/PMD/SpotBugs fails with zero warnings. Is that intentional?
+
+Yes. Zero-tolerance quality checks are a core design decision. Fix all warnings — don't suppress them unless there's a documented technical reason. See xref:ultima-nexus-jvm-check::customization.adoc[Quality Customization].
+
+=== Integration tests fail. What's wrong?
+
+Integration tests use H2 in-memory and should not require Docker. If they fail, check your test configuration. Functional and performance tests require Docker for the database. Ensure Docker is running:
+
+[source,bash]
+----
+docker info
+----
+
+=== The build is slow. How can I speed it up?
+
+Enable Gradle caching and parallel execution in `gradle.properties`:
+
+[source,properties]
+----
+org.gradle.caching=true
+org.gradle.parallel=true
+org.gradle.configuration-cache=true
+org.gradle.vfs.watch=true
+org.gradle.workers.max=6
+org.gradle.jvmargs=-Xmx2g -Xms256m -XX:MaxMetaspaceSize=384m -XX:+UseParallelGC -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError
+kotlin.daemon.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=256m
+----
+
+See xref:configuration.adoc#_build_memory_tuning[Build Memory Tuning] for details on these settings.
+
+IMPORTANT: Never delete `.gradle/configuration-cache/`. Gradle handles invalidation automatically.
+
+== Annotation Processors
+
+=== Where is the generated code?
+
+Look in `build/generated/sources/annotationProcessor/java/main/`.
+
+=== Can I customize the generated code?
+
+Yes. The framework is highly customizable -- you generate what you want, write what you want, and mix both freely. There are three approaches:
+
+* **Custom base mode** (recommended): Place a Tier 1 annotation (`@GenerateService`, `@GenerateController`, etc.) on your own interface or abstract class. The processor generates an `Impl` class that extends/implements your type, inheriting your custom methods and adding the CRUD methods. This is the most natural way to add custom logic while keeping generated CRUD.
++
+[source,java]
+----
+@GenerateService
+public interface CompanyService {
+    default CompanyReport generateReport(UUID id) {
+        return new CompanyReport();
+    }
+}
+// Generates CompanyServiceImpl: your custom method + CRUD methods
+----
+
+* **Per-layer annotations**: Use Tier 1 annotations individually instead of `@GenerateStack`, and hand-write only the layers that need custom logic. For example, generate the entity and repository but write the service from scratch.
+
+* **Full manual**: Skip code generation entirely and implement the framework interfaces by hand. The hexagonal architecture works the same way whether the code is generated or written.
+
+See xref:annotation-processors.adoc#custom-base-mode[Custom Base Mode] for the full reference.
+
+=== What is the difference between @GenerateEntity, @GenerateStack, and @GenerateApplication?
+
+They are three tiers of code generation:
+
+* **Tier 1** (`@GenerateEntity`, `@GenerateRepository`, `@GenerateOutputPort`, `@GenerateService`, `@GenerateInputAdapter`, `@GenerateController`): Generate individual layers. Use when you want fine-grained control.
+* **Tier 2** (`@GenerateStack`): Generates all six layers at once for a single entity. Equivalent to applying all Tier 1 annotations.
+* **Tier 3** (`@GenerateApplication`): Generates complete CRUD stacks for multiple entities defined as inner types, plus a `@SpringBootApplication` main class.
+
+See xref:annotation-processors.adoc[Annotation Processors] for the full reference.
+
+=== Can I select which CRUD operations to generate?
+
+Yes. All annotations accept an `operations` attribute with a subset of `CrudOperation` values: `SAVE`, `FIND_BY_ID`, `EXISTS_BY_ID`, `UPDATE_BY_ID`, `PATCH_BY_ID`, `DELETE_BY_ID`. For example:
+
+[source,java]
+----
+@GenerateStack(operations = { CrudOperation.SAVE, CrudOperation.FIND_BY_ID })
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+=== What is the `ultima-nexus-jvm-application` plugin?
+
+It is a zero-dependency bundle Gradle plugin (`dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application`) that sets up everything needed for an Ultima Nexus application in one line:
+
+[source,kotlin]
+----
+plugins {
+    alias(libs.plugins.ultimanexus.jvm.bundle.ultima.nexus.jvm.application)
+}
+// No dependencies block needed — the plugin adds the starter, annotation, and processor.
+----
+
+The plugin includes: Spring Boot native application setup, quality checks, testing, Lombok, the Ultima Nexus starter, annotation module, and annotation processor. See xref:ultima-nexus-jvm-gradle-plugins::misc-plugins.adoc[Bundle Plugins] for configuration options.
+
+== AI Coding Assistants
+
+=== How does Ultima Nexus work with AI coding assistants?
+
+The annotation processor system is designed to be AI-friendly. An AI assistant can define an entire application by writing a single `@GenerateApplication` class with inner records. The generated code follows strict hexagonal architecture rules, so AI-generated definitions are architecturally correct by construction.
+
+For manual implementations, the framework's clear layer boundaries (domain, application, adapter, infrastructure) give AI assistants well-defined rules about what belongs where. The project's CLAUDE.md and rules files provide explicit architectural constraints.
+
+=== Does the generated code follow the same quality standards?
+
+Yes. Generated code passes the same Checkstyle, PMD, and SpotBugs checks as hand-written code. Quality is enforced at compile time, not by convention.
+
+== GraalVM
+
+=== Does native image work out of the box?
+
+Mostly yes, because the framework avoids reflection. Some libraries in your application may still need GraalVM configuration hints. The Spring Boot native support handles most cases automatically.
+
+== Getting Help
+
+* **GitHub Issues**: https://github.com/daymor-dev/ultima-nexus-jvm/issues[Report bugs and request features^]
+* **Discussions**: https://github.com/daymor-dev/ultima-nexus-jvm/discussions[Ask questions^]

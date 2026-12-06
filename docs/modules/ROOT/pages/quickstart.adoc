@@ -1,912 +1,205 @@
-= Quickstart
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot quickstart page documentation
+= Quick Start
+:description: Build your first REST API with Ultima Nexus JVM in 5 minutes.
+:keywords: quickstart, tutorial, getting started, rest api
 
-The quickstart documentation will demonstrate how to install and use Sakura Boot to create a simple rest API application.
+Build a fully functional REST API with CRUD operations in under 5 minutes.
 
 == Prerequisites
 
-See xref:requirements.adoc[] for prerequisites.
+* **Java {java-version}** or later (https://adoptium.net[Download^])
+* **Docker** (for integration and functional tests)
+* A build tool: **Gradle** (recommended) or **Maven**
 
-== Project structure
+== Step 1: Create a New Project
 
-Multiple structures are possible when working with Sakura Boot. +
-For this quickstart rest API project, the structure is as follows:
+Use https://start.spring.io[Spring Initializr^] to create a new project with:
 
-[listing]
+* **Project**: Gradle - Kotlin DSL
+* **Language**: Java
+* **Spring Boot**: {spring-version}
+* **Java**: {java-version}
+* **Dependencies**: Spring Web, Spring Data JPA, PostgreSQL Driver
+
+Or create the project manually with this structure:
+
+[source]
 ----
-📂 project <.>
-  📂 src <.>
-    📂 main
-        📂 java <.>
-            📂 com.example.demo <.>
-                📂 business <.>
-                    📄 SimpleDto.java
-                    📄 SimpleMapper.java
-                    📄 SimpleService.java
-                📂 persistence <.>
-                    📄 SimpleEntity.java
-                    📄 SimpleRepository.java
-                📂 presentation <.>
-                    📄 SimpleController.java
-                    📄 SimpleFilter.java
-                    📄 SimpleModel.java
-                    📄 SimpleModelAssembler.java
-                📄 DemoApplication.java <.>
-        📂 resources <.>
-            📄 application.properties
-            📄 application.yml
-  📄 build.gradle.kts <.>
-  📄 settings.gradle.kts <.>
-  📄 pom.xml <.>
-  📄 docker-compose.yml <.>
+my-app/
+  build.gradle.kts
+  settings.gradle.kts
+  gradle.properties
+  src/main/java/com/example/myapp/
+  src/main/resources/
+  docker-compose.yaml
 ----
 
-<.> The root directory of the project.
-<.> Contains the source code of the project.
-<.> Contains the java code.
-<.> The java code must be in the package com.example.demo (replace to the actual package name).
-<.> The business layer of the application (here the services, mappers, and DTOs).
-<.> The persistence layer of the application (here the entities and repositories).
-<.> The presentation layer of the application (here the controllers, filters, and models).
-<.> The application entry point.
-<.> Contains the resources configuration files.
-<.> The build file (for Gradle).
-<.> The settings file (for Gradle).
-<.> The pom file (for Maven).
-<.> The docker compose file (optional).
+== Step 2: Configure Gradle
 
-IMPORTANT: To initialize a Spring Boot application, go to https://start.spring.io/[window=_blank].
-From there, it will be easier to create a new project.
-
-== Installation
-
-To install with predefined dependencies for a production-ready application, add one starter to the project dependencies:
-
-* With Maven:
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql.
-
-[,xml,subs=+attributes]
+.settings.gradle.kts
+[source,kotlin,subs="attributes+"]
 ----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-basic</artifactId>
-    <version>{release-version}</version>
-</dependency>
+pluginManagement {
+    repositories {
+        mavenLocal()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+plugins {
+    // One plugin to rule them all
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-settings") version "{plugins-version}"
+}
 ----
 
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, ehcache3 as cache provider, and a runtime postgresql.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-all-module</artifactId>
-    <version>{release-version}</version>
-</dependency>
-----
-
-* With Gradle:
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql.
-
-[,kotlin,subs=+attributes]
-----
-implementation("dev.daymor.sakura-boot:sakura-boot-starter-predefined-basic:{release-version}")
-----
-
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, ehcache3 as cache provider, and a runtime postgresql.
-
-[,kotlin,subs=+attributes]
-----
-implementation("dev.daymor.sakura-boot:sakura-boot-starter-predefined-all-module:{release-version}")
-----
-
-TIP: Maven is recommended for developers who never use both Maven and Gradle.
-
-Here is a simple pom.xml file that includes the predefined all module starter with lombok, spring boot devtools, and spring boot docker compose:
-
-[,xml,subs=+attributes]
-.pom.xml
-----
-<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-  xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
-  <modelVersion>4.0.0</modelVersion>
-  <parent>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-parent</artifactId>
-    <version>{spring-version}</version>
-    <relativePath/>
-  </parent>
-  <groupId>com.example</groupId>
-  <artifactId>demo</artifactId>
-  <version>0.0.1-SNAPSHOT</version>
-  <name>demo</name>
-  <description>Demo project for Sakura Boot</description>
-  <properties>
-    <java.version>{java-version}</java.version>
-  </properties>
-  <dependencies>
-    <dependency>
-        <groupId>dev.daymor.sakura-boot</groupId>
-        <artifactId>sakura-boot-starter-predefined-all-module</artifactId>
-        <version>{release-version}</version>
-    </dependency>
-
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-devtools</artifactId>
-      <scope>runtime</scope>
-      <optional>true</optional>
-    </dependency>
-    <dependency>
-      <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-docker-compose</artifactId>
-      <scope>runtime</scope>
-      <optional>true</optional>
-    </dependency>
-    <dependency>
-      <groupId>org.projectlombok</groupId>
-      <artifactId>lombok</artifactId>
-      <optional>true</optional>
-    </dependency>
-    <dependency>
-        <groupId>org.hibernate.orm</groupId>
-        <artifactId>hibernate-jpamodelgen</artifactId>
-        <scope>provided</scope>
-    </dependency>
-    <dependency>
-        <groupId>org.mapstruct</groupId>
-        <artifactId>mapstruct-processor</artifactId>
-        <version>{mapstruct-version}</version>
-        <scope>provided</scope>
-    </dependency>
-  </dependencies>
-
-  <build>
-    <plugins>
-      <plugin>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-maven-plugin</artifactId>
-        <configuration>
-          <excludes>
-            <exclude>
-              <groupId>org.projectlombok</groupId>
-              <artifactId>lombok</artifactId>
-            </exclude>
-          </excludes>
-        </configuration>
-      </plugin>
-      <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-compiler-plugin</artifactId>
-            <version>3.10.0</version>
-            <configuration>
-                <source>{java-version}</source>
-                <target>{java-version}</target>
-                <annotationProcessorPaths>
-                    <path>
-                        <groupId>org.hibernate.orm</groupId>
-                        <artifactId>hibernate-jpamodelgen</artifactId>
-                    </path>
-                    <path>
-                        <groupId>org.mapstruct</groupId>
-                        <artifactId>mapstruct-processor</artifactId>
-                        <version>{mapstruct-version}</version>
-                    </path>
-                    <path>
-                        <groupId>org.projectlombok</groupId>
-                        <artifactId>lombok</artifactId>
-                    </path>
-                </annotationProcessorPaths>
-            </configuration>
-        </plugin>
-    </plugins>
-  </build>
-</project>
-----
-
-Here is an equivalent simple build.gradle.kts.
-
-[,kotlin,subs=+attributes]
 .build.gradle.kts
+[source,kotlin]
 ----
 plugins {
-  java
-  id("org.springframework.boot") version "{spring-version}"
-  id("io.spring.dependency-management") version "1.1.6"
-}
-
-group = "com.example"
-version = "0.0.1-SNAPSHOT"
-
-java {
-  toolchain {
-    languageVersion = JavaLanguageVersion.of({java-version})
-  }
-}
-
-configurations {
-  compileOnly {
-    extendsFrom(configurations.annotationProcessor.get())
-  }
-}
-
-repositories {
-  mavenCentral()
-}
-
-dependencies {
-  implementation("dev.daymor.sakura-boot:sakura-boot-starter-predefined-all-module:{release-version}")
-  compileOnly("org.projectlombok:lombok")
-  developmentOnly("org.springframework.boot:spring-boot-devtools")
-  developmentOnly("org.springframework.boot:spring-boot-docker-compose")
-  annotationProcessor("org.projectlombok:lombok")
-  annotationProcessor("org.hibernate.orm:hibernate-jpamodelgen")
-  annotationProcessor("org.mapstruct:mapstruct-processor:{mapstruct-version}")
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application")
 }
 ----
 
-== Configuration
+That's it — no dependencies block needed. The `ultima-nexus-jvm-application` bundle automatically includes:
 
-The configuration of the project, like any Spring Boot application, is done in the application.properties (or application.yml) file.
+* Spring Boot 4.0 with native image support
+* Quality checks (Checkstyle, PMD, SpotBugs, formatting)
+* Testing infrastructure (unit, integration, functional, performance)
+* Lombok annotation processing
+* The Ultima Nexus starter (with Spring Data JPA, Spring Web, PostgreSQL)
+* The Ultima Nexus annotation module (`@GenerateStack`, `@GenerateApplication`, etc.)
+* The Hibernate-aware annotation processor
 
-The Spring Boot properties can be configured in this file with the new Sakura Boot properties.
+NOTE: Declare framework plugins without a version, including in a version catalog alias; see xref:installation.adoc#_plugin_versions_are_pinned_for_you[Plugin Versions Are Pinned for You]. A multiplatform module also needs Google's repository in `pluginManagement`; see xref:installation.adoc#_multiplatform_consumers_plugin_repositories[Multiplatform Consumers].
 
-Here is an example of an application.properties file.
+TIP: To use the minimal starter without predefined dependencies (PostgreSQL, Jackson, etc.), set `ultimaNexusJvm.usePredefinedStarter=false` in your `gradle.properties`.
 
-[,properties]
-.application.properties
+.gradle.properties
+[source,properties]
 ----
-# SPRING
-spring.application.name = demo
-spring.threads.virtual.enabled = true
-# activate virtual threads
+# Project identity
+rootProjectName=my-app
+groupId=com.example
+version=0.1.0-SNAPSHOT
+projectStructureDepth=3
 
-# APPLICATION INFORMATION (Sakura Boot properties for openapi module)
-application.info.name = demo
-application.info.version = 1.0.0
-
-# SPRING DOC
-springdoc.api-docs.path = /api-docs
-springdoc.swagger-ui.path = /swagger-docs.html
-springdoc.swagger-ui.operationsSorter = method
-springdoc.remove-broken-reference-definitions = false
-
-# Controller
-server.servlet.context-path = /api
-
-# Cache
-sakuraboot.cache.active_L2_cache = true
-# Sakura Boot property to activate L2 cache
-spring.jpa.properties.hibernate.cache.use_second_level_cache = true
-
-# Database
-spring.jpa.open-in-view = false
-spring.datasource.url = jdbc:postgresql://postgres:5432/database
-spring.datasource.username = sa
-spring.datasource.password = password
-
-# LOG
-logging.file.path = ./log/
-logging.file.name = ${logging.file.path}${spring.application.name}.log
-
-# Debug
-spring.jpa.hibernate.ddl-auto = create-drop
-#spring.jpa.show-sql = true
-#sakuraboot.exception.showStackTrace = true
-#logging.level.com.example.demo = DEBUG
-#logging.level.dev.daymor.sakuraboot = DEBUG
-#logging.level.root = warn
+# Gradle 9.x performance settings (recommended)
+org.gradle.parallel=true
+org.gradle.caching=true
+org.gradle.configuration-cache=true
+org.gradle.vfs.watch=true
+org.gradle.workers.max=6
+org.gradle.jvmargs=-Xmx2g -Xms256m -XX:MaxMetaspaceSize=384m -XX:+UseParallelGC -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError
+kotlin.daemon.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=256m
 ----
 
-Those properties are all optional or with a default value. +
-But it can be a good start for any application. +
-The Sakura Boot properties work with their related modules.
-If the module is not used by the application, it can be removed.
+== Step 3: Set Up the Database
 
-CAUTION: For a production-ready application, remove the spring.jpa.hibernate.ddl-auto property.
+Create a `docker-compose.yaml` in your project root.
+Spring Boot Docker Compose support is included automatically by the Ultima Nexus plugin — the container starts when you run `bootRun` and stops on shutdown.
 
-== Create the application
-
-The next part is to write the application code. +
-The application will use UUID as the primary key of the entity.
-It is possible to use any other primary key (e.g., Long, String, etc).
-
-=== Application class
-
-First, the DemoApplication.java will be the same as any Spring Boot application.
-
-[,java]
-.DemoApplication.java
+.docker-compose.yaml
+[source,yaml]
 ----
-@SpringBootApplication
-public class DemoApplication {
-
-    public static void main(final String[] args) {
-
-        SpringApplication.run(DemoApplication.class, args);
-    }
-}
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: myapp
+      POSTGRES_USER: myapp
+      POSTGRES_PASSWORD: myapp
+    ports:
+      - "5432:5432"
 ----
 
-=== Entity
-
-Then, the entity in SimpleEntity.java will contain all the information that needs to be stored in the database.
-
-NOTE: An entity is equivalent to one table in the database.
-
-[,java]
-.SimpleEntity.java
+.src/main/resources/application.properties
+[source,properties]
 ----
-package com.example.demo.persistence;
+spring.application.name=my-app
+spring.datasource.url=jdbc:postgresql://localhost:5432/myapp
+spring.datasource.username=myapp
+spring.datasource.password=myapp
+ultima-nexus.persistence.schema-mode=update
+----
 
-import java.io.Serial;
-import java.util.List;
+== Step 4: Create Your Entity
+
+Create a single record — the framework generates the entire CRUD stack.
+
+.src/main/java/com/example/myapp/Company.java
+[source,java]
+----
+package com.example.myapp;
+
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
 import java.util.UUID;
+import lombok.Builder;
+import org.jspecify.annotations.Nullable;
 
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-
-import org.apache.commons.lang3.tuple.Pair;
-import org.hibernate.annotations.Cache;
-import org.hibernate.annotations.CacheConcurrencyStrategy;
-
-import dev.daymor.sakuraboot.basic.persistence.AbstractBasicEntity;
-
-@Entity
-@Cache(usage = CacheConcurrencyStrategy.READ_WRITE)
-public class SimpleEntity extends AbstractBasicEntity<UUID> {
-
-    @Serial
-    private static final long serialVersionUID = 412728107151504660L;
-
-    @Id
-    @GeneratedValue(strategy = GenerationType.UUID)
-    @Column(nullable = false)
-    private UUID id;
-
-    private String name;
-
-    // No arg constructor, getters, etc. if lombok is not used.
-}
-----
-
-For lombok users, add the annotation on top of the class:
-
-[,java]
-----
-@Getter
-@NoArgsConstructor(access = AccessLevel.PACKAGE)
-@AllArgsConstructor(access = AccessLevel.PRIVATE)
 @Builder(toBuilder = true)
-@Entity
-@Cache(usage = CacheConcurrencyStrategy.READ_WRITE)
+@GenerateStack
+public record Company(@Nullable UUID id, @Nullable String name) {}
 ----
 
-CAUTION: Lombok can help reduce the boilerplate code but needs to be used carefully. see xref:lombok.adoc[]
+The `@GenerateStack` annotation processor generates at compile time:
 
-=== Repository
+* `CompanyEntity` — JPA entity with `@Entity`, `@Id`, equals/hashCode, builder
+* `CompanyRepository` — Spring Data JPA repository interface
+* `CompanyOutputPort` — the composed port interface the service injects
+* `CompanyPersistenceAdapter` — `@Component` implementing `CompanyOutputPort`, delegating to the repository
+* `CompanyService` — `@Service` delegating to output port
+* `CompanyInputAdapter` — `@Component` with Adaptable chains
+* `CompanyController` — `@RestController` at `/companies`
 
-The repository in SimpleRepository.java will be very similar to a Spring Boot repository.
+== Step 5: Run the Application
 
-[,java]
-.SimpleRepository.java
+[source,bash]
 ----
-package com.example.demo.persistence;
-
-import java.util.UUID;
-
-import dev.daymor.sakuraboot.specification.api.persistence.CriteriaRepository;
-
-public interface SimpleRepository extends CriteriaRepository<SimpleEntity, UUID> {}
-----
-
-WARNING: Here the repository uses the CriteriaRepository interface.
-If the filtering support is not needed, use the dev.daymor.sakuraboot.basic.api.persistence.BasicRepository interface instead.
-
-=== Service
-
-The service in SimpleService.java can change based on the modules that are used.
-
-Here is an example of the service that uses all the modules.
-
-[,java]
-.SimpleService.java
-----
-package com.example.demo.business;
-
-import java.util.UUID;
-
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.stereotype.Service;
-
-import dev.daymor.sakuraboot.cache.api.Cacheable;
-import dev.daymor.sakuraboot.cache.api.CachingUtil;
-import dev.daymor.sakuraboot.log.api.Loggable;
-import dev.daymor.sakuraboot.mapper.api.Mappable;
-import dev.daymor.sakuraboot.specification.api.business.CriteriaService;
-import dev.daymor.sakuraboot.specification.api.business.SpecificationBuilder;
-
-import com.example.demo.persistence.SimpleEntity;
-import com.example.demo.persistence.SimpleRepository;
-import com.example.demo.presentation.SimpleFilter;
-
-@Service
-public class SimpleService
-    implements CriteriaService<SimpleEntity, UUID, SimpleFilter>, Cacheable,
-    Mappable<Simple, SimpleDto>, Loggable {
-
-    private final SimpleRepository repository;
-
-    private final ObjectMapper objectMapper;
-
-    private final SpecificationBuilder<SimpleEntity> specificationBuilder;
-
-    private final CachingUtil cachingUtil;
-
-    private final SimpleMapper mapper;
-
-    @Override
-    public Class<Simple> getEntityClass() {
-
-        return Simple.class;
-    }
-
-    @Override
-    public String[] getCacheNames() {
-
-        return new String[] {
-            "Simple"
-        };
-    }
-
-    @Override
-    public Class<SimpleDto> getDtoClass() {
-
-        return SimpleDto.class;
-    }
-
-    // Required arg constructor, getters, etc. if lombok is not used.
-}
-----
-
-Here is an example of the service that doesn’t use modules.
-
-[,java]
-.SimpleService.java
-----
-package com.example.demo.business;
-
-import java.util.UUID;
-
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.stereotype.Service;
-
-import dev.daymor.sakuraboot.basic.api.business.BasicService;
-
-import com.example.demo.persistence.SimpleEntity;
-import com.example.demo.persistence.SimpleRepository;
-import com.example.demo.presentation.SimpleFilter;
-
-@Service
-public class SimpleService implements BasicService<SimpleEntity, UUID> {
-
-    private final SimpleRepository repository;
-
-    private final ObjectMapper objectMapper;
-
-    @Override
-    public Class<Simple> getEntityClass() {
-
-        return Simple.class;
-    }
-
-    // Required arg constructor, getters, etc. if lombok is not used.
-}
-----
-
-For lombok users, add the annotation on top of the class:
-
-[,java]
-----
-@Getter
-@RequiredArgsConstructor
-@Service
-----
-
-=== Controller
-
-The controller in SimpleController.java can change based on the modules that are used.
-
-Here is an example of the controller that uses all the modules.
-
-[,java]
-.SimpleController.java
-----
-package com.example.demo.presentation;
-
-import java.util.UUID;
-
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
-
-import dev.daymor.sakuraboot.hypermedia.api.Hypermedia;
-import dev.daymor.sakuraboot.log.api.Loggable;
-import dev.daymor.sakuraboot.specification.api.presentation.CriteriaController;
-
-import com.example.demo.business.SimpleDto;
-import com.example.demo.business.SimpleService;
-import com.example.demo.persistence.SimpleEntity;
-
-@RestController
-@RequestMapping("/simples")
-public class SimpleController
-    implements CriteriaController<SimpleEntity, UUID, SimpleDto, SimpleFilter>,
-    Hypermedia<SimpleDto, SimpleModelAssembler>, Loggable {
-
-    private final SimpleService service;
-
-    private final SimpleModelAssembler modelAssembler;
-
-    public Class<SimpleDto> getDataClass() {
-
-        return SimpleDto.class;
-    }
-
-    // Required arg constructor, getters, etc. if lombok is not used.
-}
-----
-
-Here is an example of the controller that doesn’t use modules.
-
-[,java]
-.SimpleController.java
-----
-package com.example.demo.presentation;
-
-import java.util.UUID;
-
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
-
-import dev.daymor.sakuraboot.basic.api.presentation.BasicController;
-
-import com.example.demo.business.SimpleService;
-import com.example.demo.persistence.SimpleEntity;
-
-@RestController
-@RequestMapping("/simples")
-public class SimpleController
-    implements BasicController<SimpleEntity, UUID, SimpleEntity> {
-
-    private final SimpleService service;
-
-    // Required arg constructor, getters, etc. if lombok is not used.
-}
-----
-
-For lombok users, add the annotation on top of the class:
-
-[,java]
-----
-@Getter
-@RequiredArgsConstructor
-@RestController
-@RequestMapping("/simples")
-----
-
-=== Modules
-
-For an application without modules or that contains only Logging and/or Caching, it is already finished!
-
-For an application with Filtering, Mapping, or Hypermedia, follow the next step.
-
-==== Filtering
-
-An application with filtering needs a filter file, it will be the SimpleFilter.java.
-
-Here is an example of the filter file.
-
-[,java]
-.SimpleFilter.java
-----
-package com.example.demo.presentation;
-
-import java.io.Serial;
-import java.util.List;
-import java.util.UUID;
-
-import org.apache.commons.lang3.tuple.Pair;
-
-import dev.daymor.sakuraboot.specification.api.presentation.filters.NumberFilter;
-import dev.daymor.sakuraboot.specification.presentation.AbstractBasicFilter;
-import dev.daymor.sakuraboot.specification.presentation.filters.NumberFilterImpl;
-import dev.daymor.sakuraboot.specification.presentation.filters.TextFilterImpl;
-
-public class SimpleFilter extends AbstractBasicFilter<NumberFilter<UUID>> {
-
-    @Serial
-    private static final long serialVersionUID = 6855588215573683251L;
-
-    private final Boolean distinct;
-
-    private final Boolean inclusive;
-
-    private final NumberFilterImpl<Long> id;
-
-    private final TextFilterImpl name;
-
-    // Required arg constructor, getters, etc. if lombok is not used.
-}
-----
-
-For lombok users, add the annotation on top of the class:
-
-[,java]
-----
-@Builder(toBuilder = true)
-@RequiredArgsConstructor
-@Getter
-@EqualsAndHashCode(callSuper = true)
-----
-
-And add ``@EqualsAndHashCode.Exclude`` to the first three fields of the class.
-
-==== Mapping
-
-An application with mapping needs a DTO and a mapper file, it will be the SimpleDto.java and SimpleMapper.java.
-
-Here is an example of the DTO file.
-
-[,java]
-.SimpleDto.java
-----
-package com.example.demo.business;
-
-import java.io.Serial;
-import java.util.List;
-import java.util.UUID;
-
-import org.apache.commons.lang3.tuple.Pair;
-
-import dev.daymor.sakuraboot.mapper.dto.AbstractBasicDto;
-
-public class SimpleDto extends AbstractBasicDto<UUID> {
-
-    @Serial
-    private static final long serialVersionUID = 2152253389776242470L;
-
-    private final Long id;
-
-    private final String name;
-
-    // Required arg constructor, getters, etc. if lombok is not used.
-}
-----
-
-For lombok users, add the annotation on top of the class:
-
-[,java]
-----
-@Builder(toBuilder = true)
-@Jacksonized
-@Getter
-----
-
-Here is an example of the mapper file.
-
-[,java]
-.SimpleMapper.java
-----
-package com.example.demo.business;
-
-import org.mapstruct.Mapper;
-
-import dev.daymor.sakuraboot.mapper.api.BasicMapper;
-
-import com.example.demo.persistence.SimpleEntity;
-
-@Mapper(config = BasicMapper.class)
-public interface SimpleMapper extends BasicMapper<SimpleEntity, SimpleDto> {}
-----
-
-==== Hypermedia
-
-An application with hypermedia needs a model and model assembler file, it will be the SimpleModel.java and SimpleModelAssembler.java.
-
-WARNING: In this quickstart example, the hypermedia uses the DTO, if the application doesn’t use the Mapping module, then it is possible to replace the DTO by the entity.
-
-Here is an example of the model file.
-
-[,java]
-.SimpleModel.java
-----
-package com.example.demo.presentation;
-
-import java.io.Serial;
-
-import org.springframework.hateoas.server.core.Relation;
-
-import dev.daymor.sakuraboot.hypermedia.AbstractBasicModel;
-
-import com.example.demo.business.SimpleDto;
-
-@Relation(collectionRelation = "simples")
-public class SimpleModel extends AbstractBasicModel<SimpleDto> {
-
-    @Serial
-    private static final long serialVersionUID = 8417617898954960134L;
-
-    public SimpleModel(final SimpleDto data) {
-
-        super(data);
-    }
-}
-----
-
-Here is an example of the model assembler file.
-
-[,java]
-.SimpleModelAssembler.java
-----
-package com.example.demo.presentation;
-
-import java.util.function.Function;
-
-import org.springframework.stereotype.Component;
-
-import dev.daymor.sakuraboot.hypermedia.AbstractBasicModelAssembler;
-
-import com.example.demo.business.SimpleDto;
-
-@Component
-public class SimpleModelAssembler
-    extends AbstractBasicModelAssembler<SimpleDto, SimpleModel> {
-
-    protected SimpleModelAssembler() {
-
-        super(SimpleController.class, SimpleModel.class, "simples");
-    }
-
-    @Override
-    protected Function<SimpleDto, SimpleModel> instantiateModel() {
-
-        return SimpleModel::new;
-    }
-}
-----
-
-The simple application with all the modules is now ready to be used.
-
-== Usage
-
-=== Execute the application
-
-To run the application, execute the following command on a terminal in a root directory of the project:
-
-For Gradle:
-
-[]
-----
+# Build and run (Docker Compose starts automatically)
 ./gradlew bootRun
 ----
 
-For Maven:
+== Step 6: Test Your API
 
-[]
+Your REST API is now live at `http://localhost:8080/api/companies`. The framework mounts the REST API under `/api` by default (configurable via `ultima-nexus.web.api-prefix`), keeping it separate from the generated frontend — see xref:configuration.adoc#api-prefix[the API path configuration].
+
+[source,bash]
 ----
-./mvnw spring-boot:run
-----
+# Create a company
+curl -X POST http://localhost:8080/api/companies \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Acme Corp"}'
 
-=== Use the application
+# List all companies
+curl http://localhost:8080/api/companies
 
-After running the application, it will be available at localhost. +
-Because the property server.servlet.context-path is set to /api, the application will be available at http://localhost:8080/api.
+# Get by ID (replace with actual UUID)
+curl http://localhost:8080/api/companies/{id}
 
-For this application the simple entity is available at http://localhost:8080/api/simples.
+# Update
+curl -X PUT http://localhost:8080/api/companies/{id} \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Acme Corporation"}'
 
-The application will support the common http methods (POST, GET, PUT, PATCH, DELETE). +
-Example of usage:
-
-.application usage
-[#responsive-table]
-|===
-|Method |Url |Body
-
-|POST
-|http://localhost:8080/api/simples
-|{"name": "demo"}
-
-|GET
-|http://localhost:8080/api/simples
-|
-
-|GET by id
-|http://localhost:8080/api/simples/id
-|
-
-|PUT by id
-|http://localhost:8080/api/simples/id
-|{"id": id, "name": "demo"}
-
-|PATCH by id
-|http://localhost:8080/api/simples/id
-|{"id": id, "name": "demo"}
-
-|DELETE by id
-|http://localhost:8080/api/simples/id
-|
-|===
-
-=== Docker
-
-If the application uses spring-boot-docker-compose, the file docker-compose.yml is necessary in the root directory of the project.
-It needs to contain at least the database container.
-
-Here is an example of the docker compose file:
-
-[,yaml]
-.docker-compose.yml
-----
-services:
-  database:
-    image: 'postgres:alpine'
-    container_name: demo-postgres
-    ports:
-      - '5432'
-    environment:
-      - 'POSTGRES_USER=sa'
-      - 'POSTGRES_DB=database'
-      - 'POSTGRES_PASSWORD=password'
+# Delete
+curl -X DELETE http://localhost:8080/api/companies/{id}
 ----
 
-TIP: This file is only used to run the application locally.
+== What Just Happened?
 
-To build the docker image, execute the following command on a terminal in a root directory of the project:
+With a single entity class and one annotation, Ultima Nexus:
 
-For Gradle:
+1. Generated a **repository** implementing all CRUD operations via Spring Data JPA
+2. Generated a **service** that orchestrates business logic through hexagonal ports
+3. Generated a **controller** exposing RESTful endpoints
+4. Applied **hexagonal architecture** — your entity lives in the domain layer, isolated from framework concerns
+5. Wired everything together via Spring Boot auto-configuration
 
-[]
-----
-./gradlew bootBuildImage
-----
+No reflection was used. The generated code is plain Java that you can inspect in `build/generated/sources/`.
 
-For Maven:
+== Next Steps
 
-[]
-
-----
-./mvnw spring-boot:build-image
-----
-
-== Next steps
-
-For more information on how to build and run a Spring Boot application, see https://spring.io/guides/gs/spring-boot[here,window=_blank].
-
-For more information about the spring-boot-docker-compose for local development with docker support, see https://docs.spring.io/spring-boot/reference/features/dev-services.html#features.dev-services.docker-compose[here,window=_blank].
-
-The quickstart application creates only one entity.
-The next step could be to add more entities with the necessary fields.
-For each new entity follow the same steps.
-
-When building an application with different entities, it is possible to create relations between them. +
-For more information, see the xref:relationship.adoc[] section.
-
-When building an application, it is important to also create tests. +
-Sakura Boot provides a test framework that can be used to test the application.
-It supports unit tests, integration tests, and functional tests. +
-For more information, see the xref:testing.adoc[] section.
-
-To customize the configuration for the application requirements, see the xref:configuration.adoc[] section.
-
-The quickstart application uses no module or all of them, but in a real application it can be more complex than that.
-For example, all entities don’t need caching. +
-To learn more about all the different modules, see the xref:modules.adoc[] section.
-
-If the quickstart section is not sufficient, other examples are available at the xref:examples.adoc[] section.
+* xref:installation.adoc[Installation] — Detailed dependency setup and starter selection
+* xref:architecture.adoc[Architecture] — Understand the hexagonal layers
+* xref:examples.adoc[Examples] — Walkthrough of the full example project
+* xref:testing.adoc[Testing] — Add unit, integration, and functional tests

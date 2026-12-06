@@ -1,0 +1,141 @@
+= Reconciling Stored Files (`files reconcile`)
+:description: files reconcile compares what a file store holds with what the generated @StoreFile tables record: it lists the stored files no row refers to (orphans) and the rows whose file is missing, and with an explicit flag removes the orphans older than a grace period. Dry-run by default, the same on every storage backend, bounded in memory.
+:toc:
+:toclevels: 3
+
+A `@StoreFile` upload writes the bytes to the store and then records a row; a delete removes the row and then the bytes. Neither is one transaction, so over the years a store collects *orphans* (files no row refers to: an upload that died between the two writes, a database restored under the store, a delete from before the framework removed files with the row) and a table can name a file that is gone (*dangling rows*). `files reconcile` finds both and, when asked, removes the orphans.
+
+It is a base capability of the framework's command-line transport: a command, a service you can call, no predefined policy. Nothing runs by itself; nothing is deleted unless the command line says so.
+
+== Running it
+
+[source,shell]
+----
+java -jar app.jar files reconcile                            # list orphans and rows without a file; deletes nothing
+java -jar app.jar files reconcile --format json              # the same, as one JSON document
+java -jar app.jar files reconcile --delete                   # remove the orphans older than 24 hours
+java -jar app.jar files reconcile --delete --grace-period PT48H --bucket track
+----
+
+`starter-spring-file-local` and `starter-spring-file-s3` bring the command (module `file-reconcile`) together with the command-line runtime that runs it (`configuration-spring-cli`), so an application on either starter needs nothing else. An application that assembles the file modules itself adds both: with `file-reconcile` alone the command is registered but nothing runs it, and `java -jar app.jar files reconcile` starts the application as a server instead. The command is registered with the other command groups and runs only when the application is started with a command (see xref:cli.adoc[Command-line transport]).
+
+Settings for the run itself (the database, the store's root, a port) are the application's own, given as environment variables, because every argument after the command word belongs to the command:
+
+[source,shell]
+----
+SERVER_PORT=0 ULTIMANEXUS_FILE_BASEPATH=/srv/files java -jar app.jar files reconcile --delete
+----
+
+`SERVER_PORT=0` keeps a web application from taking the port of the instance that is serving. After a command has run, the application ends with the command's exit status (turn that off with `ultima-nexus.cli.exit-after-command=false`). An application started with Spring options only (`--server.port=0`) is not a command invocation and keeps running.
+
+[cols="1m,3",options="header"]
+|===
+| Option | Effect
+
+| --delete
+| Remove the orphans older than the grace period. Without it nothing is changed.
+
+| --grace-period=<ISO-8601>
+| How old an unreferenced file must be to count as an orphan. Default `PT24H`, at least `PT1M`.
+
+| --format=text\|json
+| The report format. Default `text`.
+
+| --bucket=<name>
+| Look only at this bucket; repeat for several. Default: every bucket an attachment declares. An unknown bucket is a usage error.
+
+| --allow-empty-tables
+| With `--delete`, also remove from a bucket whose tables record no key at all (see <<_what_is_never_removed>>).
+|===
+
+=== Exit status
+
+[cols="1m,3",options="header"]
+|===
+| Code | Meaning
+
+| 0
+| The store and the tables agree, or every orphan was removed.
+
+| 1
+| Orphans or rows without a file remain (a dry run that found something, or a delete that left dangling rows).
+
+| 2
+| The arguments are wrong (a bad grace period, an unknown bucket or format).
+
+| 3
+| The run failed, a removal failed, or a bucket was refused. The report written so far stays; standard error says why.
+|===
+
+== What it compares
+
+Every `@StoreFile` attachment generates a bean (`\{Entity}<Name>FileTables`) saying which bucket its files go to and which tables record their keys: the file table and, for `dedupe = Dedupe.CHECKSUM`, also the ledger of shared objects. Attachments sharing a bucket have their tables pooled. A stored file is an orphan when no table of its bucket records its key; a row is dangling when its key names no stored file. Only the buckets the attachments declare are looked at: a store shared with other things is not swept.
+
+The store is read through `FileInventoryPort` (`list`, `stat`, `remove`), implemented by all four shipped backends (local and S3, blocking and reactive), never through a path, so the command is the same on every backend. A custom `FileStoragePort` that also implements `FileInventoryPort` is reconciled too; one that does not makes the command fail with a message saying so. The tables are read with plain SQL through the application's `JdbcClient` (JPA, Spring Data JDBC, jOOQ) or `DatabaseClient` (R2DBC), so a tenant filter or an owner filter cannot hide a row from the comparison. Declare your own `StoredFileReferences` bean to read them another way.
+
+[#_tenants]
+== Tenants
+
+The attachments of a `@TenantScoped` entity keep their objects under the tenant's key prefix (`<tenant>/...`, see xref:file-storage.adoc#_multi_tenancy[File storage - Multi-tenancy]). What the command reads depends on the strategy:
+
+* Under `ROW_LEVEL` the file tables are shared by every tenant and read once, exactly as for an entity no tenant owns.
+* Under `SCHEMA` every tenant's schema holds its own file table, current-upload table and deduplication ledger, so one reading sees one tenant. The command runs once per tenant of the application's `TenantDirectory` bean: it binds the tenant (the routing data source or connection factory then selects that tenant's schema, and the R2DBC reader writes the tenant into the context of each query), reads that tenant's tables and looks only at the objects under that tenant's prefix. An orphan of one tenant is therefore decided from that tenant's rows alone, and a removal can never reach an object of another tenant.
+* An object under the prefix of no listed tenant (a tenant the directory no longer lists, or an object with no tenant prefix) is reported as an orphan with the detail "outside the key prefix of every tenant; never removed", and never removed, whatever `--delete` says.
+* The command refuses to run for these attachments when the application publishes no `TenantDirectory` (and enables the tenancy runtime), naming the bean to publish, and a bucket declared by an attachment of both kinds is refused when the reconciler is created: the first is read once per schema, the second once, so one pass would take the other's objects for orphans. Give each its own bucket.
+
+== What is never removed
+
+Removing is the dangerous half, so it is guarded at each step. These are tested guarantees, not intentions:
+
+* *Dry run by default.* Nothing is removed without `--delete`.
+* *A referenced file.* A file whose key some row records is never a candidate.
+* *An upload in flight.* An upload stores its bytes before it records its row, so a young unreferenced file may be an upload that has not finished. A file younger than the grace period is counted and left alone. The grace period has a floor of one minute; choose it longer than your slowest upload, including a retried one. It is measured from the file's last-modified time against the clock of the machine running the command, so keep the clocks of the application and an S3-compatible store in step.
+* *A race with an upload.* Each candidate is looked at again just before it is removed: still there, not written since it was listed, and still unreferenced. A row recorded since the scan, or the same key written again, saves the file, and it is reported as `changed`.
+* *The wrong database.* If the tables of a bucket record no key at all while the bucket holds files, the usual cause is a command run against an empty or wrong database, which would make every file look like an orphan. The bucket is then refused: its orphans are listed, none is removed, and the exit status is `3`. `--allow-empty-tables` overrides it for the genuine case of a store whose rows are all gone.
+* *Other buckets.* Buckets no attachment declares are not listed.
+* *Links.* The local backend never follows a symbolic link: not the bucket directory, not a directory inside it, not a file. A link planted in the store is neither listed nor removed through, and a bucket or key that climbs out of the root names nothing.
+* *Hostile names.* Control characters in a key are escaped in the text report and in JSON strings, so a file name cannot forge a report line or break the document.
+
+A removal that fails is reported (`failed`) and the run goes on with the next file.
+
+== Memory
+
+The listing is lazy: the local backend walks the directory tree and the S3 backends ask for one page of at most 1000 keys at a time. Keys are checked against the tables in batches of 500, rows are read a page at a time by id, and the report is written as findings arrive. Memory does not grow with the size of the store or of the tables.
+
+== The report
+
+`text` writes one line per finding, orphans first, then rows without a file, then a summary. `json` writes one document, element by element:
+
+[source,json]
+----
+{"dryRun":true,"gracePeriod":"PT24H","buckets":["recording_audio"],"orphans":[
+{"bucket":"recording_audio","key":"stray/a.mp3","size":123,"lastModified":"2026-10-01T00:00:00Z","outcome":"REPORTED","detail":null}],
+"danglingRows":[
+{"attachment":"RecordingAudio","table":"recording_audio_file","id":"…","ownerId":"…","bucket":"recording_audio","key":"k"}],
+"summary":{"referenced":3,"young":1,"orphans":1,"orphanBytes":123,"deleted":0,"changed":0,"failed":0,"danglingRows":1,"refusedBuckets":[],"clean":false}}
+----
+
+An orphan's `outcome` is `REPORTED` (left in place), `DELETED`, `CHANGED` (saved at the last look) or `FAILED` (`detail` says why).
+
+Rows without a file are only reported: no command here changes a row. Deciding what a missing file means for its owner is the application's business.
+
+== Calling it from code
+
+The command is a thin layer over `FileReconciler`, which an application can call itself, for example from an administrator endpoint or a scheduled job:
+
+[source,java]
+----
+ReconcileSummary summary = reconciler.run(ReconcileOptions.removing(Duration.ofDays(2)), listener);
+----
+
+`listener` receives each orphan, refusal and dangling row as it is found (every orphan before the first dangling row), so a caller decides how much to keep.
+
+== Authorisation
+
+The command is a process on the host: whoever can run the application with the database credentials and the store can run it, exactly as for any other command group. No HTTP endpoint is generated; an application that exposes the reconciler over HTTP must protect that endpoint itself. Switch the command off with `ultima-nexus.file.reconcile.enabled=false`.
+
+== Not covered
+
+* Keys are compared exactly as stored. A table that records a key in another form than the store lists it (a leading `./`, a doubled slash) would make that file look like an orphan; the keys the framework generates are always in the store's own form.
+* A table in a non-default schema is read by its unqualified name, through the application's own connection and search path.
+* Pagination of rows is by the id column with `LIMIT`, which PostgreSQL, H2, MySQL and SQLite support.

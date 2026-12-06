@@ -1,0 +1,165 @@
+= Outbound HTTP Client (`@CallHttp`)
+:description: @CallHttp fulfils an entity's write output ports by calling a downstream HTTP service instead of persisting — a peer of the JPA and messaging output adapters. The core depends only on a vendor-neutral HttpClientPort, so the HTTP client backend is swappable.
+:toc:
+:toclevels: 3
+
+`@CallHttp` makes an entity's writes go out over HTTP. Instead of persisting through JPA or publishing to a broker, the generated output adapter forwards each write to a downstream service — `save` to `POST`, `updateById` to `PUT`, `deleteById` to `DELETE`. It is the symmetric peer of the xref:transports.adoc[JPA and messaging output adapters]: the same use-case core, a different driven adapter.
+
+== When to use it
+
+Use `@CallHttp` when the entity's system of record lives behind another HTTP service and this application is a façade or orchestrator over it — a REST surface that accepts writes and relays them to a downstream API, with no local database for that entity.
+
+[source,java]
+----
+@GenerateStack
+@CallHttp(service = "billing", path = "/invoices")
+public record Invoice(@Nullable UUID id, String amount) {}
+----
+
+A `POST /invoices` to this application drives the write; the generated `InvoiceOutputPort` calls the `billing` service at its configured base URL + `/invoices`. Naming an output adapter replaces the JPA default, so this entity has no persistence.
+
+== Configuration
+
+`@CallHttp(service = "…")` names a *logical* service, never a URL. The base URL and timeouts for that service are configured at runtime, so the same generated adapter targets different hosts per environment:
+
+[source,yaml]
+----
+ultima-nexus:
+  http:
+    services:
+      billing:
+        base-url: https://billing.internal
+        connect-timeout: 2s
+        read-timeout: 30s
+----
+
+The `path` member is appended to the service base URL; an entity-level `id` is appended for `updateById` and `deleteById` (`/invoices/\{id}`).
+
+[#timeouts]
+=== Timeouts
+
+Every service listed under `ultima-nexus.http.services` is called with its own timeouts, on both the blocking `RestClient` backend and the reactive `WebClient` backend:
+
+[cols="1,1,3"]
+|===
+|Property |Default |Bounds
+
+|`connect-timeout`
+|`2s`
+|Establishing the connection to the service.
+
+|`read-timeout`
+|`30s`
+|Waiting for the service's response.
+|===
+
+The framework builds one client per listed service, once, from the same Spring Boot client configuration every other call uses (`spring.http.clients.*`: client library, SSL bundle, redirects), with only the two timeouts replaced. A service listed only to set its timeouts — its addresses coming from a discovery registry — still gets them. A service that is not listed at all, such as one resolved purely from a registry, is called with the `spring.http.clients.connect-timeout` / `read-timeout` values, or the client library's own defaults when those are unset.
+
+Size `read-timeout` from how long a successful call to that service takes, not from how long you are willing to wait: a caller blocked on a slow downstream holds a request thread, a connection and a transaction for the whole time.
+
+[#customization]
+=== Customization and precedence
+
+Both backends build their own clients — one shared, one per listed service — the way Spring Boot builds its auto-configured builders (`RestClient.Builder` for the blocking `RestClient` backend, `WebClient.Builder` for the reactive `WebClient` one), in layers where each later one overrides the earlier:
+
+. **Framework defaults** — the per-service `connect-timeout` / `read-timeout` above (2 and 30 seconds unless set), and the HTTP/1.1 route for cleartext calls described <<http-version,below>>.
+. **Spring Boot settings** — the request factory (blocking) or connector (reactive) comes from the client library and `spring.http.clients.*` Boot configured (SSL bundle, redirects, and the timeouts of any service not listed). On the reactive side, a `ClientHttpConnector` bean Boot or you registered is the shared client's connector.
+. **Application customizers** — every `RestClientCustomizer` bean (blocking) or `WebClientCustomizer` bean (reactive), Boot's own (message converters or codecs, observation) and yours, applied last in `@Order` order.
+
+A customizer therefore has the last word on the framework's clients exactly as it has on Boot's: it can add an interceptor, a filter or a default header, or replace the request factory, the connector or the exchange function altogether. The framework does not derive its clients from the builder beans, so declaring a `RestClient.Builder` or `WebClient.Builder` bean of your own does not reach them — register a customizer instead. The typed-client `RestClient` transport is built the same way — see xref:typed-client.adoc#timeouts[Typed client timeouts].
+
+Spring Boot applies its shared `ClientHttpConnector` to a `WebClient.Builder` through a `WebClientCustomizer` of its own. The reactive backend leaves that one customizer out: it already starts from the same connector, and applying it last would replace a listed service's connector — and its timeouts — with the shared one. Every other `WebClientCustomizer` is applied.
+
+[#reactive-client]
+=== Reactive client
+
+The reactive backend's `WebClientCustomizer` beans come from Spring Boot's WebClient support (`spring-boot-webclient`), which the backend brings with it, so Boot's codecs and client observations reach the framework's `WebClient`s. Its shared connector is the `ClientHttpConnector` Boot registered, or else one created from the detected library (`spring.http.clients.reactive.connector`) and `spring.http.clients.*`. A listed service gets a connector of its own, built from the same connector library and settings with its two timeouts.
+
+[#http-version]
+=== HTTP version on cleartext and TLS
+
+The default `RestClient` backend creates its requests through the request factory Spring Boot configures (`spring.http.clients.*`: the detected or chosen client library, timeouts, SSL bundle, redirects). When that factory is the JDK `HttpClient` — the one Boot picks when no other HTTP client library is on the classpath — a call to an `http://` base URL is sent over **HTTP/1.1**, and an `https://` call keeps **HTTP/2**, negotiated through ALPN.
+
+The JDK client prefers HTTP/2, and on a cleartext connection the only way to reach it is the `Upgrade: h2c` handshake, which RFC 9113 deprecates and which many servers and proxies answer by cancelling the stream (`Received RST_STREAM: Stream cancelled`). Apache HttpClient 5, Jetty and Reactor Netty already speak HTTP/1.1 on cleartext, so with those libraries the request factory is left exactly as Boot built it. The server side makes the same choice — see the `server.http2.enabled` default in xref:ROOT:configuration.adoc[Configuration].
+
+The reactive `WebClient` backend makes the same choice. Reactor Netty, the connector of the WebFlux starter, uses HTTP/1.1 on cleartext by default and is left as Boot built it. When Reactor Netty is absent and Boot falls back to the JDK connector, the backend connects `http://` calls through an HTTP/1.1 JDK connector and `https://` calls through the HTTP/2 one, both built from the same `spring.http.clients.*` settings. A `ClientHttpConnector` bean of another library that you register yourself is kept as it is.
+
+Only the clients the framework builds are affected; every other `RestClient` or `WebClient` in your application keeps Boot's configuration unchanged.
+
+== Constraints
+
+A database-free HTTP entity must satisfy two compile-time constraints, reported as clean errors anchored on the entity:
+
+* **UUID id.** With no database there is no sequence or generated key, so the adapter assigns a fresh `UUID` on `save` — the standard distributed-systems practice of application-minted identifiers. A non-UUID id has no coherent meaning for a store-free entity.
+* **A named service.** `@CallHttp(service = "…")` must name a logical service so its base URL can be resolved.
+
+The generated surface is write-only: a store-free HTTP entity exposes `save` / `updateById` / `deleteById`, not the read operations, because there is no store to read from. Pair `@CallHttp` with `@PersistJpa` to keep persistence (and the full read surface) and call out over HTTP on each persisted write — see xref:store-keeping-output.adoc[Store-Keeping Side-Effects].
+
+== Framework-agnostic design
+
+The core never depends on a concrete HTTP client. The generated adapter calls through a vendor-neutral seam, `HttpClientPort`:
+
+[source,java]
+----
+public interface HttpClientPort {
+    <T> HttpResponse<T> send(HttpRequest request, Class<T> responseType);
+}
+----
+
+`HttpRequest` / `HttpResponse` / `HttpMethod` / `HttpClientException` are plain carriers with no HTTP-library types. An `HttpClientException` that reaches an inbound surface answers `502 Bad Gateway` over REST (`UNAVAILABLE` over gRPC and GraphQL) with a safe message — see xref:infrastructure:error-responses.adoc#downstream-http-failures[Downstream HTTP failures]. The default backend implements `HttpClientPort` over Spring's `RestClient`; an alternative backend — a JDK `HttpClient`, OkHttp, or a reactive `WebClient` — is a separate module that implements the same port, with no change to the core or the generated adapter. An application that declares its own `HttpClientPort` bean takes over entirely.
+
+This mirrors how the messaging output adapter decouples from its broker through `EventPublisherPort`: the feature is defined by a neutral contract in the application layer, and the concrete client is just the first of potentially several backends.
+
+== Testing
+
+Because the adapter calls through `RestClient`, a downstream service is mocked in tests with Spring's `MockRestServiceServer`, bound through a `RestClientCustomizer` so it reaches the framework's clients after their own request factory (see <<customization>>). The framework builds one client per listed service, so the customizer binds each builder to a server over one shared expectation manager:
+
+[source,java]
+----
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = "ultima-nexus.http.services.billing.base-url=https://billing.internal")
+@Import(InvoiceHttpClientOutputFT.MockBillingConfig.class)
+class InvoiceHttpClientOutputFT {
+
+    @Autowired MockRestServiceServer downstream;
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class MockBillingConfig {
+
+        private final RequestExpectationManager expectations = new SimpleRequestExpectationManager();
+
+        @Bean
+        RestClientCustomizer mockBillingCustomizer() {
+            return builder -> MockRestServiceServer.bindTo(builder).build(expectations);
+        }
+
+        @Bean
+        MockRestServiceServer downstreamServer() {
+            return MockRestServiceServer.bindTo(RestClient.builder()).build(expectations);
+        }
+    }
+
+    @Test
+    void shouldCallDownstreamServiceWhenPosted() {
+        downstream.expect(requestTo("https://billing.internal/invoices"))
+            .andExpect(method(HttpMethod.POST))
+            .andRespond(withCreatedEntity(null));
+        // POST /invoices to the application, then downstream.verify()
+    }
+}
+----
+
+The reactive backend is stubbed the same way, through a `WebClientCustomizer` that sets an `ExchangeFunction` — or a connector — on every framework `WebClient.Builder`, listed services included:
+
+[source,java]
+----
+@Bean
+WebClientCustomizer stubBillingCustomizer() {
+    return builder -> builder.exchangeFunction(request -> Mono.just(ClientResponse.create(HttpStatus.CREATED).build()));
+}
+----
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence as Peer Adapters] — the output-adapter model `@CallHttp` is part of.

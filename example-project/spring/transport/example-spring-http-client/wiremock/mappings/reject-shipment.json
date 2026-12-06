@@ -1,0 +1,15 @@
+{
+  "priority": 1,
+  "request": {
+    "urlPath": "/shipments",
+    "method": "POST",
+    "bodyPatterns": [
+      {
+        "matchesJsonPath": "$[?(@.tracking == 'REJECT')]"
+      }
+    ]
+  },
+  "response": {
+    "status": 503
+  }
+}

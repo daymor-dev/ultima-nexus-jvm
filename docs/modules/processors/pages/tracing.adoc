@@ -1,0 +1,95 @@
+= Distributed Tracing & User Correlation
+:description: An opt-in OpenTelemetry starter lets Micrometer Tracing and Spring Boot place traceId / spanId into MDC automatically, while the framework adds the one correlation field the platform does not — the authenticated principal, bound as the ECS user.name MDC field for every request.
+:toc:
+:toclevels: 3
+
+Correlating a single request across log lines, traces, and services is the 2026 baseline for operating a JVM web application. Spring Boot and Micrometer Tracing already deliver most of it for free: once a tracer and a bridge are on the classpath, the `traceId` and `spanId` of the active span are placed into MDC automatically and appear on every log record without any manual propagation. The framework does not reimplement that. Instead it pre-wires the recommended bridge through an opt-in starter and contributes the one correlation field the platform does not add on its own — the authenticated user.
+
+== What the platform already does
+
+When a tracer and a tracing bridge are on the classpath, Spring Boot:
+
+* extracts the inbound W3C `traceparent` (and `tracestate`) headers and joins the upstream trace;
+* binds the active span's `traceId` and `spanId` into MDC, so they surface on every log record (and as the default `[traceId-spanId]` correlation id in the console pattern);
+* injects the same trace context into outbound `RestClient` / `RestTemplate` / `WebClient` calls, propagating the trace downstream.
+
+This is standard Spring Boot behaviour; the framework leaves it untouched.
+
+== What the framework adds: `user.name`
+
+The acting principal is the one correlation field the platform does **not** place into MDC. The framework's `MdcUserContextFilter` binds the authenticated principal's name as the ECS `user.name` MDC field for the duration of each request, so every log record emitted while a user is acting carries their identity. The value is read through the vendor-neutral `SecurityContextAccessor`, so the filter never couples to a specific security stack, and it is **omitted entirely on anonymous requests** — public endpoints produce records with no misleading empty user field.
+
+The filter binds only its own key and removes only that key on the way out; the request-id round-trip remains owned by the always-installed correlation-id filter (see xref:logging.adoc[Structured Logging]), which performs the final MDC clear. The two filters are order-independent.
+
+The complete correlation field set on an authenticated request is therefore:
+
+[cols="1m,2,1",options="header"]
+|===
+| MDC field | Source | Present when
+
+| `http.request.id`
+| Framework correlation-id filter (`X-Request-ID` / `traceparent` / UUID fallback)
+| Always (servlet web app)
+
+| `trace.id` / `span.id`
+| Micrometer Tracing + Spring Boot
+| A tracer and bridge are on the classpath
+
+| `user.name`
+| Framework user filter, via `SecurityContextAccessor`
+| The request is authenticated
+|===
+
+== Enabling tracing: the opt-in starter
+
+Distributed tracing is opt-in so default applications stay lean. Add the tracing starter to pull in the OpenTelemetry bridge — the 2026 default — and the framework's user-correlation auto-config:
+
+[source,kotlin]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-observability-tracing:<version>")
+}
+----
+
+The starter brings in Spring Boot's `spring-boot-starter-opentelemetry` (which transitively includes `io.micrometer:micrometer-tracing-bridge-otel`) so the automatic `traceId` / `spanId` MDC population activates, plus the framework's `user.name` binding. An application that wants only the user-correlation field — without a tracer — needs no extra dependency: the user filter is registered whenever a `SecurityContextAccessor` bean is present.
+
+Configure sampling and export through Spring Boot's standard properties, for example:
+
+[source,properties]
+----
+management.tracing.sampling.probability = 1.0
+management.opentelemetry.tracing.export.otlp.endpoint = http://localhost:4318/v1/traces
+----
+
+== Configuration
+
+The framework's user-correlation behaviour is governed by the `ultima-nexus.tracing.*` property tree:
+
+[cols="1m,1,3",options="header"]
+|===
+| Property | Default | Effect
+
+| `ultima-nexus.tracing.enabled`
+| `true`
+| When `false`, the whole tracing auto-config backs off and no user MDC filter is registered.
+
+| `ultima-nexus.tracing.include-user`
+| `true`
+| When `false`, the authenticated principal is not bound onto MDC.
+|===
+
+To surface the trace context in the console log pattern alongside the application name, use Spring Boot's standard correlation property:
+
+[source,properties]
+----
+logging.pattern.correlation = "[${spring.application.name:},%X{traceId:-},%X{spanId:-}] "
+logging.include-application-name = false
+----
+
+With one of Spring Boot's structured-logging encoders enabled (see xref:json-logging.adoc[JSON Logging Starter]), all four correlation fields — `http.request.id`, `trace.id`, `span.id`, and `user.name` — become top-level JSON properties on every record without remapping.
+
+== See also
+
+* xref:logging.adoc[Structured Logging (`@Logged`)] — the per-request correlation-id filter and the structured record format.
+* xref:json-logging.adoc[JSON Logging Starter] — ECS / Logstash / GELF structured console output.
+* xref:security.adoc[Security] — the `SecurityContextAccessor` that supplies the principal.

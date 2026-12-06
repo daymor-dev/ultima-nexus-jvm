@@ -1,0 +1,2 @@
+org.springframework.boot.EnvironmentPostProcessor=\
+dev.daymor.ultimanexus.jvm.starter.spring.jsonlogging.JsonLoggingEnvironmentPostProcessor

@@ -1,0 +1,237 @@
+= AI Output (`@CallAi`)
+:description: @CallAi fulfils an entity's write output ports by calling an AI model instead of persisting — a peer of the JPA, messaging, and HTTP output adapters. The core depends only on vendor-neutral AI ports, so the model backend is swappable.
+:toc:
+:toclevels: 3
+
+`@CallAi` makes an entity's writes call an AI model. Instead of persisting through JPA or publishing to a broker, the generated output adapter renders a prompt from the entity's fields, calls the model through a vendor-neutral AI port, and writes the model's result back into a field. It is the symmetric peer of the xref:http-client.adoc[HTTP output adapter] and the xref:transports.adoc[JPA and messaging output adapters]: the same use-case core, a different driven adapter.
+
+== When to use it
+
+Use `@CallAi` when an entity's write should be produced by a model — a summary, a classification, a structured extraction — and there is no local system of record for it. A `POST` of the input fields drives the call; the response is the model's output.
+
+[source,java]
+----
+@GenerateStack
+@CallAi(model = "summarizer", prompt = "Summarize in one sentence: {body}", into = "result")
+public record Summary(@Nullable UUID id, String body, @Nullable String result) {}
+----
+
+A `POST /summaries` with a `body` drives the write; the generated `SummaryOutputPort` renders the prompt `"Summarize in one sentence: " + body`, calls the `summarizer` model, and returns the `Summary` with `result` filled. Naming an AI output adapter (and no persistence annotation) replaces the JPA default, so this entity has no database.
+
+== Capabilities
+
+`@CallAi(capability = …)` selects which neutral port the call drives and the shape of the result:
+
+[cols="1,3"]
+|===
+| `COMPLETION` (default) | A free-text completion. The model's text response is written into the `into` field, which must be a `String`.
+| `STRUCTURED` | A typed, structured completion. The response is parsed into the type of the `into` field — a record, a value object, or any bean the model's structured-output mode can bind.
+| `EMBEDDING` | A text embedding. The `into` field's text is embedded into a vector for semantic similarity. (Embedding is most useful paired with a vector store; see _Retrieval augmentation_.)
+|===
+
+A `system` message frames the model's behaviour, and `rag = true` augments a completion with documents retrieved from the vector store.
+
+== Configuration
+
+`@CallAi(model = "…")` names the model for that call. The provider, options, and credentials are configured at runtime by the Spring AI model starter you add (for example `spring.ai.openai.*`), so the framework stays provider-neutral. The name is sent to the provider as the model id of that call, unless `ultima-nexus.ai.models` maps it as an alias to a provider id; a blank name uses the model the starter is configured with. Retrieval augmentation is enabled framework-side:
+
+[source,yaml]
+----
+ultima-nexus:
+  ai:
+    rag:
+      enabled: true   # augment @CallAi(rag = true) completions from the vector store
+    models:
+      summarizer: gemini-3.5-flash-lite   # alias used by @CallAi(model = "summarizer")
+----
+
+== Constraints
+
+A store-free AI entity must satisfy these compile-time constraints, reported as clean errors anchored on the entity:
+
+* **A named model.** `@CallAi(model = "…")` must name a model (an alias or a provider model id).
+* **An existing `into` field.** The field the result is written to must exist on the entity.
+* **UUID id.** With no database there is no generated key, so the adapter assigns a fresh `UUID` on `save` — the standard distributed-systems practice of application-minted identifiers. (This constraint applies only to the store-free mode; a store-keeping AI entity lets the database assign the key.)
+
+The generated surface is write-only: a store-free AI entity exposes `save` / `updateById` / `deleteById`, not the read operations, because there is no store to read from.
+
+[TIP]
+====
+Pairing `@CallAi` with a persistence annotation keeps the relational store *and* enriches each persisted write — the entity persists with the full CRUD surface and the model result is written into the `into` field in the same transaction. See xref:store-keeping-output.adoc[Store-Keeping Side-Effects].
+====
+
+== Framework-agnostic design
+
+The core never depends on Spring AI. The generated adapter calls through vendor-neutral seams in the application layer:
+
+[source,java]
+----
+public interface AiCompletionPort {
+    String complete(AiPrompt prompt);
+}
+
+public interface AiStructuredPort {
+    <T> T complete(AiPrompt prompt, Class<T> type);
+}
+
+public interface EmbeddingPort {
+    float[] embed(String text);
+    AiResponse<List<float[]>> embedAll(String model, List<String> texts);   // default: one text at a time
+}
+
+public interface VectorStorePort {
+    void add(List<VectorDocument> documents);
+    List<VectorDocument> search(VectorQuery query);
+}
+----
+
+`AiPrompt` / `VectorDocument` / `VectorQuery` / `AiClientException` are plain carriers with no AI-library types. The default backend implements these ports over Spring AI's `ChatClient`, `EmbeddingModel`, and `VectorStore`; an alternative backend is a separate module implementing the same ports, with no change to the core or the generated adapter. An application that declares its own port bean takes over entirely — which is exactly how tests stub the model.
+
+=== Usage, failure status and the reactive ports
+
+* **Per-call model.** `AiPrompt.model` is honoured on every call: the Spring AI backend sends it as the model of that request (through `ultima-nexus.ai.models` when it is an alias), so a caller can choose a model per call.
+* **Usage.** `AiCompletionPort.completeWithUsage`, `AiStructuredPort.completeWithUsage` and `EmbeddingPort.embedAll` return an `AiResponse` holding the value, the model that answered and an `AiUsage` (prompt, completion and total tokens as the provider reported them). A backend that reports nothing yields `AiUsage.NONE`.
+* **Batch embeddings.** `EmbeddingPort.embedAll(model, texts)` sends the texts in one provider request, which is what counts against a request quota.
+* **Typed failures.** `AiClientException.of(...)` builds the subclass the status asks for: `AiRateLimitedException` (429), `AiProviderUnavailableException` (502, 503, 504, 529) or `AiUpstreamErrorException` (any other status); a failure without a status stays a plain `AiClientException`. Each has a stable `failureCode()` (`ai_rate_limited`, `ai_provider_unavailable`, `ai_upstream_error`) and `detail()`, the provider's sentence with its secrets removed, safe for a log line.
+* **Failure status.** `AiClientException` exposes `status()` (the provider's HTTP status, or `AiClientException.UNKNOWN_STATUS`), `isRateLimited()` (429) and `retryAfter()` (the provider's `retryDelay` / `Retry-After` / "retry in Ns" hint). The status is read from the provider exception in the cause chain, so no SDK type reaches the caller.
+* **Reactive.** `ReactiveAiCompletionPort`, `ReactiveAiStructuredPort` and `ReactiveEmbeddingPort` return `Flow.Publisher`s for a WebFlux application. The Spring AI backend runs its blocking client on Reactor's bounded-elastic scheduler, so the event loop is never held; failures are signalled as the same `AiClientException`.
+
+[source,java]
+----
+AiResponse<Sentiment> answer = structuredPort.completeWithUsage(AiPrompt.of("gemini-3.5-flash-lite", text), Sentiment.class);
+try {
+    reactiveEmbeddings.embedAll(null, texts);   // Flow.Publisher<AiResponse<List<float[]>>>
+} catch (AiClientException e) {
+    if (e.isRateLimited()) { e.retryAfter().ifPresent(wait -> pause(wait)); }
+}
+----
+
+This mirrors how the xref:http-client.adoc[HTTP output adapter] decouples from its client through `HttpClientPort`: the feature is defined by a neutral contract, and the concrete model client is just the first of potentially several backends.
+
+== Quota governor (free tiers)
+
+A free model tier has a per-minute rate and a daily budget that resets at the provider's midnight. `@RateLimit` and `@Resilience` limit inbound clients only, so the outbound side has its own opt-in governor. Add `configuration-spring-ai-quota` (and `r2dbc-ai-quota` for a persisted ledger) and set `ultima-nexus.ai.quota.enabled=true`: every `AiCompletionPort`, `AiStructuredPort`, `EmbeddingPort` and reactive counterpart (`ReactiveAiCompletionPort`, `ReactiveAiStructuredPort`, `ReactiveEmbeddingPort`) bean is replaced by a governed wrapper that implements the same port, so injection sites do not change. A single adapter bean that implements several of these (chat and embeddings, say) keeps every role governed: it is replaced by one proxy that implements all its public interfaces, routing each governed port through the governor and every other interface to your bean, so inject the ports, not the bean's class. A bean implementing only one of completion and structured of a pair cannot be wrapped as a pair, stays ungoverned for it, and logs a warning.
+
+* **Model chain.** `ultima-nexus.ai.quota.chat-models[n]` lists models best first, each with `rpm`, `tpm`, `rpd` and capability flags (`structured-output`, `system-prompt`, `strict-parse`). A call takes the first model that is not blocked, has a minute-token budget, a request slot within `max-wait`, a day budget under `rpd * safety-margin` and the capability the call needs; the model of the prompt passed in is replaced by the chosen one. An empty list means the default Gemini chain. A model without a system prompt gets the instruction folded in front of the user text; a `strict-parse` model gets a JSON-only reminder and one retry.
+* **Persisted counters.** Requests, estimated tokens and blocks are counted per model per day in an `AiUsageLedger`. `R2dbcAiUsageLedger` (table `ultima_ai_usage`, provisioned by `AiUsageSchemaInitializer` or from `AiUsageSchemaScript.LOCATION` in your own migration) counts with one conditional `UPDATE`, so a restart or a second instance cannot overshoot a cap. Without a connection factory the in-memory ledger is used; declare your own `AiUsageLedger` (for instance over JDBC) and the default steps aside. An application whose schema is managed by migrations takes the table from the generated chain instead (`ai-usage` in `ultimanexus.migration.frameworkTables`, see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]).
+* **Reset zone.** `ultima-nexus.ai.quota.reset-zone` (default `America/Los_Angeles`, Gemini's) decides the day boundary.
+* **429 handling.** A provider 429 (`AiClientException.isRateLimited()`) blocks only the model that answered it, for the provider's `retryAfter()` hint or a doubling backoff, and the call moves to the next model. A 429 that names the day, or a repeated one below the configured cap, blocks to the next midnight with a warning that the configured limits are too high.
+* **Spacing.** Calls to one model are spaced to `60 / rpm` seconds; a call that would wait longer than `max-wait` skips the model.
+* **Provider outages.** A provider that answers 503, 504, 502 or 529 (for example Gemini's "high demand") raises `AiProviderUnavailableException`. The governor blocks that model for the provider's `retryAfter()` hint or the policy `backoff` (not counted as a 429, no warning about wrong limits) and moves the call to the next model of the chain, once per call: a second outage, a chain of one model, or a chain with no model left surfaces the typed failure, never a loop. An error that is not an outage (a 400, a bad key) is not retried on another model. Gemini's troubleshooting guide asks for backoff and a cap on attempts for 503 (checked 2026-11), which this bounded move and the job retry schedule are. Embeddings stay on their one model and fail with the typed failure at once.
+* **Embeddings.** One model, `ultima-nexus.ai.quota.embedding.model`: vectors of different models are not comparable, so the model a caller names is ignored and a 429 is refused at once.
+* **Refusals.** A spent chain fails with `QuotaExhausted` (`resumeAt()` is the earliest instant any model opens), a call no model can serve (no structured-capable model) with `AiUnavailable`. Both map to `503` problems: `ai_quota_exhausted` with `Retry-After` and a `resumeAt` property, and `ai_unavailable`, on the servlet and the reactive stack alike (see xref:infrastructure:error-responses.adoc[Error Responses]).
+* **Job retry.** With the job contract on the classpath, a job handler (`JobHandler` or `ReactiveJobHandler` bean) that lets `QuotaExhausted` propagate (or signals it) is retried at `resumeAt()` with no application code: the governor's configuration wraps the handler and maps the refusal to a `JobRetryAtException`. See xref:application:background-jobs.adoc[Background Jobs].
+* **Status.** The `AiQuotaGovernor` bean's `status()` returns used and remaining requests, blocks and resets per model; expose it behind your own secured endpoint, or read it in a health indicator.
+* **Non-AI fallback.** Declare an `AiFallback` bean to answer a refused completion or structured call without a model; embeddings never fall back.
+
+[source,java]
+----
+@Bean
+AiFallback summaryFallback() {
+    return new AiFallback() {
+        public <T> Optional<T> answer(AiPrompt prompt, Class<T> type, RuntimeException refusal) {
+            return type == String.class ? Optional.of(type.cast("Summary unavailable")) : Optional.empty();
+        }
+    };
+}
+----
+
+The blocking wrappers block the calling thread while a call waits for its slot, so a reactive application injects the reactive ports. Tokens are estimated at three characters per token before the call, because the budget must be spent before the provider reports usage.
+
+=== Each call is governed once
+
+The governor sits on exactly one layer of every path, and a call takes one admission, one settlement and one spacing delay whichever port it enters through:
+
+[cols="2,3,2"]
+|===
+| Port you inject | What runs below it | Governed by
+
+| `AiCompletionPort`, `AiStructuredPort`
+| `SpringAiCompletionClient` (the provider, through Spring AI)
+| `GovernedChatPort`
+
+| `EmbeddingPort`
+| `SpringAiEmbeddingClient`
+| `GovernedEmbeddingPort`
+
+| `ReactiveAiCompletionPort`, `ReactiveAiStructuredPort`
+| `SpringAiReactiveChatClient` over the *raw* `SpringAiCompletionClient`, on the bounded-elastic scheduler
+| `GovernedReactiveChatPort`
+
+| `ReactiveEmbeddingPort`
+| `SpringAiReactiveEmbeddingClient` over the *raw* `SpringAiEmbeddingClient`
+| `GovernedReactiveEmbeddingPort`
+|===
+
+The framework's reactive clients run a blocking client, so they are built over the ungoverned one: a governed bean implements `GovernedPort`, and `GovernedPort.ungoverned(port, AiCompletionPort.class)` returns the port it wraps (the port itself when it is not governed). The auto-configuration does this for the clients it registers; an application that builds `SpringAiReactiveChatClient` or `SpringAiReactiveEmbeddingClient` by hand over an injected blocking port does the same, otherwise each call would take two admissions and count twice against the free quota. The raw port stays reachable only through that interface and is held only by the client the governor then wraps, so no bean in the context reaches the provider without an admission; `AiGovernedOnceTest` proves both, on all six paths, over a counting provider and a counting ledger. A free-text reactive call is still settled with the provider's real token count: `ReactiveAiCompletionPort.completeWithUsage` returns the completion with its usage (the default reports none), and the Spring AI client overrides it.
+
+A call the governor cannot place is refused before the provider is reached, on the reactive path as on the blocking one: `QuotaExhausted` when the chain is spent, `AiUnavailable` when no model can serve the call (for example no structured-capable model for a typed answer). An application that wants an "AI is not configured" state without a provider key reports `AiUnavailable` itself, from its own port wrapper or a guard in front of the port, since the framework decides availability from the quota chain, not from the provider credentials.
+
+== Retrieval augmentation (RAG)
+
+With `ultima-nexus.ai.rag.enabled = true` and a `VectorStore` bean present, `@CallAi(rag = true)` completions are augmented with documents retrieved from the vector store before the model is called — the backend wires Spring AI's `QuestionAnswerAdvisor`. The `EmbeddingPort` and `VectorStorePort` let an application populate and query that store through the same neutral seam.
+
+== Getting the backend
+
+Add the AI starter and your chosen Spring AI model starter:
+
+[source,kotlin]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-ai:<version>")
+    implementation("org.springframework.ai:spring-ai-starter-model-openai") // or any provider
+}
+----
+
+For Google Gemini the chat and the embedding model are two separate Spring AI starters; add both when the app uses `EMBEDDING` or a vector store:
+
+[source,kotlin]
+----
+dependencies {
+    implementation("org.springframework.ai:spring-ai-starter-model-google-genai")           // chat
+    implementation("org.springframework.ai:spring-ai-starter-model-google-genai-embedding") // embeddings
+}
+----
+
+Both read the `spring.ai.google.genai.*` prefix (keys verified against the 2.0.1 `spring-configuration-metadata.json`):
+
+[cols="2,3"]
+|===
+| Key | Purpose
+
+| `spring.ai.google.genai.api-key` | API key for the Gemini Developer API (chat)
+| `spring.ai.google.genai.chat.options.model` | Chat model id
+| `spring.ai.google.genai.embedding.api-key` | API key for embeddings
+| `spring.ai.google.genai.embedding.text.options.model` | Embedding model id
+|===
+
+Without the embedding starter the Gemini auto-configuration fails at startup with `ClassNotFoundException: org.springframework.ai.google.genai.embedding.GoogleGenAiEmbeddingConnectionDetails`.
+
+The framework pins Spring AI 2.0.x, which targets the stable Spring Boot 4.1 line. Spring AI 2.1 milestones depend on Spring Boot 4.2 milestones and must not be used; the `verifyNoMilestoneSpring` check of `example-spring-ai` guards this.
+
+The AI starter pre-wires the framework's AI auto-configuration; the model starter supplies the `ChatModel` / `EmbeddingModel` the ports resolve against. Each port bean is conditional on its Spring AI bean being present and on the absence of an application-supplied port, so an app that declares its own port (a CI stub, a custom client) takes over.
+
+The decision is made per client, not for all ports at once. The blocking side has two clients, the chat pair (`AiCompletionPort` and `AiStructuredPort`) and `EmbeddingPort`; the reactive side has two, the reactive chat pair (`ReactiveAiCompletionPort` and `ReactiveAiStructuredPort`, one `SpringAiReactiveChatClient`) and `ReactiveEmbeddingPort` (`SpringAiReactiveEmbeddingClient`). An application that declares one of them, for example its own `ReactiveEmbeddingPort` that caches or meters vectors, replaces only that client and keeps the framework's others. The reactive clients are built over the blocking ports of the same kind (unwrapped from the governor, see <<_each_call_is_governed_once,Each call is governed once>>), so the reactive embedding client exists only when an `EmbeddingModel` is configured. The chat pair stays one client because the quota governor wraps completion and structured as a pair: declaring only one of them replaces both, and a bean implementing only one is left ungoverned with a warning. Checked against the Spring Boot reference "Developing Auto-configuration" (October 2026): `@ConditionalOnMissingBean` belongs on the auto-configuration's bean methods, and the bean method's return type is the concrete client class so the condition and the injection point see the exact type.
+
+== Testing
+
+Because the adapter calls through a neutral port, tests stub the port with a deterministic `@Bean` — no model, no network, no API key:
+
+[source,java]
+----
+@TestConfiguration
+class StubAiConfig {
+
+    @Bean
+    AiCompletionPort aiCompletionPort() {
+        return prompt -> "stub summary";
+    }
+}
+----
+
+The stub wins over the Spring AI-backed port (which is `@ConditionalOnMissingBean`), so a functional test drives the full HTTP → use-case → AI-port path against a canned response.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence as Peer Adapters] — the output-adapter model `@CallAi` is part of.
+* xref:http-client.adoc[Outbound HTTP Client (`@CallHttp`)] — the symmetric HTTP peer.

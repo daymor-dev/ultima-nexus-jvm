@@ -1,0 +1,250 @@
+= Output Adapters
+:description: Output adapters that transform between domain models and persistence representations.
+:toc:
+:toclevels: 3
+
+Output adapters sit between the application layer's output ports and the actual data source.
+They use the `Adaptable` pipeline pattern to transform identifiers and models before and after persistence operations, enabling type-safe mapping between the domain model and the storage representation.
+
+== The Adaptable Pipeline
+
+Every output adapter follows the same pattern:
+
+1. **Input adapters** transform the domain-level input (ID, model) into the data-source representation.
+2. The **source operation** executes the actual data-source call (e.g., `repository.findById()`).
+3. **Output adapters** transform the data-source result back into the domain model.
+
+This three-stage pipeline is powered by the `Adaptable` functional interface, which supports railway-oriented composition -- each step either continues with a converted value or stops early with an alternative result.
+
+[source]
+----
+Domain Input  -->  [Input Adapters]  -->  Source Operation  -->  [Output Adapters]  -->  Domain Output
+----
+
+== Readable Output Adapters
+
+=== OutputAdapterFindById
+
+Implements `OutputPortFindById` by delegating to a data-source-specific lookup.
+The adapter transforms the domain ID before the query and the source object after the query.
+
+[source,java]
+----
+public interface OutputAdapterFindById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    S extends Identifiable<I_ADAPTED>,
+    M extends Identifiable<I>>
+    extends OutputPortFindById<I, M> {
+
+    Optional<S> findSourceById(I_ADAPTED id);
+
+    Adaptable<I, I_ADAPTED, Optional<M>> findByIdInputAdapters();
+
+    Adaptable<Optional<S>, Optional<M>, Optional<M>> findByIdOutputAdapters();
+
+    @Override
+    default Optional<M> findById(final I id) {
+        return Adaptable.adaptProcess(
+            id,
+            findByIdInputAdapters(),
+            findByIdOutputAdapters(),
+            this::findSourceById);
+    }
+}
+----
+
+The type parameters allow your domain to use `UUID` identifiers while the database uses `Long`, for example.
+The input adapters convert `UUID` to `Long`, and the output adapters convert the database entity back into the domain model.
+
+[source,java]
+----
+public class CompanyPort
+    implements OutputAdapterFindById<UUID, Long, CompanyEntity, Company> {
+
+    private final CompanyJpaRepository repository;
+
+    @Override
+    public Optional<CompanyEntity> findSourceById(Long id) {
+        return repository.findById(id);
+    }
+
+    @Override
+    public Adaptable<UUID, Long, Optional<Company>> findByIdInputAdapters() {
+        return Adaptable.from(uuid -> convertToLong(uuid));
+    }
+
+    @Override
+    public Adaptable<Optional<CompanyEntity>, Optional<Company>, Optional<Company>>
+        findByIdOutputAdapters() {
+
+        return Adaptable.from(opt -> opt.map(this::toDomain));
+    }
+}
+----
+
+=== OutputAdapterExistsById
+
+Implements `OutputPortExistsById` by delegating to a data-source-specific existence check.
+
+[source,java]
+----
+public interface OutputAdapterExistsById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable>
+    extends OutputPortExistsById<I> {
+
+    Boolean sourceExistsById(I_ADAPTED id);
+
+    Adaptable<I, I_ADAPTED, Boolean> existsByIdInputAdapters();
+
+    Adaptable<Boolean, Boolean, Boolean> existsByIdOutputAdapters();
+
+    @Override
+    default boolean existsById(final I id) {
+        return Adaptable.adaptProcess(
+            id,
+            existsByIdInputAdapters(),
+            existsByIdOutputAdapters(),
+            this::sourceExistsById);
+    }
+}
+----
+
+== Writable Output Adapters
+
+=== OutputAdapterSave
+
+Implements `OutputPortSave` by converting the domain model to the source representation before saving, and converting the saved source back into the domain model.
+
+[source,java]
+----
+public interface OutputAdapterSave<
+    S extends Identifiable<?>,
+    M extends Identifiable<?>>
+    extends OutputPortSave<M> {
+
+    S saveSource(S source);
+
+    Adaptable<M, S, M> saveInputAdapters();
+
+    Adaptable<S, M, M> saveOutputAdapters();
+
+    @Override
+    default M save(final M model) {
+        return Adaptable.adaptProcess(
+            model,
+            saveInputAdapters(),
+            saveOutputAdapters(),
+            this::saveSource);
+    }
+}
+----
+
+=== OutputAdapterUpdateById
+
+Implements `OutputPortUpdateById` using `BiAdaptable` pipelines that convert both the identifier and the model before the update.
+
+[source,java]
+----
+public interface OutputAdapterUpdateById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    S extends Identifiable<I_ADAPTED>,
+    M extends Identifiable<I>>
+    extends OutputPortUpdateById<I, M> {
+
+    S updateSourceById(I_ADAPTED id, S source);
+
+    BiAdaptable<I, M, I_ADAPTED, S, M> updateByIdInputAdapters();
+
+    Adaptable<S, M, M> updateByIdOutputAdapters();
+
+    @Override
+    default M updateById(final I id, final M model) {
+        return BiToOneAdaptable.adaptProcess(
+            id, model,
+            updateByIdInputAdapters(),
+            updateByIdOutputAdapters(),
+            this::updateSourceById);
+    }
+}
+----
+
+=== OutputAdapterDeleteById
+
+Implements `OutputPortDeleteById` by converting the domain ID to the data-source ID before deletion.
+
+[source,java]
+----
+public interface OutputAdapterDeleteById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable>
+    extends OutputPortDeleteById<I> {
+
+    Void deleteSourceById(I_ADAPTED id);
+
+    Adaptable<I, I_ADAPTED, Void> deleteByIdInputAdapters();
+
+    Adaptable<Void, Void, Void> deleteByIdOutputAdapters();
+
+    @Override
+    default void deleteById(final I id) {
+        Adaptable.adaptProcess(
+            id,
+            deleteByIdInputAdapters(),
+            deleteByIdOutputAdapters(),
+            this::deleteSourceById);
+    }
+}
+----
+
+== When to Use Output Adapters
+
+Output adapters are needed when the domain model and the persistence model are **different types**.
+Common scenarios include:
+
+* **Different ID types** -- The domain uses `UUID` but the database uses auto-increment `Long`.
+* **Separate entity classes** -- The JPA entity has database-specific annotations that should not leak into the domain model.
+* **Data transformations** -- Fields need renaming, type conversion, or aggregation between layers.
+
+If your domain model **is** the JPA entity (the simpler approach), you can implement the output ports directly on your Spring Data repository without using output adapters:
+
+[source,java]
+----
+@Repository
+public interface CompanyRepository
+    extends JpaRepository<Company, UUID>,
+            OutputPortFindById<UUID, Company>,
+            OutputPortExistsById<UUID>,
+            OutputPortSave<Company>,
+            OutputPortDeleteById<UUID> {
+}
+----
+
+== Summary
+
+[cols="2,2,3"]
+|===
+| Adapter | Implements | Pipeline
+
+| `OutputAdapterFindById`
+| `OutputPortFindById`
+| ID adaptation -> source lookup -> model mapping
+
+| `OutputAdapterExistsById`
+| `OutputPortExistsById`
+| ID adaptation -> existence check -> result passthrough
+
+| `OutputAdapterSave`
+| `OutputPortSave`
+| Model to source -> save -> source to model
+
+| `OutputAdapterUpdateById`
+| `OutputPortUpdateById`
+| (ID, Model) adaptation -> source update -> source to model
+
+| `OutputAdapterDeleteById`
+| `OutputPortDeleteById`
+| ID adaptation -> source deletion -> void
+|===

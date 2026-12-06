@@ -1,0 +1,342 @@
+= Ports
+:description: Input and output port interfaces in the Ultima Nexus application layer.
+:toc:
+:toclevels: 3
+
+Ports are the interfaces that connect the application core to the outside world.
+In hexagonal architecture, ports define the boundaries of the application -- input ports describe what the application can do, and output ports describe what the application needs from external systems.
+
+== Input Ports
+
+Input ports define **what the application can do**.
+They are the entry points for use cases, called by the infrastructure layer (services, controllers).
+Each input port provides a default implementation with built-in validation, so your service classes only need to supply the required dependencies.
+
+=== InputPortFindById
+
+Retrieves a single entity by its identifier.
+The default implementation delegates to an `OutputPortFindById` and throws a `NotFoundException` when the entity does not exist.
+
+[source,java]
+----
+public interface InputPortFindById<
+    I extends Comparable<? super I> & Serializable,
+    M extends Identifiable<I>>
+    extends Readable<I, M> {
+
+    OutputPortFindById<I, M> getOutputPortFindById();
+
+    Class<M> getModelClass();
+
+    @Override
+    default M findById(final I id) {
+        return getOutputPortFindById()
+            .findById(id)
+            .orElseThrow(() -> new NotFoundException(getModelClass(), id));
+    }
+}
+----
+
+To use it, implement the interface in a service and provide the output port and model class:
+
+[source,java]
+----
+@Service
+public class CompanyService implements InputPortFindById<UUID, Company> {
+
+    private final CompanyRepository repository;
+
+    @Override
+    public OutputPortFindById<UUID, Company> getOutputPortFindById() {
+        return repository;
+    }
+
+    @Override
+    public Class<Company> getModelClass() {
+        return Company.class;
+    }
+}
+----
+
+=== InputPortExistsById
+
+Checks whether an entity with a given identifier exists without fetching it.
+Delegates directly to an `OutputPortExistsById`.
+
+[source,java]
+----
+public interface InputPortExistsById<I extends Comparable<? super I> & Serializable>
+    extends Existable<I> {
+
+    OutputPortExistsById<I> getOutputPortExistsById();
+
+    @Override
+    default boolean existsById(final I id) {
+        return getOutputPortExistsById().existsById(id);
+    }
+}
+----
+
+=== InputPortSave
+
+Saves a new entity.
+The default implementation validates that the entity does **not** already have an ID -- if it does, an `InvalidInputException` is thrown.
+This prevents accidental updates through the save path.
+
+[source,java]
+----
+public interface InputPortSave<
+    I extends Comparable<? super I> & Serializable,
+    M extends Identifiable<I>>
+    extends Creatable<M, M> {
+
+    OutputPortSave<M> getOutputPortSave();
+
+    Class<M> getModelClass();
+
+    @Override
+    default M save(final M model) {
+        if (model.getId() != null) {
+            throw new InvalidInputException(
+                "Can't save when already have an ID : "
+                    + getModelClass().getSimpleName());
+        }
+        return getOutputPortSave().save(model);
+    }
+}
+----
+
+=== InputPortUpdateById
+
+Fully replaces an existing entity (PUT semantics).
+The addressed ID is authoritative, as the target of an HTTP `PUT` is its URI (RFC 9110 section 9.3.4): the model may omit its own ID, and a model that carries an ID must carry the addressed one (`ReplaceIdentity`). The row is looked up first, under the caller's tenant or ownership scope: a row the caller cannot reach answers `404` whatever the model carries, so the refusal (`400`) never tells that a row of another tenant or subject exists. The conditional replace (`updateByIdIf`) follows the same order: a row the caller cannot reach answers as the absent row it already answers for a condition that matches no row (an empty result), and the body that names another id is refused (`400`) only for a row the caller can see. The same rule applies on the servlet and the reactive stack, to REST, CLI and messaging commands, and to the typed and Kotlin Multiplatform clients, whose bodies may leave the ID out.
+The default implementation performs two checks before delegating:
+
+1. A model that carries an ID must carry the addressed ID, otherwise `InvalidInputException` (HTTP 400).
+2. The entity must exist in the data store.
+
+The output port writes the row the addressed ID names (see `OutputPortUpdateById`).
+
+[source,java]
+----
+public interface InputPortUpdateById<
+    I extends Comparable<? super I> & Serializable,
+    M extends Identifiable<I>>
+    extends Updatable<I, M, M> {
+
+    OutputPortUpdateById<I, M> getOutputPortUpdateById();
+
+    OutputPortExistsById<I> getOutputPortExistsById();
+
+    Class<M> getModelClass();
+
+    @Override
+    default M updateById(final I id, final M model) {
+        ReplaceIdentity.require(id, model.getId(),
+            getModelClass().getSimpleName());
+        if (!getOutputPortExistsById().existsById(id)) {
+            throw new NotFoundException(getModelClass(), id);
+        }
+        return getOutputPortUpdateById().updateById(id, model);
+    }
+}
+----
+
+=== InputPortApplyPatchById
+
+Applies a parsed `Patch` carrier (one of three RFC-anchored shapes -- partial DTO, RFC 7396 merge patch, or RFC 6902 JSON patch) to an entity loaded by ID, dispatching the merge through the per-entity `PatchApplier` and persisting the result inside a single read-write transaction. The single-transaction guarantee keeps lazy JPA collections attached while the applier traverses them, eliminating `LazyInitializationException` failure modes that splitting find / dispatch / persist across separate transactions would create.
+
+[source,java]
+----
+public interface InputPortApplyPatchById<
+    I extends Comparable<? super I> & Serializable,
+    M extends Identifiable<I>>
+    extends PatchApplicable<I, M> {
+    // Inherits applyPatchById(I, Patch, PatchApplier<M>)
+    // and applyPatchById(I, Patch, PatchApplier<M>, Predicate<M>)
+    // from PatchApplicable.
+}
+----
+
+The `Predicate<M>` overload is the integration seam for RFC 7232 conditional updates: the controller layer parses `If-Match` / `If-Unmodified-Since` headers into a predicate compared against the loaded entity's `@Version` or last-modified timestamp; failure raises `PreconditionFailedException` (HTTP 412).
+
+=== InputPortDeleteById
+
+Deletes an entity by its identifier.
+The default implementation first verifies the entity exists via `OutputPortExistsById` and throws `NotFoundException` if it does not.
+
+[source,java]
+----
+public interface InputPortDeleteById<I extends Comparable<? super I> & Serializable>
+    extends Deletable<I> {
+
+    OutputPortDeleteById<I> getOutputPortDeleteById();
+
+    OutputPortExistsById<I> getOutputPortExistsById();
+
+    Class<?> getModelClass();
+
+    @Override
+    default void deleteById(final I id) {
+        if (!getOutputPortExistsById().existsById(id)) {
+            throw new NotFoundException(getModelClass(), id);
+        }
+        getOutputPortDeleteById().deleteById(id);
+    }
+}
+----
+
+== Output Ports
+
+Output ports define **what the application needs** from external systems (databases, message queues, external APIs).
+Infrastructure adapters -- typically Spring Data repositories -- implement these interfaces.
+
+=== Readable Output Ports
+
+[cols="1,3"]
+|===
+| Port | Description
+
+| `OutputPortFindById<I, M>`
+| Retrieves an entity by ID, returning `Optional<M>`.
+
+| `OutputPortExistsById<I>`
+| Checks whether an entity with the given ID exists, returning `boolean`.
+|===
+
+[source,java]
+----
+public interface OutputPortFindById<
+    I extends Comparable<? super I> & Serializable,
+    M extends Identifiable<I>> {
+
+    Optional<M> findById(I id);
+}
+----
+
+[source,java]
+----
+public interface OutputPortExistsById<I extends Comparable<? super I> & Serializable> {
+
+    boolean existsById(I id);
+}
+----
+
+=== Writable Output Ports
+
+[cols="1,3"]
+|===
+| Port | Description
+
+| `OutputPortSave<M>`
+| Persists an entity and returns the saved instance.
+
+| `OutputPortUpdateById<I, M>`
+| Fully replaces an existing entity by ID.
+
+| `OutputPortDeleteById<I>`
+| Deletes an entity by ID. No-op if the entity does not exist.
+|===
+
+PATCH semantics live entirely in the application services -- `ServicePatchById` combines `OutputPortFindById` (load) and `OutputPortSave` (persist) with the per-entity `PatchApplier` to produce the merged result. The output port surface stays free of patch-merge logic.
+
+[source,java]
+----
+public interface OutputPortSave<M extends Identifiable<?>> {
+    M save(M model);
+}
+----
+
+[source,java]
+----
+public interface OutputPortUpdateById<
+    I extends Comparable<? super I> & Serializable,
+    M extends Identifiable<I>> {
+
+    M updateById(I id, M model);
+}
+----
+
+[source,java]
+----
+public interface OutputPortDeleteById<I extends Comparable<? super I> & Serializable> {
+
+    void deleteById(I id);
+}
+----
+
+== How Ports Are Implemented
+
+* **Input ports** are implemented by **services** in the infrastructure layer (see xref:infrastructure:spring-services.adoc[Spring Services]).
+* **Output ports** are implemented by **repositories** in the infrastructure layer (see xref:infrastructure:spring-data.adoc[Spring Data]).
+
+This inversion means the application core never depends on Spring Data or any framework -- the framework depends on the core.
+
+[source,java]
+----
+// Output port: defined in the application layer
+public interface OutputPortFindById<I, M> {
+    Optional<M> findById(I id);
+}
+
+// Repository: implements the port in the infrastructure layer
+@Repository
+public interface CompanyRepository
+    extends JpaRepository<Company, UUID>,
+            OutputPortFindById<UUID, Company>,
+            OutputPortExistsById<UUID>,
+            OutputPortSave<Company>,
+            OutputPortDeleteById<UUID> {
+}
+----
+
+== Summary Table
+
+[cols="2,1,3"]
+|===
+| Interface | Direction | Built-in Behavior
+
+| `InputPortFindById`
+| Input
+| Delegates to output port, throws `NotFoundException` if absent
+
+| `InputPortExistsById`
+| Input
+| Delegates directly to `OutputPortExistsById`
+
+| `InputPortSave`
+| Input
+| Rejects entities that already have an ID
+
+| `InputPortUpdateById`
+| Input
+| Validates ID presence, ID match, and entity existence
+
+| `InputPortApplyPatchById`
+| Input
+| Loads the target by ID, evaluates the optional precondition, applies the parsed `Patch` via the per-entity `PatchApplier`, and persists the merged result inside a single read-write transaction
+
+| `InputPortDeleteById`
+| Input
+| Checks existence before deleting
+
+| `OutputPortFindById`
+| Output
+| Returns `Optional<M>`
+
+| `OutputPortExistsById`
+| Output
+| Returns `boolean`
+
+| `OutputPortSave`
+| Output
+| Persists and returns saved entity
+
+| `OutputPortUpdateById`
+| Output
+| Full entity replacement
+
+| `OutputPortDeleteById`
+| Output
+| Removes entity by ID
+|===

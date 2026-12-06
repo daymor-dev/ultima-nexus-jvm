@@ -1,0 +1,21 @@
+title = "Ultima Nexus JVM"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test fixtures holding made-up keys, signatures and identifiers that are not credentials"
+paths = [
+  '''ultima-nexus-jvm-project/application/contract/application-contract-ai/src/test/java/dev/daymor/ultimanexus/jvm/application/contract/ai/AiClientFailuresTest\.java''',
+  '''ultima-nexus-jvm-project/application/contract/application-contract-webhook/src/test/java/dev/daymor/ultimanexus/jvm/application/contract/webhook/StandardWebhookSignerTest\.java''',
+  '''example-project/spring/showcase/example-spring-customized/src/functionalTest/java/dev/daymor/ultimanexus/jvm/example/spring/crud/customized/CustomerProfileMaskedToStringFT\.java''',
+  '''ultima-nexus-jvm-project/infrastructure/spring/cache/spring-cache/src/main/java/dev/daymor/ultimanexus/jvm/infrastructure/spring/cache/EntityCacheKeyGenerator\.java''',
+]
+
+[[allowlists]]
+description = "Frontend files the Vaadin Gradle plugin generates on every build (git-ignored; minified bundles trip the entropy rules)"
+paths = [
+  '''(^|/)src/main/frontend/generated/''',
+  '''(^|/)vite\.generated\.ts$''',
+  '''(^|/)build/''',
+]

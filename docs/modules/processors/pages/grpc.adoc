@@ -1,0 +1,441 @@
+= gRPC Transport (`@ExposeGrpc`)
+:description: A generated gRPC surface — a .proto contract, unary procedures and a server-streaming collection read — driving the same use-case core as the REST transport. One annotation publishes the entity on the gRPC port, with standard status codes built in.
+:toc:
+:toclevels: 3
+
+gRPC gives a caller a typed, binary, HTTP/2 contract that a client can be generated from in any language. `@ExposeGrpc` is the gRPC member of the `@Expose*` transport family: it adds another way to *drive* the entity's use cases, not a second implementation of them. The generated service calls the very same input ports the REST controllers call, so a rule enforced in the service applies identically whichever transport the caller used.
+
+== One annotation
+
+[source,java]
+----
+@GenerateStack
+@ExposeGrpc
+@PersistJpa
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+This generates an `Order.proto` contract and the service implementation behind it:
+
+[source,protobuf]
+----
+message Order {
+  string id = 1;
+  string reference = 2;
+}
+
+service OrderService {
+  rpc GetOrder (GetOrderRequest) returns (GetOrderResponse) {}
+  rpc ListOrders (ListOrdersRequest) returns (stream ListOrdersResponse) {}
+  rpc CreateOrder (CreateOrderRequest) returns (CreateOrderResponse) {}
+  rpc UpdateOrder (UpdateOrderRequest) returns (UpdateOrderResponse) {}
+  rpc DeleteOrder (DeleteOrderRequest) returns (DeleteOrderResponse) {}
+}
+----
+
+Naming the transport *replaces* the conventional REST surface rather than adding to it, so an entity carrying only `@ExposeGrpc` is reachable over gRPC alone — `/api/orders` answers `404`. List both annotations to serve both.
+
+== Schema-first, and the contract is a real artefact
+
+The `.proto` is generated into `proto/` in the class output and compiled by the build's protobuf step into the message and stub classes. Generating it rather than deriving the service at runtime means the contract is a reviewable artefact: a consumer can read it, diff it between releases, and generate a client from it in Go, Python, or TypeScript without ever seeing the Java source.
+
+Each entity contributes its own file with its own service, so any number of entities compose into one server without colliding.
+
+=== The build is two-phase
+
+A generated service extends the stub base the protobuf compiler derives from the `.proto` — but the `.proto` is itself emitted by the annotation processor. A single compilation cannot both produce the contract and compile against types that do not exist yet, so the build runs the processor twice:
+
+. a schema pass emits the `.proto` and withholds the service implementation;
+. the protobuf compiler generates the messages and stubs;
+. the normal compile builds the service against them.
+
+The `feature.protobuf-codegen` convention plugin runs all three steps. With `schemaFromAnnotationProcessor` set — the application bundle sets it automatically — its `extractProtoSchema` task runs the processor with `-proc:only`, so the schema pass writes no classes. Hand-written code that refers to types only the full build generates (for example a repository the stack processor emits) is tolerated and logged at `--info`; any other compile error, a processor failure, or a pass that emits no `.proto` fails the build. The emitted `.proto` becomes the proto source, and the codegen depends on that task. A consuming build sets only the tool versions:
+
+[source,kotlin]
+----
+protobufCodegenConfig { grpcVersion = "1.81.0" }
+----
+
+== Naming the surface
+
+`@ExposeGrpc` takes an optional service name and protobuf package:
+
+[source,java]
+----
+@ExposeGrpc(value = "PurchaseOrders", protoPackage = "acme.orders.v1")
+----
+
+Both exist so a published API keeps a stable wire-level name that survives renaming the Java type. When omitted, the service is the entity name suffixed with `Service` and the protobuf package is the entity's Java package.
+
+The generated Java classes always land in a package suffixed with `.grpc`, keeping the protobuf `Order` message distinct from the `Order` record it is named after.
+
+== Scoping the surface
+
+`operations` narrows which procedures are published, so an entity can offer full CRUD over REST while exposing reads alone over gRPC:
+
+[source,java]
+----
+@ExposeGrpc(operations = { GrpcOperation.FIND_BY_ID, GrpcOperation.FIND_ALL })
+----
+
+An operation is published only when the core enables it *and* the annotation's scope includes it, so narrowing `@GenerateStack` narrows the gRPC surface too. `GrpcOperation.SAVE_ALL` names the client-streaming batch write; it needs the entity's bulk surface to enable the batch create, and has no effect without one.
+
+== The collection read streams
+
+`ListOrders` is declared `stream` on the response side and emits one message per row:
+
+[source,java]
+----
+Iterator<ListOrdersResponse> rows =
+    stub.listOrders(ListOrdersRequest.newBuilder().setPageSize(50).build());
+----
+
+Streaming rather than returning a repeated field means neither side has to hold the whole page in memory: the server writes each row as it is read and the client consumes them as they arrive. A request that names no `page_size` falls back to a default rather than streaming nothing, because proto3 reports an unset `int32` as zero.
+
+[[grpc-business-key]]
+== The lookup by business key
+
+An entity that declares `@BusinessKey` publishes one more unary procedure, `Get<Entity>ByBusinessKey`, whose request carries
+one field per key property, named and typed like the property (`snake_case` on the wire; a UUID, a date or an enum travels
+as `string`, a number as its protobuf scalar), and whose response carries the entity:
+
+[source,protobuf]
+----
+rpc GetFolioByBusinessKey (GetFolioByBusinessKeyRequest) returns (GetFolioByBusinessKeyResponse) {}
+
+message GetFolioByBusinessKeyRequest {
+  string region = 1;
+  int32 serial = 2;
+}
+----
+
+It calls the same `findByBusinessKey` of the use-case service the REST route, the GraphQL query and the other transports
+call, so the read scope of a read by id applies unchanged: an `@OwnedBy` row of another subject, a row of another tenant
+and a soft-deleted row answer `NOT_FOUND`, the answer an absent key gets, never `PERMISSION_DENIED`, which would confirm
+that the row exists. A field the caller left unset, or a value that does not parse as its type, answers
+`INVALID_ARGUMENT` naming the field. A compound key is one request carrying every property. The procedure is named
+`GrpcOperation.FIND_BY_BUSINESS_KEY` in `@ExposeGrpc(operations = ...)`, requires the entity's read roles on a `@Secured`
+entity, and is published on the reactive stack as well, where a unary read that completes without an element is
+answered `NOT_FOUND` (as are the reads by id and the writes by id).
+
+== Types on the wire
+
+proto3's scalar set is small and wire-oriented, so a value with no native representation crosses as its canonical text:
+
+|===
+| Java | protobuf
+
+| `int`, `short`, `byte` | `int32`
+| `long` | `int64`
+| `double` / `float` | `double` / `float`
+| `boolean` | `bool`
+| `String`, `UUID`, `BigDecimal`, `BigInteger`, and the `java.time` types | `string`
+| `List<T>` / `Set<T>` | `repeated`
+|===
+
+Carrying a UUID or an instant as text keeps the contract readable from any language rather than requiring a shared Java library to decode it. The service converts back to the real type on the way in, reporting a value that does not parse as `INVALID_ARGUMENT`.
+
+=== proto3 has no null
+
+An unset string arrives as the empty string and an unset number as zero, which is indistinguishable from an explicit empty value. A write therefore applies a text-carried field only when the caller actually set it — otherwise "leave this alone" would silently become "clear this".
+
+[[grpc-dto-topologies]]
+== DTO topologies
+
+A gRPC surface serves every DTO topology the REST surface does — no topology has to be switched off for an
+entity exposed over gRPC. The procedures convert their messages to and from the *same* request and response
+records the REST controller binds, through the same generated DTO mapper:
+
+|===
+| `@GenerateDto` | A write converts the payload to | A response is converted from
+
+| `mode = NONE` | the generated entity | the generated entity
+| `mode = SINGLE` | the unified `\{Entity}Dto` | the unified `\{Entity}Dto`
+| `mode = SPLIT` (the default) | `\{Entity}Request` | `\{Entity}Response`
+| a supplied `requestClass` / `responseClass` / `dtoClass` | that record | that record
+|===
+
+Every decision the topology makes therefore holds over gRPC exactly as over HTTP:
+
+* A **read-only** field — `@DtoField(readOnly = true)`, a `@StateMachine` state field, an audit column — is
+  absent from the request record, so a value a caller sends for it is ignored, as a JSON member would be.
+* A **write-only** field — `@DtoField(writeOnly = true)` — is absent from the response record, so it is
+  never sent back.
+* A **server-allocated identifier** is absent from the `SPLIT` request record, so a payload cannot choose the
+  key of the row it creates. An update applies the procedure's own `id`: it is written into a record that
+  carries the identifier, and injected onto the domain model otherwise, the way the REST update does.
+* A mapping the domain model refuses reaches the caller as `FAILED_PRECONDITION`, like the REST surface's
+  `DomainInvariantException`.
+
+
+The entity message publishes what the records carry: every component of the response record, then each
+write-only one the request record adds. A field the topology keeps off both is not in the contract.
+
+On the reactive stack the use case works on the generated entity, so the domain model is carried on to it
+through the generated entity mapper — the same two hops the reactive REST controller takes.
+
+A supplied DTO class has to be a record: the service builds a request through its canonical constructor and
+reads a response through its component accessors. Any other class is refused at compile time.
+
+[[grpc-validation]]
+== Request bodies are validated as over REST
+
+A procedure that receives a payload validates, before the use case is called, the same body the REST
+controller validates — the request record over a DTO topology, the entity otherwise — against the same Jakarta
+Bean Validation groups:
+
+|===
+| Procedure | Groups | HTTP peer
+
+| `Create*`, and each row of `Import*` | `validationGroups` (`Default` when none is declared), then
+`RequiredOnCreate`, then `createGroups` | `POST`, bulk create
+| `Update*` | `validationGroups` (`Default` when none is declared), then `replaceGroups` | `PUT`
+|===
+
+A body that violates a constraint is refused with `INVALID_ARGUMENT` — the peer of REST's `400` — whose
+description names each offending field with its message, for example
+`Invalid input: priority: must be greater than or equal to 0; subject: must not be blank`. A row of a
+batch import that fails validation fails the whole batch, and nothing is applied. See
+xref:validation.adoc#fields-required-on-create[Fields required on create] for what `RequiredOnCreate` checks.
+
+The service validates through the application's Jakarta `Validator` bean, which the framework's validation
+auto-configuration registers; an application that switches that off
+(`ultima-nexus.validation.enabled = false`) needs another `Validator` bean in the context, or a service that
+accepts writes cannot be created.
+
+== Relationships travel as identifiers
+
+A protobuf message has no lazy reference, so a to-one link is published as the related row's identifier:
+
+[source,protobuf]
+----
+message Order {
+  string id = 1;
+  string reference = 2;
+  string customer_id = 3;
+}
+----
+
+Over a DTO topology the link is not published: the response record carries a to-one as the related entity's
+own response body rather than as its key, so there is no identifier to read. Read the related row through its
+own service instead; the generator notes the omission at compile time.
+
+A *collection* is not published at all: embedding the related rows would force the whole object graph onto every response. Read them through the related entity's own service instead, filtering on the field that points back. The generator says so at compile time rather than leaving the missing field to look like a bug.
+
+== Errors are standard status codes
+
+gRPC carries its own status vocabulary, so a framework failure maps onto the code a generated client in any language already understands:
+
+|===
+| Framework exception | gRPC status
+
+| `NotFoundException` | `NOT_FOUND`
+| `RestrictedFieldReadException`, `RestrictedFieldWriteException`, `ErasureWithheldException`, `RowOwnershipViolationException` | `PERMISSION_DENIED`
+| `PreconditionFailedException`, `TransitionRejectedException`, `DomainInvariantException` | `FAILED_PRECONDITION`
+| `InvalidInputException`, `InvalidPatchOperationException`, `UnsupportedPatchStrategyException`, `BulkSafetyViolationException` | `INVALID_ARGUMENT`
+| a store refusing a write for a missing required value (SQLSTATE `23502`) | `INVALID_ARGUMENT`
+| a store refusing a write for a repeated unique value (SQLSTATE `23505`) | `ALREADY_EXISTS`
+| a store refusing a write that breaks a reference between records (SQLSTATE `23503` or `23001`) | `FAILED_PRECONDITION`
+| a store refusing a write for a value a check constraint does not allow (SQLSTATE `23514`) | `INVALID_ARGUMENT`
+| a downstream HTTP call failing (`HttpClientException`, anywhere in the cause chain) | `UNAVAILABLE`
+| anything else | `INTERNAL`
+|===
+
+A store refusal is described with the framework's safe wording and never names the column, the constraint or the SQL — see xref:infrastructure:error-responses.adoc#store-integrity-violations[Store integrity violations]. A failed downstream call likewise names neither the service nor its answer — see xref:infrastructure:error-responses.adoc#downstream-http-failures[Downstream HTTP failures].
+
+A recognised failure keeps its message and carries the framework's error code in the trailing metadata under `x-ultima-nexus-code`, so a client can branch on it without parsing prose. An unrecognised one reports a fixed generic description: echoing an arbitrary exception back to the caller is how stack details and internal identifiers leak through a remote surface.
+
+[[grpc-security]]
+== Security — the same policy as REST
+
+A gRPC surface is secured exactly like the REST surface of the same application: the same bearer tokens,
+the same role matrix, the same deny-by-default catch-all, and the same switches. Nothing is declared
+twice.
+
+=== Authentication
+
+Every call authenticates with a bearer token in the `authorization` metadata entry — the gRPC spelling of
+the `Authorization` header:
+
+[source,java]
+----
+OrderServiceGrpc.OrderServiceBlockingStub stub = OrderServiceGrpc.newBlockingStub(channel)
+    .withInterceptors(new BearerTokenAuthenticationInterceptor(token));
+----
+
+The token is verified by the application's `JwtDecoder` — the one the HTTP chain uses, for example the pair
+registered from `ultima-nexus.security.filter-chain.jwt.signing-secret` — and its roles claim is mapped to
+authorities by the same converter, so a token accepted over HTTP is accepted over gRPC with the same roles.
+The resource-server library (`spring-security-oauth2-resource-server`) has to be on the runtime classpath,
+as it has to be for HTTP.
+
+=== Authorisation per procedure
+
+A `@Secured` entity's generated service declares the roles each of its procedures requires, and the
+framework's gRPC security interceptor enforces them before the request message is read — the peer of the
+route rules the HTTP chain applies before a body is parsed. Procedures map onto the role matrix exactly as
+HTTP verbs do:
+
+|===
+| Procedure | Roles | HTTP peer
+
+| `Get*`, `List*` | `readRoles` | `GET`
+| `Create*`, `Update*`, `Import*` (batch) | `writeRoles` | `POST`, `PUT`
+| `Delete*` | `deleteRoles`, or `writeRoles` when none is named | `DELETE`
+|===
+
+A bare `@Secured` admits any authenticated caller. A refused call reaches the client as the standard
+status:
+
+|===
+| Caller | gRPC status | HTTP peer
+
+| no token, or a token that does not verify | `UNAUTHENTICATED` | `401`
+| a valid token without a role the procedure admits | `PERMISSION_DENIED` | `403`
+|===
+
+=== The policy is application-wide
+
+The interceptor ends with a catch-all that requires authentication, so **every** procedure — including
+those of entities that declare no roles, and the reflection and health services — answers only an
+authenticated caller. It shares the HTTP chain's switches, because an application that is secured is
+secured on every transport:
+
+[source,properties]
+----
+# Removes the framework's policy from HTTP and gRPC alike
+ultima-nexus.security.filter-chain.enabled = false
+# Opens the procedures and routes no rule names — never inferred, only declared
+ultima-nexus.security.filter-chain.permit-unmatched-exchanges = true
+----
+
+To open one procedure — a health service a load balancer probes without a credential, say — contribute a
+`GrpcSecurityCustomizer`. Customizers run before the framework's rules, so theirs rank first:
+
+[source,java]
+----
+@Bean
+GrpcSecurityCustomizer openHealthChecks() {
+
+    return grpc -> grpc.authorizeRequests(requests -> requests.methods("grpc.health.v1.Health/*").permitAll());
+}
+----
+
+An application that defines its own `AuthenticationProcessInterceptor` bean replaces the framework's and
+owns the whole gRPC policy.
+
+=== Refusing to run unenforced
+
+An application whose gRPC services declare per-procedure rules with no interceptor to enforce them refuses
+to start, naming the cause. That happens when the switch above is `false`, when the services are served
+through the servlet transport rather than Spring gRPC's native server, or when the application builds its
+own gRPC server — in each case the procedures would otherwise answer every caller while the entity looked
+secured.
+
+[[grpc-row-ownership]]
+=== Row ownership over gRPC
+
+On the blocking stack an `@OwnedBy` entity is narrowed over gRPC exactly as over REST. Each procedure drives
+the same use-case service and persistence adapter, which decide a new row's owner and narrow every read, update
+and delete to the caller; the caller is read from the security context the authentication interceptor installs
+around every callback of the call. Two callers holding the same role therefore see only their own rows: another
+subject's row is `NOT_FOUND`, and a create naming someone else as owner is `PERMISSION_DENIED`.
+
+[source,java]
+----
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+@GenerateStack
+@PersistJpa
+@ExposeGrpc
+@Secured(readRoles = "USER", writeRoles = "USER")
+@OwnedBy("owner")
+public record Memo(@Nullable UUID id, String text, @Nullable String owner) implements Identifiable<UUID> { ... }
+----
+
+An owned JPA entity needs a generated DTO (see xref:security.adoc#_where_ownership_is_enforced[Where ownership
+is enforced]).
+
+[[grpc-tenancy]]
+=== Tenant confinement over gRPC
+
+A `@TenantScoped` entity is confined over gRPC exactly as over REST. With the tenancy runtime enabled, a server interceptor binds each call's tenant — read from the `x-tenant-id` metadata key, or from the caller's validated token under claim resolution — around every callback of the call, and the persistence layer confines every read and write to it: another tenant's row is `NOT_FOUND`, the streamed listing holds only the caller's tenant, and a call naming no tenant is refused with `INVALID_ARGUMENT`. See xref:multi-tenancy.adoc#_over_grpc[Multi-tenancy over gRPC].
+
+[[grpc-security-refusals]]
+=== What cannot be combined with `@ExposeGrpc`
+
+Each of these is refused at compile time with a message saying what to do instead, because the generated
+service could not honour it:
+
+* **`@PreAuth` expressions** are evaluated against an HTTP handler's arguments, and a procedure is
+  authorised before its request is read. Express the rule through the role matrix.
+* **`@Secured(fieldAccess = true)`** masks restricted fields when a response is serialised to JSON; a
+  protobuf message would carry them unmasked.
+* **`@OwnedBy` on the reactive stack** cannot narrow rows to a gRPC caller: the owner is read from the
+  reactive security context, which a gRPC call does not carry. Expose a reactive owned entity over reactive
+  REST.
+* **A supplied DTO class that is not a record** — see <<grpc-dto-topologies>>. Declare it as a record, or
+  let `@GenerateDto` generate it.
+
+== What you get without writing wiring
+
+The generated service is an ordinary Spring bean, which the gRPC server starter discovers and registers on its own — there is no framework configuration class to apply. The security interceptor arrives the same way, with the archetype starters. Enabling reflection makes the surface explorable with a tool such as `grpcurl` without holding a copy of the `.proto`:
+
+[source,properties]
+----
+ultima-nexus.grpc.port = 9090
+ultima-nexus.grpc.reflection-enabled = true
+----
+
+Reflection is a procedure like any other, so it answers only an authenticated caller: pass the token with
+`grpcurl -H "authorization: Bearer <token>" …`, or open it with a `GrpcSecurityCustomizer` as shown under
+<<grpc-security>>.
+
+== The reactive stack is served by the same contract
+
+Pairing `@ExposeGrpc` with a reactive stack (`@PersistR2dbc`) publishes the *same* `.proto`: the wire contract does not change with the persistence backend, so a client cannot tell the two apart.
+
+What changes is the procedure body. A reactive service answers with a `Flow.Publisher` rather than a value, so instead of writing a result inline the procedure hands the publisher to a pump that drains it onto the response observer:
+
+[source,java]
+----
+GrpcPublisherPump.stream(service.findById(id), responseObserver,
+    result -> GetOrderResponse.newBuilder().setEntity(toMessage(result)).build());
+----
+
+The pump keeps back-pressure end to end. It requests one element at a time and asks for the next only once gRPC reports the call ready for another message, so a slow client propagates all the way back to the database instead of forcing the server to buffer the result set. Client cancellation cancels the subscription, and a failure is translated into its status by the same mapper the blocking path uses.
+
+== Batch writes stream from the client
+
+An entity whose bulk surface enables the batch create also publishes a *client-streaming* procedure:
+
+[source,protobuf]
+----
+rpc ImportOrders (stream ImportOrdersRequest) returns (ImportOrdersResponse) {}
+
+message ImportOrdersResponse {
+  int32 succeeded = 1;
+  int32 failed = 2;
+}
+----
+
+The caller pushes one message per row as it produces them rather than building a single enormous request, and the server answers once when the caller half-closes. The rows are collected and applied in **one** call, so the batch keeps the single safety policy, single transaction, and single idempotency key that distinguish a bulk write from a loop of single writes — the same guarantees the REST bulk endpoint gives. Abandoning the upload applies nothing rather than leaving a partial write.
+
+The procedure appears only when the entity actually has a batch-create use case behind it; without one, declaring the `rpc` would publish a procedure that cannot work.
+
+== Non-goals
+
+* **Bidirectional RPCs.** A bidi channel is a long-lived conversation, which is a different interaction than a CRUD operation or a batch write — there is no annotation whose meaning implies one. A hand-written service alongside the generated one can declare it.
+* **A generated frontend over gRPC.** gRPC uses HTTP/2 trailers and framing a browser cannot produce, so a browser client speaks gRPC-Web instead — and gRPC-Web needs a **separate proxy process** (Envoy, APISIX, Nginx, or a gateway) to translate it, which the gRPC Java server does not do itself. Running that proxy is deployment infrastructure rather than part of the application the framework generates, so the generated UI consumes the REST surface. gRPC remains a server-exposed transport for external consumers, which is what a typed cross-language client actually wants.
+* **Per-procedure SpEL, field masking and reactive row ownership over gRPC.** See
+  <<grpc-security-refusals>>: each is refused at compile time rather than generated
+  unenforced.
+
+== Generated tests
+
+`@GenerateTests` produces the mapper unit tests and repository integration tests for the entity as usual. The gRPC surface itself is exercised end-to-end by a functional test driving the real server with a generated client stub — see the example projects: one covering the blocking stack including the client-streaming batch write, a `@Secured` entity refused and admitted by role, and entities over the `SPLIT` and `SINGLE` topologies — a read-only field sent by the caller is ignored — and one covering the same contract, the same role checks and a `SPLIT` topology over R2DBC.
+
+== See also
+
+* xref:transports.adoc[Transport family overview]
+* xref:graphql.adoc[GraphQL Transport (`@ExposeGraphQl`)]
+* xref:security.adoc[Security — `@Secured` and `@RestrictedField`]

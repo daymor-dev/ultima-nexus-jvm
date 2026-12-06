@@ -1,0 +1,5 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.account.AccountReactiveStoresAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.account.AccountBlockingStoresAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.account.AccountAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.account.AccountRetentionAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.account.AccountWebAutoConfig

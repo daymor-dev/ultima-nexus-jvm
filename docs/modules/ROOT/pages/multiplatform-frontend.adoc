@@ -1,0 +1,1970 @@
+= Multiplatform Frontend
+:description: Generate Compose Multiplatform screens from the same entity that generates your REST API.
+
+Alongside the Vaadin and htmx renderers, Ultima Nexus JVM can generate a Compose Multiplatform frontend, so an Android, iOS or desktop app gets CRUD screens from the same entity that already generates the API they call.
+
+You do not write Kotlin to get it.
+The generator emits the multiplatform source; a Java-only project opts in with one annotation member and one compiler argument.
+
+== Choosing the Renderer
+
+The multiplatform renderer is named like any other frontend backend:
+
+[source,java]
+----
+@GenerateStack
+@GenerateClient(service = "ticket")
+@GenerateFrontend(backends = "compose")
+public record Ticket(@Nullable UUID id, @Nullable String title) {}
+----
+
+Unlike `vaadin` and `htmx`, `compose` is never part of the default set.
+An entity that names no backend keeps emitting exactly the in-process renderers it emitted before, so adding this feature changes nothing about an existing frontend.
+Name `compose` explicitly to get it, and name it alongside the others to get both:
+
+[source,java]
+----
+@GenerateFrontend(backends = {"vaadin", "compose"})
+----
+
+The generated screens call the generated multiplatform client, so the entity must also carry `@GenerateClient` — naming `compose` without one is a compile error, because the screens would reference a client that is never generated.
+
+=== What The Renderer Deliberately Ignores
+
+Two `@GenerateFrontend` members do not apply to the multiplatform renderer, and it treats them as settled rather than silently variable:
+
+* `dataAccess` — the multiplatform screens are *always* client-bound. They run on devices and in browsers, where there is no in-process service to bind to, so the `SERVICE` binding has nothing it could mean and the member is ignored for this renderer (the in-process renderers still honour it).
+* `live` — self-updating views are not generated for `compose` yet: the multiplatform client does not expose a change-feed subscription, which is what the Vaadin and htmx live views are built on. Offline entities get freshness through `sync()` instead; a `live` value only affects the in-process renderers.
+
+`offline = true` applies to `compose` alone, because its targets are the ones that lose connectivity.
+Setting it without naming `compose` does nothing, and the processor says so with a compiler note rather than leaving the member silently inert.
+
+== Opting the Build In
+
+The generated screens are Kotlin, compiled by a different toolchain than the one running the annotation processor, so the processor writes them under the application's build directory and the multiplatform module compiles them from there as part of `commonMain`. The application and the multiplatform module name each other, each in its own `gradle.properties`:
+
+[source,properties]
+----
+# the application
+ultimaNexusJvm.multiplatform.clientProject = :app-multiplatform
+
+# the multiplatform module
+ultimaNexusJvm.multiplatform.serverProject = :app-server
+----
+
+Without `clientProject` nothing is written at all. No regenerated file lands in a `src` tree, so none of it is committed; the only files written there are the screens and the theme a user owns, scaffolded once and never overwritten. A build without the bundles passes the destination directly, as the `ultimanexus.kmp.output` processor option (see xref:multiplatform-client.adoc#_enabling_it[Enabling It]).
+
+The multiplatform module the files land in needs the Kotlin Multiplatform plugin and the framework's multiplatform runtimes.
+The `bundle.ultima-nexus-multiplatform` convention plugin supplies both:
+
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-multiplatform")
+}
+----
+
+That declares the target set and adds the client, frontend and store runtimes the generated files reference.
+Configure which platforms it builds for with `ultimaNexusJvm.multiplatform.targets` in the module's `gradle.properties`.
+
+== Three Files, One Replaceable Layer
+
+The generator emits three files per entity, and the split is the point.
+
+`\{Entity}ScreenState.kt` is the *logic* layer: the presentation state, the editable form state, and a state holder that owns every client call.
+It has no widget and no layout.
+
+`\{Entity}Screens.kt` is the *presentation* layer: the Compose list, detail and form screens.
+They hold no state and reach no client — each reads the state holder and calls back into it.
+This is the one generated file that is *yours*: it is written once, the first time the entity is generated, and never rewritten afterwards, so an edit you make here is kept.
+Out of the box each screen delegates to a default of the same name in the `generated` subpackage beside it, and those defaults *are* rewritten on every build, so an untouched screen keeps tracking the entity.
+
+`\{Entity}Routes.kt` is the *navigation* layer: the entity's destinations and a graph that mounts its three screens.
+
+A fourth file, `\{Entity}OfflineRepository.kt`, joins them when the entity asks to work offline — see <<Working Offline>>.
+
+`\{Entity}Dto.kt` carries the request and response bodies the screens and client are typed against.
+They are generated rather than shared with the backend: the JVM DTOs are Java in a module the multiplatform compiler never sees, and they carry validation and schema annotations that do not exist off the JVM.
+Every property is nullable with a default, so a backend that adds or omits a field does not break a deployed app.
+
+Every enum an entity's fields declare gets a generated Kotlin peer beside the DTOs — same package, same name, same constants — for the same reason: the Java declaration resolves nowhere off the JVM, and the screens and bodies name it.
+
+The generated screens cover the entity's whole operation set: the list opens a create form, the detail screen offers *Edit* and *Delete*, and the form both creates and edits.
+An operation the entity does not expose — no `UPDATE_BY_ID`, say — simply has no button and no route parameter, because the generated client would have nothing to call.
+
+That means the generated look is disposable.
+To change the presentation, replace the body of a screen in `\{Entity}Screens.kt` with your own composable against the same state holder; loading, error reporting, form editing and submission keep working unchanged, because none of that behaviour lived in the screen.
+Replacing one screen leaves the others delegating to their defaults, so a bespoke list can sit beside a generated detail and form.
+
+[NOTE]
+====
+Because `\{Entity}Screens.kt` stops being regenerated once it exists, a screen whose body you have replaced will not pick up a field added to the entity later — the default it no longer calls does.
+Delete the file to get a fresh scaffold that matches the entity again.
+====
+
+A later framework version can also give the generated screens a parameter your scaffold predates — an entity that gains `@StoreFile` needs a `picker` and an `onOpenFile` the file was written without.
+Every such parameter has a default, so nothing fails to compile and the feature is simply never reachable.
+The processor therefore compares your file against the scaffold it would write today and reports what is missing:
+
+----
+TicketScreens.kt was written before Ticket gained these screen parameters, and is never
+regenerated, so they cannot reach the generated screens: picker, onOpenFile. Add them to the
+detail screen in that file and pass them through, or delete the file to have it scaffolded again.
+----
+
+It is a note rather than a warning, so it cannot fail a `-Werror` build for a file you wrote before the capability existed.
+
+[source,kotlin]
+----
+// in TicketScreens.kt — the file you own
+@Composable
+public fun TicketListScreen(
+    state: TicketScreenState,
+    onOpen: (String) -> Unit = {},
+    onCreate: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val current by state.state.collectAsState()
+
+    // your own layout, the generated behaviour
+    when (current.load) {
+        is LoadState.Loading -> MySpinner()
+        is LoadState.Failed -> MyErrorBanner()
+        is LoadState.Idle -> MyTicketTable(current.items)
+    }
+}
+----
+
+=== Drawing Your Own Screens: `screens = false`
+
+An application with its own screens -- a player, a custom editor, a layout the defaults cannot reach -- needs the logic layer and never calls the presentation layer.
+Every screen file it does not call is still code it compiles, reads and keeps in step with the entity.
+Add `screens = false` and only the logic is written:
+
+[source,java]
+----
+@GenerateClient(service = "folder")
+@GenerateFrontend(backends = "compose", offline = true, screens = false)
+public record Folder(@Nullable UUID id, @NotBlank String name) {}
+----
+
+`\{Entity}ScreenState.kt`, `\{Entity}Dto.kt` and, with `offline = true`, `\{Entity}OfflineRepository.kt` are written as usual.
+The generated default screens, `\{Entity}Routes.kt`, the `\{Entity}Screens.kt` scaffold and the entity's contribution to the shared `AppTheme` are not.
+The theme file itself is written only while some entity still has screens.
+
+Switching the option on later does not delete what an earlier build already wrote: `\{Entity}Screens.kt` is yours, so the build never removes it.
+Delete it (and the theme file when no entity draws screens any more) by hand; the screens it forwarded to are no longer generated, so it would stop compiling anyway.
+Naming `screens = false` without `compose` among the backends does nothing, and the processor says so with a compiler note.
+A `queueOnly = true` entity has no screens whatever this member says.
+
+== Shaping the Views
+
+Without further declaration the list and detail views show every displayable field in declaration order — the right default for a small record, and the wrong one as soon as an entity grows.
+`@ListView` and `@DetailView` state the intent instead, and every renderer derives its own view from the same declaration: the Vaadin grid, the htmx table and the Compose list all read it.
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend
+@ListView(columns = {"title", "status"}, sortable = "title")
+@DetailView(fields = {"title", "body", "status"})
+public record BlogPost(@Nullable UUID id, String title, String body, Status status) {}
+----
+
+Narrowing a view never narrows what the form can write: a field left out of `columns` is still an input on the create-and-edit form, because what a list shows and what a record holds are different questions.
+
+Naming a field the entity does not declare is a compile error rather than a silently missing column, listing the fields that were available:
+
+[source]
+----
+@ListView(columns) on BlogPost names "titel", which is not a field the views can
+show. The fields available are title, body, status.
+----
+
+`@ListView(layout = ListLayout.CARDS)` draws the list as one card per record instead of a table row — structure only, so the theme still supplies every colour and spacing.
+
+A column whose value is absent renders as nothing rather than as the word `null`, and the separator between columns collapses with it, so a record with an unset optional field reads as a record with one fewer column rather than as a fault.
+
+`@Wizard` splits the generated form into ordered steps, and the Compose screen pages through them:
+
+[source,java]
+----
+@Wizard(steps = {
+    @Step(title = "What happened", fields = {"title", "severity"}),
+    @Step(title = "How urgent", fields = {"priority", "urgent"}),
+})
+----
+
+Which step is showing is remembered by the screen, not by the state holder — it is presentation state, and a hand-written replacement of the screen should not inherit a field it has no use for. Save appears only on the last step, and the record is still saved once.
+
+They are separate annotations rather than members of `@GenerateFrontend` because they answer a different question — that one selects renderers and binding, these shape what the views contain.
+
+== Theming
+
+The in-process renderers read their theme from configuration, because they render on the server where configuration exists.
+The multiplatform screens run on a device with no property source, so their theme is Kotlin they compile: the generator scaffolds one `AppTheme.kt` per application, seeded from the same neutral token vocabulary the web frontend is configured with. It lands in the package the application's frontend entities share — beside the screens when they all sit in one package, at their common root when they span several — so there is exactly one theme however many entities render screens.
+
+Wrap the application's content in it and every generated screen picks up the brand — none of them names a colour of its own:
+
+[source,kotlin]
+----
+AppTheme {
+    NavHost(navController, startDestination = TicketRoutes.List) {
+        TicketGraph(navController, state)
+    }
+}
+----
+
+Like the screens, the file is written once and never regenerated, so changing a brand colour is an ordinary edit that survives every later build.
+
+=== Light, Dark, Or Follow The Device
+
+`AppTheme` takes `darkTheme`, defaulting to `isDarkAppearance()` — the appearance the
+person chose, falling back to the device's own setting when they chose to follow it.
+Passing the parameter explicitly still wins, so `AppTheme(darkTheme = false)` forces the
+light palette.
+
+An `AppTheme.kt` scaffolded before this choice existed defaults to `isSystemInDarkTheme()`
+and is never regenerated, so the choice cannot reach it — the screens follow the device
+whatever the person picks. The build notes such a theme and names the fix: default
+`darkTheme` to `isDarkAppearance()`, or delete the file to have it scaffolded again.
+
+The choice is three-valued, not a switch. `UiAppearance.SYSTEM` is a real state rather
+than the absence of one: somebody whose device changes at sunset expects the app to
+follow, and a two-valued preference cannot say so once either side has been picked.
+
+`AppearanceState` holds the choice and persists it, so it survives a restart — asking
+again every launch is the defect that makes a switcher feel broken. Where it is kept is a
+platform decision, so it is a parameter rather than a compiled-in assumption:
+
+[source,kotlin]
+----
+val appearance = AppearanceState(scope, BrowserPreferenceStore())
+appearance.restore()
+
+ProvideAppearance(appearance) {
+    AppTheme {
+        NavHost(navController, startDestination = TicketRoutes.List) {
+            TicketGraph(navController, state)
+        }
+    }
+}
+----
+
+`ProvideAppearance` publishes the choice above the theme, which is what lets a theme file
+taken months ago pick up a switch added later without being edited.
+
+`AppearanceMenu(current, onChoose)` renders the control — a menu of three rather than a
+toggle, naming the choice in words beside its glyph and announcing which entry is in use,
+because colour alone is the one signal a screen reader and a colour-blind reader both
+miss.
+
+The rendered frontends carry the same choice in a cookie the server reads before first
+paint; see xref:frontend-appearance.adoc[Light and Dark Appearance].
+
+==== Where The Choice Is Kept
+
+`PreferenceStore` is one seam for every small interface preference, keyed by name — an
+application persisting both an appearance and a language has one implementation per
+platform, not one per preference per platform. It is an interface rather than an
+`expect class`, so a target with nowhere to write simply ships no implementation instead
+of being forced to invent one.
+
+[cols="1,3"]
+|===
+| Store | Where it writes
+
+| `BrowserPreferenceStore`
+| `localStorage`, and the document's `color-scheme`, which the browser — not the page —
+  draws the scrollbars and native controls from.
+
+| `FilePreferenceStore`
+| A properties file under `XDG_CONFIG_HOME`, or `~/.ultima-nexus` where that is unset.
+
+| `AndroidPreferenceStore`
+| `SharedPreferences`, which Android backs up and clears with the app.
+
+| `InMemoryPreferenceStore`
+| Nowhere; it forgets when the app does. The default, so a state holder works in a test
+  or a preview with no wiring at all.
+|===
+
+Implementations never throw. A browser in private mode throws on the `localStorage`
+accessor itself, and a preference is never worth taking an app down for: a read that
+cannot answer reports nothing stored, and a write that cannot land is forgotten.
+
+What is stored is the *preference*, never the appearance it resolved to. Writing back a
+resolved light-or-dark would silently freeze "follow my device" into whichever side was
+showing, and nothing would report an error.
+
+== Words and Languages
+
+A generated screen names nothing in a string literal of its own. Its buttons come
+from `UiText`, its title and field labels from the entity's translation keys, and
+all of them pass through the `KmpTextResolver` provided via `LocalUiText` — so a
+language is chosen once, at the root, and every screen follows. Without a provider
+the screens read in English. The glyphs a screen needs, such as the back arrow in a
+detail screen's navigation slot, come from `UiIcons` in the runtime rather than from
+the separate Material icons artifact, so a generated screen compiles without it.
+See xref:frontend-messages.adoc[Frontend Messages and Languages]; the application's own words, with their French and Japanese, plurals and placeholders, are generated from its message bundles by the pipeline in xref:translations.adoc[Translations for Multiplatform Clients].
+
+== Navigation
+
+Destinations are generated per entity — `TicketRoutes.List`, `TicketRoutes.Detail(id)`, `TicketRoutes.Form(id)` — rather than shared.
+The form destination's `id` is nullable: `Form()` opens it to create, `Form(id)` opens it seeded with the record to edit, which is what makes "open the form for *this* record" expressible in type-safe routing at all.
+Type-safe routing keys a destination by its *type*, so one shared `List` object would make every entity's list screen the same destination and two entities could never appear in the same graph.
+
+Each destination is `@Serializable`, which is what makes a route a compile-checked object rather than a formatted path string: rename a field and you get a compile error, not a route that silently stops matching.
+
+The graph is an extension on the navigation builder, not a whole `NavHost`.
+Your application owns the host, the start destination and the shell around it, and composes as many entity graphs as it has entities:
+
+[source,kotlin]
+----
+val navController = rememberNavController()
+
+NavHost(navController, startDestination = TicketRoutes.List) {
+    TicketGraph(navController, ticketState)
+    InvoiceGraph(navController, invoiceState)
+}
+----
+
+An entity carrying `@StoreFile` gives its graph two more parameters, forwarded to the detail screen that renders the attachment section:
+
+[source,kotlin]
+----
+TicketGraph(
+    navController,
+    ticketState,
+    picker = platformFilePicker,
+    onOpenFile = { file -> open(file) },
+)
+----
+
+Both default to doing nothing, so a graph mounted without them still compiles. Without a picker the attachments section says "Adding a file is not supported here." in place of the Add button, rather than leaving a heading with no way to act on it; opening an attachment does nothing.
+
+Screens themselves take navigation *callbacks* (`onOpen`, `onEdit`, `onBack`, `onDone`), never a controller, so each stays usable outside the generated graph — embedded in a pane, driven by a test, or hosted by a hand-written shell.
+The form calls `onDone` from `submit`'s success callback rather than beside the save, so the screen navigates away only once the write landed — never off an invalid form or a failed save.
+
+== Password Managers
+
+A browser offers to save and to fill a sign-in only for what it finds as `<input>` elements of a `<form>`, and Compose draws its fields on a canvas.
+Android and iOS read what a field is from its semantics and text input options.
+The framework therefore ships the vocabulary, the state, the seam and the field composables, so an application's sign-in, registration and reset screens get saving and filling without writing any of it.
+
+[source,kotlin]
+----
+// Per platform entry point: tell the screens which password manager the platform has.
+CompositionLocalProvider(LocalPasswordManager provides BrowserPasswordManager()) { App() }   // wasmJs
+CompositionLocalProvider(LocalPasswordManager provides IosPasswordManager()) { App() }       // iOS; Android and desktop need nothing
+
+// The session offers every login the server accepted to the same manager.
+val session = shellSession(engine = { Js.create() }, apiUrl = "/api", cookieSession = true, logins = passwords)
+
+// A screen.
+var state by remember { mutableStateOf(CredentialFormState(CredentialForm.SIGN_IN)) }
+val form = rememberCredentialForm(state) { field, value -> state = state.with(field, value) }
+RecallSavedLogin { login -> state = state.with(CredentialField.USERNAME, login.username).with(CredentialField.CURRENT_PASSWORD, login.password) }
+CredentialTextField(CredentialForm.SIGN_IN, CredentialField.USERNAME, state[CredentialField.USERNAME], { state = state.with(CredentialField.USERNAME, it) })
+CredentialTextField(CredentialForm.SIGN_IN, CredentialField.CURRENT_PASSWORD, state[CredentialField.CURRENT_PASSWORD], { state = state.with(CredentialField.CURRENT_PASSWORD, it) })
+Button(onClick = { form.submitted(); scope.launch { signIn(state) } }) { Text("Sign in") }   // then form.accepted() or form.refused()
+----
+
+In a browser the page holds at most one of these forms at any time. `rememberCredentialForm` attaches its form from the screen's effect, not while composing, and the browser manager removes the form that is live in the same call that attaches the next, so a navigation transition that keeps the leaving screen composed cannot leave two forms in the document (a password manager may react to two). A late close of a replaced screen does nothing.
+
+`example-spring-multiplatform-app` carries a complete `SignInScreen` and wires the browser and iOS managers in its entry points.
+
+=== What Each Part Does
+
+[cols="1,3"]
+|===
+| Part | Behaviour
+
+| `CredentialForm`, `CredentialField` (`kmp-account`)
+| Which fields each screen has (`SIGN_IN`, `REGISTER`, `RESET`, `CHANGE_PASSWORD`, `FIRST_PASSWORD`, `STEP_UP`) and the HTML tokens for each: `username`, `current-password` for a password that exists, `new-password` for one being chosen. A registration or reset form never says `current-password`, so a manager does not offer a stranger's saved password into it and does offer a generated one.
+
+| `CredentialFormState` (`kmp-account`)
+| The values of one form, immutable, never printed. `login(knownUsername)` is the login the form makes: the typed username (or the known one for a reset or a change) and the password the form saves (the new one where one is chosen); `null` when either is missing.
+
+| `AccountSession(logins = ...)`, `shellSession(logins = ...)`
+| Offers the login to the `LoginKeeper` after the server accepted a sign-in, a registration, a reset (when the username is known) or a password change (`setFirstPassword` too), and never before: a refused password is never offered. A keeper that throws cannot fail the call.
+
+| `PasswordManager` (`kmp-frontend`)
+| The seam. `open(form)` mirrors a form for the platform, `remember(login)` stores an accepted login, `recall()` asks the platform's store, `imeOptions(field)` marks a field for the platform's text input. `PasswordManager.None` does nothing.
+
+| `CredentialTextField`, `rememberCredentialForm`, `RecallSavedLogin`
+| The field carries the content type (`Username`, `NewUsername`, `Password`, `NewPassword`, `EmailAddress`), the keyboard and the masking; the form handle tells the platform when the person submitted (`submitted()`), when the server accepted (`accepted()`, commits Android's autofill context) and when it refused (`refused()`, cancels it).
+|===
+
+=== Support By Platform
+
+[cols="1,3,2"]
+|===
+| Platform | Mechanism | Saves and fills
+
+| Browser (wasmJs), Chrome and Edge
+| A one-pixel `aria-hidden` `<form>` with `<input autocomplete="username">` and `current-password` or `new-password`, kept equal to the screen, submitted as a real `submit` event and removed when the screen goes; plus `navigator.credentials.store(new PasswordCredential(...))` after acceptance and `navigator.credentials.get({password: true, mediation: "optional"})` to fill a sign-in.
+| Both, by the form and by the Credential Management API.
+
+| Browser (wasmJs), Safari and Firefox
+| The same form. `PasswordCredential` is Chromium-only, so the calls detect it and do nothing.
+| Saving and filling by the browser's own form heuristics; no programmatic prefill.
+
+| Android
+| `ContentType` semantics on the fields, read by the Autofill framework and the user's credential provider; `accepted()` commits the autofill context so the save prompt appears with the screen still showing, and `refused()` cancels it. `Credential Manager` is deliberately not called as well: it would raise a second save prompt for the same login.
+| Both, through the credential provider.
+
+| iOS
+| `PlatformImeOptions` with the `username`, `password`, `newPassword` and `emailAddress` text content types and secure text entry (Compose Multiplatform 1.13), from `IosPasswordManager.imeOptions`. Both fields must be on screen so iOS reads a login form.
+| Both, by iOS AutoFill and its save prompt.
+
+| Desktop (JVM)
+| None. The operating system has no password manager an application can reach, so `PasswordManager.None` applies and the fields behave as plain masked fields.
+| Neither.
+|===
+
+Passkeys (WebAuthn) are not built; `PasswordManager` is the seam a passkey option would join, next to `remember` and `recall`.
+
+=== How This Is Proven
+
+* `CredentialFormStateTest` and `AccountSessionLoginsTest` (`kmp-account`, every target) pin the tokens of each form, the login a form makes and that a login is offered only after acceptance.
+* `PasswordManagerTest` (`kmp-frontend`) pins the content type and keyboard of every field.
+* `CredentialFieldsUiTest` (`kmp-frontend`, JVM) composes the fields headless and asserts the content types, the masking, the mirror kept equal to the state and closed with the screen, and that the autofill context is committed only on acceptance.
+* `BrowserPasswordManagerTest` (`kmp-frontend`, wasmJs, in a real browser) asserts the form's inputs and attributes in the DOM, that typing into them reaches the screen, that a real `submit` event fires once, that the form is removed, and, with a spy on `navigator.credentials`, that `store` receives the accepted login and `get` asks for passwords.
+
+=== Sources Checked (2026-11-17)
+
+* web.dev, "Sign-in form best practices": a real `<form>`, `autocomplete` tokens `username`, `current-password`, `new-password`, stable `name` and `id`, and that a single-page app signals success by removing the form.
+* MDN, `PasswordCredential`: limited availability and experimental, secure top-level contexts only, `new PasswordCredential({id, password, name})` stored with `navigator.credentials.store()`.
+* developer.android.com, "Autofill in Compose": the `ContentType` semantics, `NewUsername` and `NewPassword` for registration, `LocalAutofillManager.commit()` and `cancel()`.
+* kotlinlang.org, "What's new in Compose Multiplatform 1.13.0": iOS save and fill prompts with `PlatformImeOptions` (`textContentType`, `isSecureTextEntry`); the Web section lists no text input or autofill change, so a browser needs the form.
+
+== Typed Fields and Validation
+
+A form collects text, whatever the property was declared as, so each field gets the control its type deserves and an expression that parses what was typed back:
+
+[cols="1,1,1"]
+|===
+| Declared type | Control | Parsed with
+
+| `String`
+| Text field
+| as typed
+
+| `Int`, `Long`, `Double`, …
+| Text field
+| `toIntOrNull()` and friends
+
+| `Boolean`
+| Checkbox
+| held as itself
+
+| an enum
+| Text field
+| matched against the constants
+
+| a to-one relationship
+| Dropdown over the related records
+| the chosen record's id
+|===
+
+Numbers are held as the text that was typed, not as the parsed value, so a half-entered number survives a recomposition instead of snapping back.
+Parsing is lenient for the same reason — a partially typed number is an ordinary intermediate state, not a fault.
+
+Fields carrying `@NotNull`, `@NotBlank` or `@NotEmpty` are required.
+The form reports a required field as missing only *after* the first submit attempt, so an untouched form does not accuse you of leaving fields blank before you have started; a value that cannot parse reports immediately, because there you have typed something that cannot work.
+
+An invalid form never reaches the client: `submit()` marks the form submitted, re-checks it, and returns without calling.
+
+Each `FieldError` carries the sentence that explains it as `error.message`, a `UiText` the application translates once.
+The generated form renders it with `uiText(error.message)`, and a hand-written form should do the same rather than map the errors itself, so the same problem reads the same way on every screen:
+
+[source,kotlin]
+----
+OutlinedTextField(
+    value = form.title,
+    onValueChange = state::editTitle,
+    isError = form.errors.containsKey("title"),
+    supportingText = form.errors["title"]?.let { error -> { Text(uiText(error.message)) } },
+)
+----
+
+=== Using The Record A Save Made
+
+`submit` hands its callback the row the server returned, typed as the entity's response DTO, for a create and for an edit alike.
+A caller that has to go on using the new record — create an album from a track editor, then put the track on it — reads it there instead of searching the list for what it just made:
+
+[source,kotlin]
+----
+albumState.submit { album ->
+    album?.id?.let(trackState::editAlbum)
+}
+----
+
+The row is `null` when the server accepted the write but answered without a body — a `201` carrying only a `Location` header is an ordinary REST answer — so the callback still runs, because the write did land.
+
+While a save is in flight the state's `saving` flag is set: the generated Save button is disabled, and a second `submit` is refused, so a double tap cannot create the record twice.
+A failed save clears the flag and reports through `load`, as every other failed call does.
+
+NOTE: An offline screen's `submit` hands its callback nothing. Its write is queued, and the row it will become exists only once the server has accepted it on a later sync — there is no record to hand over yet.
+
+=== A Relationship Is A Choice, Not A Text Field
+
+A to-one relationship cannot be typed: the value is another record's identity, so the generated form
+renders a dropdown over the records that exist rather than a box you paste an identifier into.
+
+The framework cannot know which property of the related entity reads as its name — a `Person` might
+show a full name, an `Album` its title, an `Invoice` its number — so the options are supplied when the
+state holder is constructed:
+
+[source,kotlin]
+----
+val state = TicketScreenState(
+    client = ticketClient,
+    scope = scope,
+    teamOptionsSource = {
+        teamClient.findAll().mapNotNull { team -> team.id?.let { PickerOption(it, team.name.orEmpty()) } }
+    },
+)
+----
+
+`PickerOption` carries exactly an `id` and a `label`: the picker shows the label and the form submits
+the id, wrapped in the reference the request DTO declares. Editing an existing record seeds the form
+from that reference's id, so the dropdown opens on the record it already points at.
+
+The parameter defaults to an empty list, so a screen wired before the relationship existed still
+compiles — the picker simply offers nothing but "None" until the options are supplied.
+
+The generated form loads its options itself whenever it enters composition, so a record created
+elsewhere since the form was last open is offered. The state exposes them as `teamOptions`, a
+`StateFlow<PickerOptions>` holding both the choices and where loading them stands, and a hand-written
+form calls `loadTeamOptions()` when it appears.
+
+A failed load is never silent. The source is your own code, and whatever it throws — a refused call,
+an unreachable server, a bug in the mapping — becomes a failed load state rather than an exception
+escaping into the screen's scope, where it would cancel every other call the screen makes. The form
+shows the failure under the dropdown, with *Try again* when retrying could help, and a progress bar
+while the load runs; the previous choices stay listed meanwhile, so a retry never blanks the dropdown.
+A thrown exception that is not a transport failure is reported as an unknown failure whose technical
+detail keeps the exception's description for a log.
+
+The related entity needs a client of its own for its records to be loadable. An entity with no
+`@GenerateClient` cannot be offered as a choice; that is a limit of the picker, not of the
+relationship.
+
+NOTE: A **to-many** relationship is not yet rendered. Its links are their own sub-resource rather than
+part of the record — they are added and removed after the record is saved, not submitted with it — so
+it needs a second write phase the generated form does not have. The generated client already emits the
+link and unlink calls, so a hand-written screen can do it today.
+
+=== A Field That Means Something Only Within A Relationship
+
+`@UiField(shownWith = "team", label = "Escalation step in \{0}")` draws a field only once the team is
+chosen, labelled with the chosen team's name, and clears it when the team is cleared — the generated
+`editTeam` resets it, and the form state neither requires it nor sends it while it is hidden. The
+label names the chosen row only in the form; the list and the detail screen keep the plain label.
+`example-spring-multiplatform` shows it on `Ticket.escalationStep`. See
+xref:processors:frontend.adoc#_fields_that_depend_on_a_relationship[Fields that depend on a relationship].
+
+=== Filtering The List
+
+`@ListView(filterable = ...)` puts a **Filters** control above the generated list: the button counts
+the chosen values, the chosen values sit above the rows as removable chips with *Clear all*, and a
+bottom sheet holds every choice, states that a row matches any of the values chosen in a filter, adds a
+search box past eight values and closes on a button naming how many rows remain. The control is
+`ListFilters` in the frontend runtime, so a hand-written screen can draw the same one.
+
+The state holder keeps the selection as `filter` (a generated `\{Entity}ListFilter`) with
+`toggleFilter` and `clearFilter`. An online list sends it as the `IN` parameters of `findAll`, so the
+server narrows the rows; an offline list matches the rows the device holds, and so filters only by an
+enum or a to-one relationship. A relationship's choices come from the same `<field>OptionsSource` the
+form's picker reads. `example-spring-multiplatform` filters tickets by severity and team. See
+xref:processors:frontend.adoc#_filtering_the_list[Filtering the list].
+
+== Working Offline
+
+Add `offline = true` and the screens stop calling the server directly:
+
+[source,java]
+----
+@GenerateFrontend(backends = "compose", offline = true)
+----
+
+A fourth file joins the three above — `\{Entity}OfflineRepository.kt` — and the state holder is generated to read through it.
+
+The local store becomes the screen's source of truth.
+Reads are served from it, so a screen renders immediately and keeps rendering with no connection.
+Writes are accepted into it and queued, so an edit is never refused for being offline.
+Reaching the server becomes a background cycle you trigger with `sync()`.
+
+A sync pulls every page of the list, not only the server's first one: it asks for pages of 500 rows until the server answers an empty page or one with nothing new, and replaces the local rows only once all of them arrived.
+A pull that fails part way keeps the rows already stored and reports `SyncState.Failed`, so a library longer than one server page is never shown truncated.
+
+[source,kotlin]
+----
+val repository = TicketOfflineRepository(client)
+val state = TicketScreenState(repository, scope)
+
+state.observe()   // start following the store
+state.sync()      // push what is queued, then pull
+----
+
+=== Pulling Page By Page
+
+By default a sync reads every page first and replaces the local rows in one step, so nothing new is stored until the last page has arrived.
+For a long list, build the repository with `progressive = true` and the pull writes each page into the store as it arrives:
+
+[source,kotlin]
+----
+val repository = TicketOfflineRepository(client, progressive = true)
+
+repository.progress.collect { progress ->
+    if (progress.running) showLoadingRow("${progress.loaded} loaded")
+}
+----
+
+Screens that follow the store (`observe()`) paint the first page at once and grow as more pages land.
+The list ends the same way as before: an empty page, or a page with nothing new.
+
+Rows the server no longer has are removed once, after the last page was written, never while the pull is running.
+A pull that fails part way therefore keeps every row it stored and every row it did not reach, reports `SyncState.Failed`, and prunes nothing, because only a complete pull knows which rows the server still holds.
+`progress` is a `StateFlow<SyncProgress>` with the number of distinct rows written and whether the pull is still running; after a failure it keeps the count reached.
+It stays idle when `progressive` is off.
+
+A hand-written store wiring passes a `ProgressivePull` to `SyncEngine` the same way, and an `EntityStore` implementation provides `removeAllExcept(ids)` for the closing prune.
+
+=== What Happens To A Write
+
+A create is queued, not written into the store.
+The request and the stored row are different types — the server owns fields the request cannot carry, an assigned id among them — so writing the request in would invent a row that does not exist yet.
+The change is durable the moment it is queued, and the next pull brings back the row the server actually made.
+
+An edit is queued the same way, as a replacement for the record's server identity, so submitting the form while editing replaces the record rather than creating a copy of it.
+
+A delete is applied locally at once, because unlike a create it needs nothing from the server to be shown: the row is already there.
+
+The queue holds at most one change per row: a second change to the same row replaces the queued one in place, so the server only ever receives a row's latest intent, and an edit followed by a delete correctly sends only the delete.
+Two exceptions keep a row that the server has not seen consistent: a create that is edited stays a create with the new body, and a create that is deleted leaves nothing queued.
+Each locally-created row is queued under a generated identity that nothing ever reuses, so two devices working offline cannot collide on one — and a create can never be coalesced away by a change to some other row.
+
+=== Referencing A Row That Only Exists On The Device
+
+A row created with no connection has no server identity yet, and a later offline write often has to name it: an entry added to a playlist created on the same flight, a tag linked to a track created a minute ago.
+
+`save` returns the identity the create was queued under, and that identity is what the later write refers to:
+
+[source,kotlin]
+----
+val ids = InMemoryLocalIdMap()                      // or SqlDelightLocalIdMap(database), shared by every repository
+val playlists = PlaylistOfflineRepository(playlistClient, ids = ids)
+val entries = PlaylistEntryOfflineRepository(entryClient, ids = ids)
+
+val playlist = playlists.save(PlaylistRequest(name = "Road trip"))      // returns the local identity
+entries.save(PlaylistEntryRequest(position = 1, playlist = KmpReference(playlist), track = track))
+
+playlists.sync()   // the server creates the playlist; its identity is remembered against the local one
+entries.sync()     // the entry is sent naming the server's playlist
+playlists.resolveId(playlist)   // the server's identity, for a screen that still holds the local one
+----
+
+The engine *maps the identity when a write is pushed*, rather than asking the server to accept an identity the client chose.
+Each create's response carries the identity the server assigned; the map remembers it, and every later queued body that names the local identity as a JSON string has it replaced as the body is decoded for sending.
+The queued body is stored once and never rewritten, so a restart between the two writes loses nothing as long as the map is durable (`SqlDelightLocalIdMap`, beside `SqlDelightPendingWriteQueue`; `DurableLocalIdMap` in the browser).
+
+Order is the order of the queue. Within one repository a create is pushed before the writes queued behind it.
+Across repositories, sync the *referenced* entity first, as in the example. A write that names a create still waiting is postponed -- it stays queued, no attempt is counted against it, and the cycle reports `SyncState.Pending`, not `Failed` -- and it goes out in the first cycle after the create did.
+If the create itself is refused for good, the dependent write waits with it, and `discardStuck` on the create's repository is the way out.
+
+Editing a row that was created offline before it was ever sent keeps it a create: the queued create takes the new body, so the server receives one create with the final content, never an update for a row it has not seen.
+Deleting it before it was sent removes both: the server never hears of the row.
+Once the create went through, `update` and `delete` accept either identity and address the server's.
+
+.Why the client maps the identity instead of the server honouring one
+****
+The alternative is to send the client-chosen identity with the create and have the server store the row under it, which also makes a retried create idempotent.
+It was not chosen: it needs the server to accept a client-chosen primary key on every persistence backend and to make "second send of the same id is a no-op" race-free, it exposes identity generation to the caller (collisions, enumeration), and it only works for UUID keys, while the mapping works for any key type.
+The mapping is entirely on the device, and the create endpoint is unchanged.
+A retried create is already guarded by the queue: a change is removed only after the server answered, and cycles never overlap.
+****
+
+=== Linking Rows Offline
+
+A to-many relationship declared with `LINK` (a tag on a track, a track on a playlist) is queued like any other change.
+The offline repository gets a `link\{Relation}(id, targetId)` and an `unlink\{Relation}(id, targetId)` for each such relationship, with the same names as the client's:
+
+[source,kotlin]
+----
+val trackId = tracks.save(TrackRequest(title = "So What"))
+val tagId = tags.save(TagRequest(name = "jazz"))
+
+tracks.linkTags(trackId, tagId)   // both rows exist only on this device
+tracks.sync()                     // creates first, then the link, with the server's identities
+----
+
+Either end may be an identity from `save` or one the server already knows; both are translated when the link is pushed, and the link waits, without counting a failed attempt, while either create is still queued.
+A link is not a change to a row, so it is queued under its own key — the relationship and both ends — and never merges with the owner's update or delete.
+Linking a pair twice is one change, and unlinking a pair that was just linked keeps the later intent, an unlink: the pair may have been linked on the server before, so the unlink must still arrive.
+
+A refused link is retried and given up like any other failed change (`discardStuck`, `retryStuck`).
+It is never reported as a conflict: a link carries no row version to lose.
+
+==== Reading Links Offline
+
+The device keeps the links as well as the rows, so tag chips and tag filters read without a connection and after a restart.
+A link store holds, per relationship, what the server last said: each owner row with the identities of its targets.
+The offline repository reads it with the queued links and unlinks laid over it, so a link made in a tunnel reads back at once and a pull replaces it with the server's answer.
+
+[source,kotlin]
+----
+tracks.linkTags(trackId, tagId)                    // queued, offline
+
+tracks.linkedTags(trackId)                         // Set<String>: the tags of one track
+tracks.observeAllLinkedTags()                      // Flow<Map<String, Set<String>>>: track -> tags, for every chip
+tracks.observeRowsLinkedToTags(tagId)              // Flow<List<TrackResponse>>: the tracks of a tag filter
+tracks.findRowsLinkedToTags(tagId)                 // the same, once
+----
+
+The links are pulled with the rows.
+When the relationship exposes `find` (`findTags`), the cycle reads it for each stored row after the rows are stored, page by page, and replaces the relationship's links as a whole, so a link someone else removed disappears.
+A relationship without `find` keeps the links accepted on this device only.
+Reading one relationship per row costs one request per row on every pull; pass `linkPull = { relation, owners -> ... }` to the repository when the server can answer for all rows at once, and that call replaces the per-row reads.
+A failed link read fails the cycle like a failed pull.
+
+The link store is the constructor parameter `links`: in memory by default, `SqlDelightLinkStore(handle, "Track")` to keep the links across restarts.
+`forgetLocalData()` drops them with the rows and the queue.
+
+NOTE: A queue-only entity keeps no rows and no links.
+
+=== Seeing Your Own Writes
+
+A row created, edited or deleted while offline shows at once.
+The repository's reads (`observeAll`, `observeById`, `findAll`, `findById`) are the stored rows with the queued changes laid over them: a queued create is a row under the identity `save` returned, a queued update shows over the stored row, and a row with a queued delete stays hidden even when a pull still returns it.
+
+Nothing is written to the store for a change the server may still refuse.
+The view is computed from the store and the queue, so a change that leaves the queue leaves the view in the same moment: once sent, the server's row replaces the local one under its own identity (`resolveId` tells which); discarded with `discardStuck()`, the row disappears.
+A change the server refuses stays queued, stays visible, and is reported as `abandoned` once it reaches the attempt ceiling, until the user discards or retries it.
+
+[source,kotlin]
+----
+val id = tracks.save(TrackRequest(title = "So What"))   // in a tunnel
+tracks.findById(id)                                      // the new row, already
+
+tracks.observeUnsyncedIds()                              // rows whose create or edit has not reached the server
+tracks.observeRefusedIds()                               // of those, the ones the server refused until the ceiling
+----
+
+The queued body is the request and the store holds the response, so a change is laid over its row through JSON: each field the request carries lands on the field of the same name.
+A field left at its default is not in the body and keeps the row's value, and a response that requires a field the request does not carry has no row form, so that change stays queued but invisible until the server answers.
+The overlay is the framework's `PendingOverlay`, driven by the queue's `observePending()`, which the in-memory and SQLDelight queues both implement.
+
+=== Sending Creates In Batches
+
+When the entity exposes the bulk create (`@Bulk` with `SAVE_ALL`), its client gains `saveAll(items, clientIds)` and the offline repository sends a run of consecutive queued creates through it instead of one request each — the case for a queue that fills with hundreds of rows, such as plays.
+The request names every item by the identity it was queued under, so the answer says which server identity belongs to which create whatever order the server reports them in; an answer that echoes no names is read by position.
+
+[source,kotlin]
+----
+val plays = PlayEventOfflineRepository(client, queue = durableQueue, batchSize = 50)
+events.forEach { plays.save(it) }
+plays.sync()   // three requests for 120 events, not 120
+----
+
+The answer is per item, so a refused item does not hide that its neighbours were accepted: the accepted ones leave the queue, the refused one stays with an attempt counted and is reported through the sync state, and after the attempt ceiling it is given up like any other change.
+A create whose body names a row that is created on this device and not yet sent ends the batch before it, so the dependency goes first and the dependent create follows in the same cycle.
+Updates, deletes and links are never batched: each carries a version or a path of its own.
+
+`batchSize` defaults to 50, under the server's default cap of 100 items per request (`ultima-nexus.bulk.safety.max-items-per-request`); lower it when the server's cap is lower.
+The generated client posts to `\{collection}/bulk`, the default of `ultima-nexus.bulk.path-segment`.
+An entity that does not expose `SAVE_ALL` keeps sending its creates one by one.
+
+NOTE: The bulk create is generated for the multiplatform client only.
+The typed Java client is not an offline client and has no queue to feed it, so it has no `saveAll`.
+
+=== Write-Only Entities: `queueOnly`
+
+An append-only record — a play event, a measurement — is written and never read back.
+`offline = true` would pull its whole history onto the device and store it for nothing.
+Add `queueOnly = true` and the repository holds only the durable write queue and the push:
+
+[source,java]
+----
+@GenerateClient(service = "play")
+@GenerateFrontend(backends = "compose", offline = true, queueOnly = true)
+@Bulk(operations = BulkOperation.SAVE_ALL)
+public class PlayEvent implements Identifiable<UUID> { ... }
+----
+
+[source,kotlin]
+----
+val plays = PlayEventOfflineRepository(client, queue = SqlDelightPendingWriteQueue(handle, "PlayEvent"))
+plays.save(PlayEventRequest(track = id, playedAt = now))   // durable when it returns
+plays.sync()                                               // sends the queue; nothing is pulled
+plays.observePendingCount()                                // how many events are still owed
+----
+
+The generated `\{Entity}OfflineRepository` then has `save`, `resolveId`, `sync`, `observePendingCount`, `discardStuck`, `retryStuck` and `forgetLocalData`, and nothing else: no `observeAll`, no `findAll`, no `update`, `delete` or links, no conflicts, and no state holder or screens.
+Queued creates are batched when the entity exposes the bulk create, and the retry ceiling, the deferral of a dependent create and the failure reporting are the sync engine's, shared with the full repository.
+`queueOnly = true` implies an offline repository, so `offline = true` need not be set beside it.
+The build fails when the entity does not select the `"compose"` backend, or exposes no create.
+
+A queued event survives a restart only with a durable queue.
+`SqlDelightPendingWriteQueue` provides one on Android, iOS and the JVM, and `DurablePendingWriteQueue` over an `IndexedDbSnapshotStore` provides one in the browser (wasmJs); the default in-memory queue loses events when the page is closed before they were sent.
+
+=== When Two Devices Edit The Same Row
+
+Each queued update or delete records the version of the row it was made against -- the `version` the stored row carried when the user edited it.
+The push sends it as `If-Match` (see xref:multiplatform-client.adoc#_conditional_writes[Conditional Writes]), and the server answers `412 Precondition Failed` when another device saved the row first.
+
+The rule is *the server's version wins, and the device is told*:
+
+* the refused change is dropped from the queue, so it is never retried into an endless refusal (a refused *create* is not a version conflict and is handled like any other failure);
+* the server's row stays in the store -- the pull that follows brings it in;
+* the loss is reported, with what the user wrote, as a `SyncConflict` in `repository.conflicts` and as `SyncState.Conflicted`;
+* it stays reported on every cycle until the user resolves it, so the next pull cannot hide it.
+
+[source,kotlin]
+----
+repository.conflicts.collect { lost ->
+    lost.forEach { conflict ->
+        // conflict.serverRow: the winner, conflict.rejectedBody: what this user wrote
+        showConflict(conflict,
+            keepMine = { scope.launch { repository.reapply(conflict); repository.sync() } },
+            keepTheirs = { repository.dismissConflict(conflict) })
+    }
+}
+----
+
+`reapply` queues the refused change again, based on the version of the server row now in the store, so it goes through unless the row changed yet again.
+`dismissConflict` forgets the change and keeps the server's row.
+A delete that lost to an edit brings the row back; re-applying it deletes it again.
+
+The version comes from the stored row, through `versionOf`, a constructor argument whose default reads the row's `version` property.
+A versioned entity (`@EntityConfig(versioned = true)`, default `@GenerateDto` mode `SPLIT`) publishes its version there: the generated response record, and the Kotlin response model, have a `version` component in a single row and in every row of a list page, the same value as the `ETag` header of a single-row read.
+So a pulled row is stored with its version, an offline `update` or `delete` of it records that version, and the push sends it as `If-Match`: no code of yours is involved.
+`baseVersion` on `update` and `delete` is only an override, for a caller that holds a newer version than the stored row.
+
+The domain type has no version of its own, so the entity mapper records the entity's version against each domain instance it builds and the response mapper reads it back for that same instance.
+The version is not published, and the repository's `versionOf` finds nothing to read, when the entity is not versioned, when the entity uses `@GenerateDto` mode `NONE` (the response is the domain type) or `SINGLE` (one record is both request and response, and a request must not carry a version), or when the response record or the mappers are hand-written: a hand-written response record declares a `version` component of its own and a hand-written entity mapper fills it.
+A request never carries the version; a client names it in `If-Match`.
+
+Conflicts are held in memory.
+After a restart the store holds the server's row and the dropped change is gone, which is the same outcome as dismissing it.
+
+=== A Write Is Sent At Most Once: The Idempotency Key
+
+A retry is the normal case offline: the request reached the server, the answer was lost in a tunnel, and the next sync sends the same write again.
+Without help that is a second row.
+Every queued write therefore carries an `idempotencyKey`, a random UUID the queue mints once, when it first accepts the write (`PendingWrite.idempotencyKey`).
+The generated client sends it as the `Idempotency-Key` request header on every attempt of that write -- create, update, delete, links and unlinks, and a bulk create -- and a server that already ran the key (`@ApiMeta(idempotent = true)`, see xref:processors:openapi.adoc#_idempotency[Idempotency]) answers the stored result instead of running it again.
+The value is sent as a quoted string, the form `draft-ietf-httpapi-idempotency-key-header-08` (22 October 2026, an active Internet-Draft, read on 2026-11-07) shows, and the draft's guidance for clients is followed: the key is "a UUID or a similar random identifier", never derived from the write's content, and a key is never reused for another request.
+
+* The key is stored with the write, so it survives a restart: `DurablePendingWriteQueue`, `SqlDelightPendingWriteQueue` and the in-memory queue all keep it, and a queue written before keys existed still reads (its writes get a key before they are first sent).
+* A failed attempt, a retry of a stuck write and a write queued again unchanged keep the key; two different writes never share one.
+* The engine marks a write as dispatched before every send, and the mark stays until the write leaves the queue, because a request that was sent may have reached the server although no answer came back.
+A create that was never sent merges with a later edit as before: it stays one create, now with the edit's body, and takes the newer change's key, because the server refuses one key used for two bodies.
+A create that was *dispatched* is not merged: it keeps its body and its key, so a lost-reply retry cannot create the row twice, and the edit (or the delete) is queued behind it as a write of its own, sent after the create with the identity the server gave the row.
+A change that leaves the body as it was keeps the key.
+* A write leaves the queue by its key once the server accepted it, so an edit made while the write was being sent (it holds another key) is not removed with it.
+* A run of creates sent as one bulk request carries one key too, folded from the keys of its members in order: the same run is the same request on a retry, and a run that changed is another one.
+* A client call outside the repository passes its own `idempotencyKey` argument, or none; the argument is optional on every write of a generated client except a file upload.
+
+The server's two answers about the key are handled by the sync engine, not counted as a failure of the write:
+
+[cols="1,3"]
+|===
+| Answer | What the engine does
+
+| `409`, problem code `idempotency_in_flight`
+| A duplicate of the same key is still running. The write stays queued and *no attempt is counted*; the engine waits the response's `Retry-After` (at most `maxRetryAfter`, 30 seconds by default) and sends the same write with the same key again, up to `inFlightRetries` times (2) per cycle. A cycle that is still refused leaves it for the next one. Any other `409` keeps its meaning: a version conflict on an update or delete is a `SyncConflict`, a refused create counts an attempt.
+
+| `422`, problem code `idempotency_key_reused`
+| The key was already used with another body, so sending it again can never succeed. The write is dropped from the queue and reported in `repository.rejections` as a `SyncRejection` (reason `KEY_REUSED`, with what the user wrote) and as `SyncState.Failed`. `retryRejected` queues it again as a new write with a new key, `dismissRejection` gives it up. Any other `422` is a validation refusal and counts an attempt as before.
+|===
+
+[source,kotlin]
+----
+repository.rejections.collect { dropped ->
+    dropped.forEach { rejection ->
+        showBanner(rejection,
+            retry = { scope.launch { repository.retryRejected(rejection); repository.sync() } },
+            giveUp = { repository.dismissRejection(rejection) })
+    }
+}
+----
+
+The problem codes are members of the RFC 9457 body the framework's servlet and reactive idempotency filters answer; a server of your own that wants the same client behaviour answers `409` with `idempotency_in_flight` and `422` with `idempotency_key_reused`.
+
+=== Sync Is Reported Separately From Loading
+
+`load` says whether the screen can show anything; `sync` says whether what it shows has reached the server.
+Offline-first makes these genuinely independent — a screen backed by the store is never empty while its changes may still be waiting — so they are separate state:
+
+[cols="1,2"]
+|===
+| State | Meaning
+
+| `SyncState.Synced`
+| Everything local has reached the server.
+
+| `SyncState.Syncing`
+| A cycle is running.
+
+| `SyncState.Pending(count, abandoned)`
+| Saved locally, waiting to be sent.
+
+| `SyncState.Conflicted(conflicts, count, abandoned)`
+| The server refused queued changes because the rows changed elsewhere first. The server's version won; `conflicts` holds what the user wrote.
+
+| `SyncState.Failed(message, count, abandoned)`
+| The last cycle failed; the changes are still queued.
+|===
+
+`pending` counts what is waiting, so a screen can say *saved, not sent* rather than leaving an offline write looking lost.
+
+A cycle pushes before it pulls, so a pull cannot overwrite a local change that has not been sent.
+A failed push leaves the change queued rather than dropping it.
+Only a failure about the change raises its attempt count: a refusal (4xx, validation), or a defect in the push step.
+A failure that says nothing about the change -- the device could not reach the server, the request timed out, the server answered 5xx or throttled -- is reported through the sync state but never counts, so any number of syncs in a tunnel leaves the queue intact and the next cycle with a connection sends it.
+A change refused `maxAttempts` times (default 3, a constructor parameter of the generated repository) is skipped, so one change the server refuses cannot block every change behind it.
+
+Skipped changes are reported apart from waiting ones as `abandoned`, because they will never send themselves — counting them as pending would show a badge no amount of syncing clears.
+Resolving them is the user's decision, so the repository exposes both outcomes rather than picking one: `discardStuck()` drops them, `retryStuck()` puts them back into rotation with a fresh attempt count for a refusal whose cause has since been fixed.
+
+=== Cycles Do Not Overlap
+
+A synchronisation cycle holds a lock for its duration, so a second cycle waits rather than running beside it.
+
+This is not an optimisation.
+A screen legitimately asks for two at once — observing the store asks for one when the screen appears, and submitting a write asks for another as soon as the write is queued — and a queued change is removed only *after* it is pushed.
+Two cycles reading the same queue therefore push the same change twice, which the server honours as two creates.
+
+=== A Failed Sync Is Shown, Not Only Recorded
+
+The generated list screen renders `SyncState.Failed` as a banner above the list, carrying the failure's message and a *Retry* that runs the cycle again.
+
+This matters more than it looks: an offline screen reads from the local store, so a backend that is unreachable, rejecting the credential, or failing outright leaves the screen showing an *empty list* — visually identical to a healthy application whose library is empty.
+Rendering the failure is what separates the two.
+
+The banner is emitted only for an offline screen, because an online one reports the same conditions through `LoadState.Failed` instead.
+
+Pair it with a client logger (xref:multiplatform-client.adoc#_seeing_what_the_client_sent[Seeing What The Client Sent]) so the cause of a failure is visible on the platform's log, not only its effect on screen.
+
+=== Choosing Where The Store Lives
+
+The generated repository names the framework's store contract and never a database engine, so it compiles on every target the frontend reaches.
+By default it uses an in-memory store, which works everywhere but does not survive a restart.
+
+For durable storage, pass a backed store instead — nothing in the generated file changes:
+
+[source,kotlin]
+----
+val database = openStoreDatabase(JdbcSqliteDriver("jdbc:sqlite:app.db"))
+
+val repository = TicketOfflineRepository(
+    client = client,
+    store = SqlDelightEntityStore(database, "Ticket", TicketResponse.serializer()) { it.id.orEmpty() },
+    queue = SqlDelightPendingWriteQueue(database, "Ticket"),
+)
+----
+
+The driver is the one part that differs per platform — `AndroidSqliteDriver` on Android, `NativeSqliteDriver` on iOS, `JdbcSqliteDriver` on the JVM — and it is the only line that changes between them.
+Writes on one database are serialised onto a single thread, so a batch stays atomic on every driver, including the native one that pins an open transaction to the thread that began it.
+
+That indirection is doing real work rather than ceremony.
+Every candidate database engine covers a different set of targets, and those sets move between releases.
+Keeping the engine out of the generated source means a target gap is a wiring decision rather than a regeneration — the generated file is identical either way.
+
+[cols="1,1,2"]
+|===
+| Store | Durable | Targets
+
+| `InMemoryEntityStore` (default)
+| No
+| Every target, browser included.
+
+| `SqlDelightEntityStore`
+| Yes
+| Android, iOS and the JVM, each through the SQLite driver its platform provides.
+
+| `DurableEntityStore`
+| Yes
+| Every target over a `DurableSnapshotStore`; in the browser, over `IndexedDbSnapshotStore`.
+|===
+
+The SQLDelight backend has no browser driver: SQLite reaches it only through a web worker and a separately published SQLite build, which is not a dependency worth taking.
+The browser has its own durable backend instead, on IndexedDB, behind the same contracts.
+`platformOfflineStores` (next section) makes this choice per platform, so the lines above are only needed to wire a store by hand.
+
+[[browser-durable-storage]]
+==== Durable Offline Storage In The Browser
+
+`kmp-store` ships four durable implementations of the store contracts that need only a `DurableSnapshotStore` (read, replace and delete a text value under a key): `DurablePendingWriteQueue`, `DurableLocalIdMap`, `DurableEntityStore` and `DurableLinkStore`.
+On the wasmJs target, `IndexedDbSnapshotStore` is the engine; the generated repository is unchanged.
+
+[source,kotlin]
+----
+val snapshots = IndexedDbSnapshotStore("my-app")        // one IndexedDB database per application
+
+val repository = TicketOfflineRepository(
+    client = client,
+    store = DurableEntityStore(snapshots, "Ticket", TicketResponse.serializer()) { it.id.orEmpty() },
+    queue = DurablePendingWriteQueue(snapshots, "Ticket"),
+    ids = DurableLocalIdMap(snapshots),
+    links = DurableLinkStore(snapshots, "Ticket"),
+)
+----
+
+The queue keeps the contract of the other queues: one change per row, rows draining in the order they were first changed, a create edited before it was sent staying a create, a create then a delete leaving nothing, the first change's base version kept, and the attempt count the sync's retry rule reads.
+Each change is written before `enqueue` returns; when the browser refuses the write (storage full, blocked, unavailable in a private window) the call throws a typed `DurableStorageException` and neither the queue nor what a screen shows changes, so nothing is displayed that a reload would lose.
+
+==== Several Tabs Over One Database
+
+The design was chosen against the alternatives, checked against current guidance (see "Sources checked" below):
+
+* *Atomic read-modify-write in one IndexedDB transaction (chosen).* Every change goes through `DurableSnapshotStore.update(key, transform)`. The IndexedDB engine opens one `readwrite` transaction, reads the stored value, runs the store's transform in the read's callback (the transaction is still active, so nothing can run in between) and puts the result. The browser serialises read-write transactions on the same object store across tabs, so the change is always applied to what is stored _now_ and two tabs can never replace each other's work. It needs no lock held across `await`s, so there is no deadlock and no lease to expire.
+* _Per-record keys_ would shrink writes, but ordering and coalescing need a cross-record read inside the same transaction anyway, and a queue is short; it would add a sequence scheme for no gain.
+* _Web Locks around read-then-write_ would serialise tabs too, but holds a lock across asynchronous work and has to be released correctly on every failure; the transaction does it with less machinery.
+
+The queue contract (ordering, coalescing, the first change's base version, attempts) is identical for every engine and is run against memory and against IndexedDB by the same contract suite, including two instances alternating and writing concurrently.
+
+Reads always go to storage, never to a per-instance cache, so a tab that was idle sees what another tab queued. Open screens follow other tabs: each committed change is announced on a `BroadcastChannel` named after the database and observers re-read.
+
+*Who drains the queue.* Exactly one tab at a time. `PendingWriteQueue.exclusiveDrain` is called by `SyncEngine.sync()` around a whole cycle; the IndexedDB engine implements it with the Web Locks API (`navigator.locks.request(name, { ifAvailable: true })`, one lock name per database and entity). A tab that finds the lock taken does not wait and does not push or pull: `sync()` returns the queue's state (`Pending` or `Synced`) and the store follows the draining tab's pull through shared storage. The browser releases the lock when the tab closes or crashes, so no tab can hold the drain forever, and the next `sync()` of any tab takes over. Without Web Locks (an insecure context: not HTTPS and not localhost) the cycle runs in the calling tab, which is the single-tab behaviour; the data itself stays safe because changes are atomic.
+
+==== Storage Failures, Quota And Eviction
+
+Every failure of the storage itself is a `DurableStorageException` with a `failure` the screen can act on:
+
+[cols="1,3"]
+|===
+|`QUOTA_EXCEEDED` |The write was refused for lack of space. Nothing was written, the view is unchanged; free data (for example discard stuck changes) or request persistence, then retry.
+|`UNAVAILABLE` |Blocked storage, a private window of an older browser, no IndexedDB, or the database could not be opened. Every call fails the same way; nothing pretends to save.
+|`ABORTED` |The browser aborted the transaction before it committed. Nothing was written.
+|`FAILED` |Any other storage failure.
+|===
+
+A call returns only when the transaction fired `complete`, never on a request's `success`: only the commit means the data is on disk, and a transaction can still abort after a request succeeded (that is how quota failures arrive). `SyncEngine.sync()` reports such a failure as `SyncState.Failed`; `enqueue` and the other writes throw it to the caller.
+
+Eviction cannot be prevented, only made visible and unlikely. Browsers evict a whole origin at once (IndexedDB, caches and the rest together), so the queue, the identity map and the rows disappear together and never become inconsistent with each other. Call `requestPersistence()` once (it returns whether the browser granted persistent storage; Firefox asks the user, Chrome and Safari decide from engagement) and show a warning while `storageStatus().persistent` is `false` and changes are queued. `storageStatus()` also reports the usage and quota estimates. Safari additionally deletes script-written data of a site the user did not interact with for seven days; persistence is the mitigation there as well.
+
+A connection another tab asks to close (`versionchange`) or the browser closes is dropped and reopened on the next call.
+
+Things to know:
+
+* Each store keeps one snapshot (per entity) that is rewritten whole inside one transaction on every change. That suits a queue and a list of rows a person scrolls; it is not a query engine.
+* A queued change of a kind only a newer build knows is kept in storage and left out of the queue's view, so a downgrade neither fails nor destroys it.
+* The same classes run on every target over `InMemorySnapshotStore`, which is what tests use (it also announces changes and elects one drainer, like tabs sharing a database); only the engine is browser-specific, and no JavaScript type appears in common code.
+* `IndexedDbSnapshotStore.close()` releases the connection and channel of an instance; a later call opens them again.
+
+==== How This Is Proven
+
+Tests run on the real engine in headless Chrome (the Kotlin Gradle plugin's default `useKarma` setup for a wasmJs `browser()` target, started with `CHROME_BIN`):
+
+* the contract suite on memory and on IndexedDB, including alternating and concurrent writers, coalescing across tabs, observers following another tab and a single drainer;
+* data written in a second same-origin browsing context (an iframe with its own IndexedDB factory) survives that context being removed, and three contexts writing the same entity at once lose nothing;
+* the await is proven by a negative test: with a factory whose transactions abort after the request succeeded, a write must throw and leave nothing behind (a store that settled on `success` would report it done), and a write issued behind a deliberately busy transaction must take at least the time the transaction is held;
+* quota, aborted and unavailable storage through a fake factory, and `requestPersistence()`/`storageStatus()` through a fake `StorageManager` and on the real browser;
+* a generated repository wired to the durable stores, over memory and over IndexedDB, reopened with a fresh connection.
+
+The wasm test report shows `0.0 s` per test because Kotlin/Wasm's test runner times only the synchronous part of a test body; the elapsed-time assertion above shows the tests really wait.
+
+==== Sources Checked (October 2026)
+
+* MDN, _Storage quotas and eviction criteria_ (fetched 2026-10-22): best-effort versus persistent storage, per-browser quotas, whole-origin LRU eviction, Safari's seven-day rule, `QuotaExceededError` to be caught on writes.
+* MDN, _Web Locks API_ (fetched 2026-10-22): `ifAvailable`, secure-context requirement, widely available since March 2022.
+* WebKit, _Updates to Storage Policy_; MDN IndexedDB and BroadcastChannel references: transaction `complete` as the durability point, no change event for other tabs, so a channel is the practice.
+* Current offline-first libraries (for example TanStack offline-transactions, RxDB) converge on the same shape: a durable outbox written before dispatch, a Web Locks leader for background work and a BroadcastChannel for cross-tab notification (web search 2026-10-22).
+* Kotlin documentation, _Interoperability with JavaScript_ (Kotlin/Wasm): function types in external declarations convert to JavaScript function references; used for the transform callback. The repository pins Kotlin 2.4.20.
+
+NOTE: The durable queue is the half that makes offline writing trustworthy — an in-memory queue loses an edit if the application is killed before it syncs.
+
+[[platform-offline-stores]]
+=== Letting The Platform Choose: `platformOfflineStores`
+
+Picking the engine per platform is the same few lines in every application, so the framework does it:
+
+[source,kotlin]
+----
+val stores = platformOfflineStores("my-app")                               // desktop, iOS, browser
+val stores = platformOfflineStores("my-app", StoreHost.android(context))   // Android
+----
+
+The result is an `OfflineStoreFactory`, the contract the generated bundle (next section) opens its repositories over.
+
+[cols="1,3"]
+|===
+| Platform | Where the data lives
+
+| Android
+| SQLite in the app's private database directory, `my-app-offline.db`.
+
+| iOS
+| SQLite through the native driver, in the app's database directory, `my-app-offline.db`.
+
+| JVM desktop
+| SQLite in the user's data directory, `offline.db` inside `my-app/`: `$XDG_DATA_HOME` (default `~/.local/share`) on Linux, `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS. The directory is created readable by its user only, where the file system has owner permissions, because it holds a person's rows and unsent edits.
+| Browser
+| IndexedDB, a database named `my-app-offline.db`, shared by every tab of the site and kept across reloads.
+
+| Linux native
+| Memory only: no durable store is wired for that target, so nothing survives the process.
+|===
+
+The application name becomes a file or database name, so it is validated rather than cleaned: letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 64 characters.
+A name with a separator or `..` could place the database outside the application's own directory, and is refused with an `IllegalArgumentException`.
+
+Android needs the `Context` its storage lives behind, which no other target has, so it travels in a `StoreHost` made by `StoreHost.android(context)` (the application context is kept, never an activity).
+Shared code takes the factory as a parameter and each platform's entry point makes it, which is also what lets a test pass `InMemoryOfflineStoreFactory`.
+
+The dependency comes with `ultimaNexusJvm.multiplatform.durableStore = true` (see the multiplatform plugins page of the xref:ultima-nexus-jvm-gradle-plugins::index.adoc[Gradle Plugins] documentation).
+
+[[offline-data]]
+=== One Bundle For Every Offline Repository: `OfflineData`
+
+Each entity gets its own offline repository, but the repositories of a module belong together: a queued write names rows of other entities, so they share one local-identity map, and a screen's sign-out has to clear all of them.
+The processor therefore writes one `OfflineData` per module, beside the repositories, listing every entity that has one:
+
+[source,kotlin]
+----
+val data = OfflineData.open(transport, platformOfflineStores("my-app"))
+
+data.ticket.save(request)    // each repository is a property named after its entity
+data.syncAll()               // SyncState: send and pull every repository
+data.dismissConflicts()      // keep the server's row for every refused change
+data.forgetLocalData()       // rows, queued writes and identities of every repository
+----
+
+`open` builds each repository with its store, queue and link store from the factory, and the same identity map for all.
+`progressive = true` stores a pull page by page, so a long list paints with its first page.
+A new offline entity appears in `syncAll`, `dismissConflicts` and `forgetLocalData` on the next build, with nothing to remember.
+
+[[offline-data-options]]
+==== Settings Of One Repository
+
+`open` cannot know that one entity's server answers for many rows at once, or that another needs a lower retry ceiling, so each repository has an options class of its own, generated beside the bundle and named after the entity (`TicketOfflineOptions`), and `open` takes it as the parameter `ticketOptions`.
+Every setting defaults to what the repository does without it, so an entity you do not mention is built as before and the bundle stays the only place the repositories are wired.
+
+[source,kotlin]
+----
+val data = OfflineData.open(
+    transport,
+    platformOfflineStores("my-app"),
+    tagOptions = TagOfflineOptions(
+        linkPull = { relation, owners -> tagLinks.pull(relation, owners) },   // one request for all rows
+        maxAttempts = 5,
+    ),
+)
+----
+
+[cols="1,3"]
+|===
+|Setting |Present when
+
+|`versionOf`
+|the repository keeps rows (not queue-only): reads the version a change to a stored row is based on
+
+|`maxAttempts`
+|always: how many times a refused change is sent before it counts as abandoned
+
+|`linkPull`
+|the entity has a relationship the client links: reads the links of many rows in one call instead of one request per row (see Reading Links Offline)
+
+|`batchSize`
+|the client has a bulk save: how many queued creates one request carries at most
+|===
+
+A setting the repository does not have is not offered, so a queue-only entity cannot be given a `linkPull` that nothing would call.
+The options are plain classes with default arguments, not data classes: the Kotlin library guidelines advise against data classes in a public API because their generated `copy` and `componentN` members freeze the shape.
+
+*Checked (October 2026):* the Kotlin API guidelines on backward compatibility (kotlinlang.org) still advise against data classes in public API and say nothing against a plain class with default arguments for configuration.
+
+`syncAll` merges the outcomes with a lost conflict ranking over a failure, over work still waiting, and adds the waiting counts, so one badge reports everything not yet sent.
+It sends referenced rows first without needing to know which reference which: a write that names a create still waiting is postponed, not failed, so another pass runs while a pass still leaves less waiting than the one before, at most once per repository.
+A write the server keeps refusing therefore costs one extra pass.
+
+The bundle is written to the compose package the entities share (their common package, plus `.frontend.compose`) on every build, and is never edited.
+Two offline entities with the same simple name in different packages would need the same property, so that is a compile error naming the entity, not a bundle that fails in the Kotlin compiler.
+
+*Checked (October 2026):* the Kotlin Multiplatform documentation still marks `expect`/`actual` classes Beta and recommends interfaces with a factory function in their place, which is why `OfflineStoreFactory` is an interface and only `platformOfflineStores` is an `expect` function; SQLDelight 2.4.0 publishes its runtime for `wasmJs` (so the module compiles there), while the browser's durable store stays the IndexedDB-backed one, which needs no web worker or separately published SQLite build.
+
+=== Forgetting Local Data
+
+A local store outlives the session that filled it, so signing out has to empty it:
+
+[source,kotlin]
+----
+suspend fun signOut() {
+    repository.forgetLocalData()
+    // then clear credentials and navigate away
+}
+----
+
+This drops the stored rows *and* the queued changes together.
+Either alone leaves the device holding someone's data — dropping only the rows still leaks their unsent edits, and dropping only the queue would push those edits under whoever signs in next.
+
+== Load Outcomes
+
+A screen's data is in one of three states, modelled as a sealed hierarchy in `LoadState`: `Idle`, `Loading`, or `Failed` carrying the message.
+It is sealed so an exhaustive `when` cannot silently forget the failure branch — the branch a hand-written screen is most likely to drop.
+
+A failed call surfaces as `LoadState.Failed`, not as a thrown exception, so a screen never has to wrap its own error handling around the state holder.
+
+== File Attachments
+
+An entity carrying `@StoreFile` gains an attachment section on its generated detail screen, and its
+state holder gains three intents: `loadFiles`, `attachFile` and `removeFile`.
+
+The screen renders each attachment's filename and content type, and offers one action per row chosen
+from the *content type* — "Play" for audio and video, "View" for an image, "Download" for anything
+else. The stored content type is used rather than the filename's extension because the extension is
+whatever the uploader's filesystem happened to call the file, while the content type is what the
+server recorded and what a decoder actually needs.
+
+=== Picking A File Is The Application's Job
+
+Opening a file chooser is the one part the framework does not do for you. The detail screen takes a
+`FilePicker`, and says so plainly when none is supplied:
+
+[source,kotlin]
+----
+DefaultTrackDetailScreen(
+    state = trackState,
+    id = trackId,
+    picker = FilePicker { contentTypes -> chooseFile(contentTypes) },
+    onOpenFile = { file -> openInPlayer(file) },
+)
+----
+
+`FilePicker` is a plain interface rather than an `expect` declaration on purpose. An `expect` obliges
+*every* target the module compiles to to supply an `actual`, and the target set is chosen by your
+build — so a missing `actual` would fail the build of a target that merely has no picker, rather
+than leaving that target without the feature. A browser, a phone and a desktop pick files through
+APIs that share no supertype, so supplying an implementation per platform keeps the choice with you,
+including the choice to use a multiplatform picker library.
+
+A platform that supplies no picker gets a sentence saying so where the Add button would be, not a
+missing control. Hiding it left the section heading and any "file required" state on screen with
+nothing able to satisfy them, and a control that is not rendered tells a screen reader nothing at
+all. The sentence is translatable like every other generated word — `ultima-nexus.ui.attachments.unsupported`.
+
+`pick` returns a `KmpFileUpload`, which goes straight to the generated client: the upload opens its
+content when the request is sent, so a large attachment is never whole in memory. A browser picker returns
+uploads built with `KmpFileUpload.lazy`, so choosing files reads none of them and each is read when its own
+upload is sent. Returning `null`
+covers every non-choice alike — dismissed, cancelled, nothing selected — and leaves the form as it
+was.
+
+`pickMany` chooses several files in one dialog, for a screen that adds several records at once — a
+batch of tracks, a folder of photos. Every platform's chooser can select several files (a browser's
+`multiple` input, Android's `OpenMultipleDocuments`, a desktop dialog's multi-select), so an
+implementation should override it; one that does not falls back to a single `pick`, so a batch screen
+offers one file rather than nothing. It returns the chosen files in the order the chooser reported
+them, and an empty list when nothing was chosen.
+
+Opening an attachment is likewise a callback, `onOpenFile`. The framework cannot know whether "open"
+means an in-app player, a preview pane, or the platform's own viewer, so it does not decide.
+
+=== Platform Pickers
+
+The framework ships a `FilePicker` for each platform, so an application writes none:
+
+[cols="1,2,3"]
+|===
+| Platform | Class | Chooser
+
+| Android | `AndroidFilePicker.registerIn(activity)` | The system photo picker (`PickVisualMedia`) when every requested type is an image or a video, the document chooser (`OpenDocument`) otherwise. No storage permission.
+| JVM desktop | `DesktopFilePicker()` | AWT's native `FileDialog`, shown on the event dispatch thread and disposed when the caller is cancelled. A different dialog (a multiplatform picker library, say) is a `DesktopFileChooser` handed to the constructor; the limits, types and streaming stay.
+| Browser (wasmJs) | `BrowserFilePicker()` | A hidden `<input type="file">`, created for each pick and removed afterwards. Call it from the click that asked for a file.
+|===
+
+[source,kotlin]
+----
+class MainActivity : ComponentActivity() {
+    private val picker = AndroidFilePicker.registerIn(this)   // before the Activity starts
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { App(picker = picker) }
+    }
+}
+----
+
+Registration happens while the Activity is created, never from a composable: `registerForActivityResult` throws once the Activity has started.
+
+Each takes `FilePickerLimits(maxBytes, maxFiles, enforceTypes)`.
+A file over the size limit, of a type that was not asked for, or one of too many is refused with a `FilePickerException`, carrying a `reason` (`TOO_LARGE`, `TYPE_NOT_ALLOWED`, `TOO_MANY_FILES`, `UNREADABLE`, `UNAVAILABLE`).
+It is a `KmpClientException`, so the generated attachment section, which already catches that type around an upload, shows the refusal as it shows one from the server; an application that wants its own wording switches on `reason`.
+Dismissing the chooser is still `null`, not an exception.
+The limits are a convenience and protect the device; the server still checks every upload.
+
+Nothing is read when a file is chosen.
+On Android and the desktop the upload opens the file when it is sent and the transport reads it in chunks, so a long recording is never whole in memory; a file whose reported size was missing or wrong is stopped the moment it passes `maxBytes`, and one that cannot be opened is `UNREADABLE`, not an empty upload.
+A browser can read a file only asynchronously, in slices, while the transport reads its source synchronously, so `BrowserFilePicker` reads the one file being sent into memory in full, a slice at a time, when its upload starts (it is `KmpFileUpload.lazy`, so a batch holds one at a time).
+Its default `maxBytes` is therefore 256 MiB, against 2 GiB elsewhere, and a larger file is refused when it is chosen rather than exhausting the tab; send larger files by a direct upload to storage.
+
+The name the platform reports is reduced to a bare file name (no directory, no control character, at most 255 characters) before it is sent, and a missing or generic media type is settled from the extension.
+
+CAUTION: A photo-picker URI is readable until the app stops, not for ever. A file to be uploaded long after it was chosen should be copied into the app's own storage first.
+
+Current practice checked 2026-10-31: Android's photo-picker guide (updated 2026-10-28) recommends `PickVisualMedia` for images and videos, with no permission and an automatic fallback to the document chooser, and grants the URI until the app stops. The framework provides its own `FilePicker` implementations, so an application needs no third-party picker library; the desktop chooser is a seam for one that prefers a library's dialog.
+
+=== Attachment State Is Reported Separately
+
+`FileState` is reported alongside `LoadState`, not folded into it. The two genuinely differ: the
+record is on screen and readable while one of its attachments is still uploading, so combining them
+would blank the detail screen to show a spinner for an upload happening beside it.
+
+`FileState` has three cases — `Idle`, `Busy`, and `Failed` carrying a classified failure. Upload
+progress is deliberately absent: a determinate bar needs a byte count the transport does not report,
+and a bar that jumps straight from nothing to complete is worse than an honest spinner.
+
+Two details of the generated behaviour are worth knowing because a hand-written replacement should
+keep them. The picker runs *before* `Busy` is reported, so a dismissed chooser leaves the screen
+exactly as it was rather than flashing a spinner for an upload that never started. And both writes
+re-read the listing afterwards rather than assuming the write landed, so what the screen shows is
+what the server holds.
+
+=== Accepted Types Come From The Annotation
+
+`@StoreFile(contentTypes = ...)` is emitted as an `ACCEPTED_CONTENT_TYPES` constant on the state
+holder and handed to the picker, so a chooser offers only what the server will accept. An entity
+that accepts any type yields an empty list, which reads as "offer everything". It is a chooser
+filter for convenience, never the enforcement — the server checks the upload itself.
+
+=== Attachments Always Travel Through The Client
+
+On an offline entity the rows come from the local store, but attachments do not: the store holds
+rows, not bytes, so there is nothing to queue a file into and an upload that appeared to succeed
+offline would be a lie. An offline state holder that stores files therefore takes the generated
+client alongside its repository.
+
+[[a-records-picture]]
+== A Record's Picture
+
+When an attachment declares `image = @ImageRenditions(...)` (see
+xref:processors:file-storage.adoc#image-renditions[Image renditions]), the renditions become the
+record's picture on the generated screens. The first such rendition set is the picture; the attachment it
+is derived from is where a new one is sent.
+
+* Every list row leads with a thumbnail: a `ListItem`'s leading content in the table layout, the top of
+  the card in the card layout. Its content description is the value the row is known by — its first
+  column.
+* The detail screen shows the picture larger, above the attachments, with a *Choose image* control for a
+  viewer allowed to write the record.
+* The derived rendition set itself gets no upload control anywhere: the server writes it, and its
+  generated endpoint takes no upload.
+
+[source,kotlin]
+----
+// generated on the state holder
+public val images: RenditionImages = RenditionImages(IMAGE_VARIANTS) { id, variant ->
+    client.downloadCoverRenditionVariant(id, variant) { stream -> stream.readAllBytes() }
+}
+
+public fun attachImage(id: String, upload: KmpFileUpload) // sends to client.uploadCoverFile
+
+public companion object {
+    public val IMAGE_VARIANTS: List<RenditionVariant> = listOf(RenditionVariant(144, "144.webp"), ...)
+    public val IMAGE_CONTENT_TYPES: List<String> = listOf("image/png", "image/jpeg", ...)
+    public val IMAGE_ASPECT: CropAspect? = CropAspect(1, 1)
+}
+----
+
+=== Renditions Are Read Through The Client
+
+`RenditionImages` asks for one rendition per drawn picture through the generated
+`download<Name>Variant` read, so every request carries the same credential as the other calls and is
+re-authenticated the same way. It fetches the smallest rendition at least as large as the picture is
+drawn in device pixels — a 48 dp row thumbnail on a 3× screen reads the 144-pixel one, never the largest.
+The variant names are the declaration's, emitted as `IMAGE_VARIANTS`, so a screen never asks for a size the
+server does not store.
+
+What it fetched is cached in memory, bounded by the pixels held (32 MB) rather than by a count, and
+refetched after ten minutes so a picture replaced on another device shows up. A record without a picture
+answers `404`, which is remembered for thirty seconds so a list of records without pictures is not asked
+again on every scroll. After `attachImage` the record's held renditions are forgotten and `revision`
+advances, so every drawn picture of it loads the new one.
+
+=== Framing Before Sending
+
+Choosing a picture uses the detail screen's `FilePicker`, filtered to the source attachment's content
+types. When the rendition set declares an `aspect`, the picked image is decoded on the device and shown
+in `ImageCropper`, on Android, iOS, the desktop and the browser alike:
+
+* a **frame** over the picture, moved by dragging inside it and resized by its edges and corners. It keeps
+  the declared shape, so what is framed is what every rendition shows, and it can never leave the picture,
+  so what is stored never has an empty strip;
+* **zoom** by a pinch or a double tap (a double click with a mouse), and a two-finger drag to move the
+  zoomed picture;
+* **rotation** by quarter turns, from two buttons, and a **Straighten** slider turning the picture by up
+  to 45 degrees either way to level a tilted horizon — the picture is enlarged just enough to keep the
+  frame covered;
+* **Reset**, putting the frame, the zoom and the rotation back where the crop opened.
+
+Nothing needs a gesture. The frame takes keyboard focus: the arrow keys move it, Shift with an arrow moves
+that edge outward and Alt with an arrow moves it inward. A screen reader names the frame, reads its
+position as percentages of the picture, and offers every move and resize as an action; turning and
+straightening are buttons and a slider. Every word comes from `UiText` (the `ultima-nexus.ui.crop.*`,
+`ultima-nexus.ui.rotate.*` and `ultima-nexus.ui.straighten` keys), so it is translated with the rest of the
+screen.
+
+Only the confirmed crop is sent, as a lossless PNG at most 1024 pixels on its longer side — the server
+re-encodes every rendition from it, and a twelve-megapixel photo is never uploaded to keep a thumbnail's
+worth of it.
+
+`ImageCropper` is public, for a screen of your own. Its `aspect` is the shape the frame opens with —
+`null` opens a free frame — and `aspectChoices` offers more shapes to switch between as chips, `null`
+among them being *Free*. `CropAspect.PRESETS` holds the common ones (`1:1`, `4:3`, `3:4`, `16:9`, `9:16`):
+
+[source,kotlin]
+----
+ImageCropper(
+    image = picked,                          // decoded through LocalImageCodec
+    aspect = null,                           // open free
+    aspectChoices = CropAspect.PRESETS,      // and offer the common shapes
+    onConfirm = { crop -> upload(codec.encodePng(crop)) },
+    onCancel = { cropping = false },
+    maxOutputSide = 2048,                    // default MAX_CROP_SIDE, 1024
+)
+----
+
+The generated screens pass the declared shape and no choices, so the shape the server renders cannot be
+changed on the device.
+
+The cropper is built on the open-source https://github.com/skydoves/crayfish[Crayfish] library
+(Apache 2.0). It stays an implementation detail: `ImageCropper` speaks only the framework's own types.
+
+An image the device cannot decode — an iPhone's HEIC on a desktop, for instance — cannot be framed; the
+control says so and sends it as picked, and the server keeps its centre. A rendition set keeping each
+image's own shape (no `aspect`) has nothing to frame, so the picked image is sent as picked. A file that is
+none of the accepted types is refused on the spot; a desktop that declares a `.heic` or `.webp` file
+`application/octet-stream` has it recognised by its name instead.
+
+=== Decoding Is The Application's Choice: `ImageCodec`
+
+Compose has a common image type but no common way to decode or encode one, so decoding is a seam:
+`ImageCodec`, with `decode(bytes, maxSide)` and `encodePng(image)`. It is an interface rather than an
+`expect` declaration for the reason `FilePicker` is one — the target set is chosen by your build. The
+runtime ships two implementations:
+
+[cols="1m,3",options="header"]
+|===
+| Codec | Where
+
+| SkiaImageCodec
+| The desktop, iOS and the browser — every target drawing with Skia. Decodes JPEG, PNG, WebP, GIF and BMP.
+
+| AndroidImageCodec
+| Android. `ImageDecoder` from Android 9 (orientation tags applied, HEIC read, decoded at a reduced size),
+  `BitmapFactory` before it.
+|===
+
+Provide one around your content, once:
+
+[source,kotlin]
+----
+CompositionLocalProvider(LocalImageCodec provides SkiaImageCodec) {
+    AppTheme { TrackNavHost() }
+}
+----
+
+An application providing none still runs: the pictures stay placeholders, the detail screen says
+*Images cannot be shown here*, and a chosen image is sent as picked.
+
+== Editing The Ordered Children Of A Record
+
+A record that owns an ordered list -- the items of a checklist, the steps of a reminder -- can edit it on its own form. Declare `RelationshipFeature.CHILDREN_EDITOR` on the parent's `@OneToMany` collection, with the `orderBy` naming the child's position and `FIND` beside it, and the form of a stored record shows the children as cards of text fields: *Add* appends an empty one, each card has *Move up*, *Move down* and *Remove*, and one *Save* stores the whole list.
+
+Nothing reaches the server before *Save*. The working list is a `ChildrenEditorModel` in the generated state (`<collection>Editor`), changed on the device by `add<Collection>Row`, `move<Collection>Row`, `remove<Collection>Row` and `edit<Collection>Cell`; `save<Collection>Editor(id)` sends it through the generated client's `replace<Collection>Editor` and replaces the list with what the server answers, so the order on screen is the order stored. A failed save keeps the rows as typed and reports the failure in the reader's language, so *Save* can be pressed again.
+
+The server decides who may do this, not the app. The client calls endpoints that load the parent through its own generated service on every read and every replace: a record the signed-in person may not read answers not found, one they may read but not change refuses the replace, and a list naming a child the record does not have is refused whole. The child's own rules apply as well -- its read and write roles, and its `@PreAuth(save = ...)` expression, once for the list where it reads the caller and for every row where it reads the child -- so a person allowed to change the record but not its children is refused (`403`), and a refused list stores nothing; the client reports the refusal like any failed save. See xref:processors:frontend.adoc#editing-ordered-children[Editing the ordered children in place] for the endpoints and the rules.
+
+The section is `ChildrenEditorSection`, which draws a model and reports what the person did, so an application that replaces the generated form can mount it with its own state holder and keep the behaviour.
+
+== Signing In Through A Provider
+
+Federated sign-in — Google, GitHub, any OIDC provider — is a **redirect flow**, and a redirect flow is
+not a screen. The person leaves the application, authenticates somewhere the application cannot see,
+and comes back through a URL. Nothing about that fits a Composable, so the framework offers a
+suspending seam — implemented for a server in broker mode by `BrokerFederatedSignIn` (see
+<<_signing_in_from_an_installed_app>>), and open to any other implementation:
+
+[source,kotlin]
+----
+val signIn = FederatedSignIn { provider ->
+    when (customTabs.authenticate(authorizeUrl(provider))) {
+        is Completed -> FederatedSignInResult.Succeeded
+        is Dismissed -> FederatedSignInResult.Cancelled
+        is Failed -> FederatedSignInResult.Failed(FederatedFailureKind.BROWSER, "custom tab unavailable")
+    }
+}
+----
+
+The four platforms reach a browser through APIs that share no supertype, which is why this is an
+interface rather than an `expect` declaration — the same reasoning as `FilePicker`. An AppAuth-style
+library is a perfectly good implementation, and the framework does not preclude one.
+
+Three details the seam's shape is deliberate about:
+
+* **The provider is named by its registration id** — `google`, `github` — never by a URL. A client
+  holding an authorization endpoint can be pointed at a different one; a registration id is resolved
+  by the server.
+* **Cancellation is not failure.** A screen that reports "sign-in failed" to somebody who deliberately
+  closed the tab is telling them something untrue, so the two outcomes are separate cases.
+* **Success carries nothing.** Whether the session is a cookie the transport now holds or a token it
+  stored is the implementation's business; a screen reading credentials off the result is one that
+  breaks when the deployment changes.
+* **A failure carries a kind, not a message.** `Failed` holds a `FederatedFailureKind` — `OFFLINE`,
+  `REFUSED`, `TAKEN`, `BROWSER`, `FOREIGN_REDIRECT`, `UNKNOWN` — that a screen maps to its own
+  translated words with an exhaustive `when`, plus an optional `detail` for a log. Free text cannot be
+  translated by whoever renders it.
+
+A refusal from the server's account link arrives as `Failed(REFUSED)`, indistinguishable from any
+other refusal — deliberately, since telling them apart would tell a caller whether an account exists. See
+the security guide's federated sign-in section for the linking rules on the server side, including the
+account-takeover case to close before matching on an email address.
+
+=== Connecting A Provider To The Signed-In Account
+
+`FederatedConnection` is the peer seam for a person who already has an account and wants to sign in
+with a provider next time. It takes the signed-in session's access token, so the person proves which
+account to attach to by being signed in to it — nothing has to be matched on an email address, which
+is why connecting is the safe way to link a provider to an existing account:
+
+[source,kotlin]
+----
+val connection = FederatedConnection { provider, accessToken ->
+    authClient.connect(provider, accessToken)
+}
+
+when (val result = connection.connect("github", session.accessToken)) {
+    is FederatedSignInResult.Succeeded -> showConnected()
+    is FederatedSignInResult.Cancelled -> Unit
+    is FederatedSignInResult.Failed -> showFailure(result.kind) // TAKEN: already opens another account
+}
+----
+
+It is a separate interface rather than a second method on `FederatedSignIn` because a deployment may
+offer sign-in through a provider without offering to connect one, and an implementation forced to
+answer "not supported" hides a missing capability from the type system.
+
+NOTE: No generated login screen offers a provider button yet. The seam is what a hand-written one
+calls; wiring it into the generated screens is not built.
+
+=== Signing In From An Installed App
+
+Against a server in xref:processors:federated-broker.adoc[broker mode], `BrokerFederatedSignIn` is the
+whole client side. One attempt makes a fresh PKCE verifier and `state`, opens the server's start
+address through the platform's `AuthorizationBrowser`, checks the `state` of the redirect it comes back
+with — a redirect carrying another is refused as `FOREIGN_REDIRECT` before its code is read — and
+redeems the code with the verifier. The credential it receives is handed to a `FederatedTokenAdoption`;
+`FederatedTokenAdoption.storingIn(tokens)` writes it to a `KmpTokenStore`, the store
+`StoredTokenCredentials` reads, so every generated client is signed in from its next call:
+
+[source,kotlin]
+----
+val tokens = AndroidKeystoreTokenStore(context)                  // or any KmpTokenStore
+val http = kmpHttpClient(engine, credentials = StoredTokenCredentials(tokens) { null })
+val browser = AuthTabAuthorizationBrowser("https://notes.example.com/callback")
+
+val signIn = BrokerFederatedSignIn(
+    httpClient = HttpClient(engine),
+    serverUrl = "https://notes.example.com",
+    clientId = "mobile",
+    browser = browser,
+    adoption = FederatedTokenAdoption.storingIn(tokens),
+)
+
+when (val result = signIn.authenticate("google")) {
+    is FederatedSignInResult.Succeeded -> showNotes()     // the generated clients now send the token
+    is FederatedSignInResult.Cancelled -> Unit
+    is FederatedSignInResult.Failed -> showFailure(result.kind)
+}
+----
+
+What the adoption returns is the sign-in's outcome. An application that owns its session — persisting
+the refresh token itself, renewing it early — adopts the credential in its own lambda and answers
+`FederatedSignInResult.Failed` when it cannot keep it, so the screen reports a failed sign-in instead of
+moving into an app with no session:
+
+[source,kotlin]
+----
+val signIn = BrokerFederatedSignIn(httpClient, serverUrl, "desktop", browser, adoption = { token ->
+    val refresh = token.refreshToken
+    if (refresh == null || !session.open(token.accessToken, refresh)) {
+        FederatedSignInResult.Failed(FederatedFailureKind.UNKNOWN, "the session could not be kept")
+    } else {
+        FederatedSignInResult.Succeeded
+    }
+})
+----
+
+`BrokerFederatedSignIn` also implements `FederatedConnection`: `connect(provider, accessToken)` starts
+with `intent=connect` and redeems the code with the signed-in session's token.
+
+`providers()` asks which providers the server offers, so a signed-out screen knows which buttons to draw:
+it calls `GET /oauth2/broker/providers`, sends no credential and returns the registration ids in the
+server's configuration order (an empty list when it offers none). Pass each id to `authenticate`:
+
+[source,kotlin]
+----
+val buttons: List<String> = signIn.providers() // ["google", "github"]
+----
+
+An unreachable server raises a `KmpClientException` whose failure kind is `OFFLINE`; a rate-limited
+route `THROTTLED`; any other refusal or an answer that is not a provider list `SERVER_ERROR` or
+`UNKNOWN`, with the HTTP status on the exception.
+
+`ProofKey` — the verifier, the `state` and the `S256` challenge — is public, for an application driving
+the flow itself. Its randomness comes from the platform's cryptographically secure generator on every
+target.
+
+==== The browser, per platform
+
+The framework ships an `AuthorizationBrowser` for each platform it builds for; the application
+constructs the one for its target and passes it in.
+
+[cols="1,2,3"]
+|===
+| Platform | Class | What it opens, and how the redirect comes back
+
+| Android
+| `AuthTabAuthorizationBrowser(redirectUri)`
+| An Auth Tab (AndroidX Browser 1.9): the person's own browser, returning the redirect as an activity
+result. Where the browser has no Auth Tab it falls back to a Custom Tab, whose redirect arrives as an
+intent: declare an intent filter for the redirect on an Activity and hand the URI to `onRedirect`. Call
+`attach(activity)` in every Activity's `onCreate`. Prefer a claimed `https` redirect (an App Link);
+a reverse-domain scheme works too.
+
+| iOS
+| `WebAuthenticationSessionBrowser(callbackScheme, redirectUri)`
+| `ASWebAuthenticationSession`, sharing Safari's session and returning the redirect straight to the
+call — no URL-scheme handler to register. Uses a reverse-domain private-use scheme.
+
+| Desktop (JVM)
+| `LoopbackAuthorizationBrowser()`
+| The system browser, and a listener on `127.0.0.1` on a port the operating system picks for the
+attempt; register the client as `http://127.0.0.1/callback` without a port. The tab shows a short
+"you can close this tab" page, in words the app supplies.
+
+| Web (Wasm)
+| `PopupAuthorizationBrowser()`
+| A popup, and a callback page served beside the application that posts its address on a
+`BroadcastChannel` — providers' `Cross-Origin-Opener-Policy` severs `window.opener`. The page is five
+lines, shown in the class documentation; register `<origin>/oauth2-callback.html`.
+|===
+
+What is deliberately not offered, and why:
+
+* **iOS claimed `https` callbacks.** `ASWebAuthenticationSession` accepts an `https` callback from
+  iOS 17.4 through a different initializer, whose Kotlin/Native binding cannot be exercised on the
+  machines this framework is built on, which compile iOS but cannot run it. Use a reverse-domain scheme
+  on iOS, or supply an `AuthorizationBrowser` of your own.
+* **A full-page redirect on the web.** Redirecting the whole page unloads the application, so the
+  verifier would have to be written to storage a script can read to survive the round trip. The popup
+  keeps it in memory.
+* **Other Kotlin/Native targets.** The frontend module does not build for them — Compose has no such
+  target — so no browser helper exists there.
+
+== Lifecycle
+
+The state holder is a plain class over a `StateFlow`, not a platform `ViewModel`.
+Lifecycle ownership differs between targets, and the shared source set has to compile for all of them, so the holder takes the coroutine scope it should run in:
+
+[source,kotlin]
+----
+val state = TicketScreenState(client, viewModelScope)
+----
+
+Wrap it in whatever your platform expects — an Android `ViewModel`, an iOS observable object, or a desktop-owned scope.
+
+== Platform Entry Points
+
+The screens, the state holder and the navigation graph are shared.
+What differs per platform is only the shell that hosts them and the HTTP engine the client runs on, so an entry point is short.
+
+On Android, an activity supplies the window, the lifecycle scope and the OkHttp engine:
+
+[source,kotlin]
+----
+class MainActivity : ComponentActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val transport = KtorClientTransport(
+            httpClient = HttpClient(OkHttp),
+            baseUrls = apiBaseUrls("http://10.0.2.2:8080/api"),
+        )
+
+        val stores = platformOfflineStores("my-app", StoreHost.android(applicationContext))
+
+        setContent {
+            TicketApp(transport = transport, scope = lifecycleScope, stores = stores)
+        }
+    }
+}
+----
+
+TIP: An emulator reaches the host machine on `10.0.2.2`; `localhost` addresses the emulated device itself.
+The base URL carries the API prefix, because the generated client's paths are relative to it.
+Each generated client names its own logical service and the transport is strict, so the entry point registers a base URL for every one of them; the example's `apiBaseUrls(baseUrl)` maps each client's `SERVICE` to the one backend.
+A service without a base URL fails its request with `Unregistered service`, which the offline bundle reports as a failed sync.
+
+On iOS the same screens are returned as a plain `UIViewController`, which SwiftUI or UIKit embeds like any other:
+
+[source,kotlin]
+----
+fun TicketViewController(
+    scope: CoroutineScope,
+    baseUrl: String = "http://localhost:8080/api",
+): UIViewController {
+
+    val transport = KtorClientTransport(
+        httpClient = HttpClient(Darwin),
+        baseUrls = apiBaseUrls(baseUrl),
+    )
+
+    val stores = platformOfflineStores("my-app")
+
+    return ComposeUIViewController {
+        TicketApp(transport = transport, scope = scope, stores = stores)
+    }
+}
+----
+
+The scope is a parameter rather than created inside, because its lifetime belongs to whoever presents the controller: cancelling it stops the background sync, and only the caller knows when the screen is really gone rather than merely covered.
+
+Each platform declares its own engine — `ktor-client-okhttp` on Android, `ktor-client-darwin` on iOS — because the transport names only the contract, never an engine.
+
+== Supported Targets
+
+The default target set covers the platforms a shared frontend is normally written for — Android, iOS, the JVM and the browser:
+
+[source,properties]
+----
+ultimaNexusJvm.multiplatform.targets = jvm,android,iosArm64,iosSimulatorArm64,wasmJs
+----
+
+Android needs the Android SDK on the build machine, and the `ios*` targets need Xcode to link and run.
+A machine without one of those narrows the list rather than relying on the default.
+
+The Android target is declared for you, including its library plugin, so a consuming module adds nothing beyond the property.
+Three settings configure it, each with a default that suits most modules:
+
+[cols="2,3,1"]
+|===
+| Property | Meaning | Default
+
+| `ultimaNexusJvm.multiplatform.android.namespace`
+| The package the generated manifest and resources belong to.
+| The module's group and name
+
+| `ultimaNexusJvm.multiplatform.android.compileSdk`
+| The API level the shared code compiles against.
+| 37
+
+| `ultimaNexusJvm.multiplatform.android.minSdk`
+| The oldest API level it runs on.
+| 24
+|===
+
+The browser is supported through Kotlin/Wasm.
+Compose renders onto a canvas there rather than into DOM elements, so the same composables that run on the JVM run in a browser unchanged — only the entry point differs:
+
+[source,kotlin]
+----
+fun main() {
+    val state = TicketScreenState(TicketClient(transport), MainScope())
+
+    browserApp {
+        val navController = rememberNavController()
+        NavHost(navController, startDestination = TicketRoutes.List) {
+            TicketGraph(navController, state)
+        }
+    }
+}
+----
+
+No global CSS is injected, so the host page keeps full control of how the canvas is sized — give the container an explicit size, or the canvas has none to fill.
+
+=== The Browser's Back Button
+
+Compose draws the whole application into one page, so the browser knows nothing about its screens: without help, moving between them adds nothing to the history, and Back leaves the application.
+`bindToBrowserHistory()` ties the browser's history to the navigation controller — each destination becomes a history entry whose address fragment names the route, and Back and Forward move between screens.
+It runs for as long as the binding should, so the application hands its controller out once the host exists, and the web entry point binds it:
+
+[source,kotlin]
+----
+// The application, in common code
+@Composable
+fun TicketApp(onNavHostReady: suspend (NavController) -> Unit = {}) {
+    val navController = rememberNavController()
+    NavHost(navController, startDestination = TicketRoutes.List) { TicketGraph(navController, state) }
+    LaunchedEffect(navController) { onNavHostReady(navController) }
+}
+
+// The web entry point
+browserApp {
+    TicketApp(onNavHostReady = { navController -> navController.bindToBrowserHistory() })
+}
+----
+
+The other platforms pass nothing: Android and desktop handle their own back gestures through the navigation host.
+
+An application may swap its navigation host while the page lives — a sign-in gate that gives way to the signed-in application, and back after signing out.
+Each host binds its own controller, and the entries an earlier host left in the browser's history name destinations the newer controller does not have.
+Restoring one would throw, so the binding skips such an entry on Back instead: the person lands on the previous entry that the current host owns, and a Forward onto one returns to where they were.
+
+Where the application can choose, one navigation host is the simpler shape: a nested graph for the sign-in screens and another for the signed-in application, in a single `NavHost`.
+One controller then owns every entry, and moving between the two graphs is an ordinary navigation that clears the graph being left (`popUpTo` the left graph's route, `inclusive = true`) and never a swap of hosts.
+Back can still return to a sign-in entry of the same controller, so the application keeps its own guard that sends a signed-in person on to the application graph.
+The skip above is the safety net for the applications that do swap hosts, and does nothing for one that does not.
+
+=== The Pointing Hand
+
+Compose draws the browser and desktop targets itself, so a clickable element does not inherit the page's hand cursor, and Compose has no global default for one.
+Every generated screen asks for the hand on each clickable element with `Modifier.pointerCursor(enabled)` — the hand while the element can be clicked, the arrow while it is disabled — and an application's own screens should do the same:
+
+[source,kotlin]
+----
+TextButton(onClick = onSave, enabled = ready, modifier = Modifier.pointerCursor(ready)) { Text("Save") }
+----
+
+A child that asks for its own cursor wins over its parent; a read-only field that opens a menu passes `overrideDescendants = true`, so the hand replaces the text caret its inner field asks for.
+On touch platforms there is no pointer and the modifier does nothing.
+
+NOTE: The web target is newer than the mobile and desktop ones and its upstream stability guarantees are weaker.
+The generated frontend and typed client are both compiled and tested against a real browser, so what ships is verified; treat browser-specific rendering quirks as the area most likely to need attention.
+
+== Actions The Viewer May Not Take
+
+An entity carrying `@Secured` restricts who may write it, and the generated screens honour that restriction: the create, edit and delete affordances are offered only to a viewer holding one of the declared roles.
+
+[source,java]
+----
+@GenerateFrontend(backends = "compose")
+@Secured(readRoles = "REPORTER", writeRoles = "AGENT")
+public class Ticket implements Identifiable<UUID> { }
+----
+
+The generated list screen then gates its create button:
+
+[source,kotlin]
+----
+floatingActionButton = {
+    if (viewer.canPerform(setOf("AGENT"))) {
+        ExtendedFloatingActionButton(onClick = onCreate, content = { Text(text = "New") })
+    }
+},
+----
+
+WARNING: This is a usability feature, not a security control. Hiding a button protects nothing — a modified request reaches the endpoint whatever the screen drew. The server authorises every call independently and refuses a write from a reader regardless. What the gate removes is a dead end: an action whose only possible outcome is a refusal.
+
+=== Telling The Screens Who Is Looking
+
+Every generated screen and the navigation graph take a `ViewerRoles`. Pass who is signed in and the roles the session carries, and they reach the screens through the graph:
+
+[source,kotlin]
+----
+TicketGraph(navController, state, ViewerRoles.signedIn(subject, setOf("AGENT", "REPORTER")))
+----
+
+The parameter defaults to `ViewerRoles.unrestricted()`, which passes every check. That default is what keeps an app with no security configured working: it issues no roles, so gating on them would hide every action from everybody. Two other constructors cover the remaining cases:
+
+[cols="1,3"]
+|===
+|Expression |Meaning
+
+|`ViewerRoles.signedIn("alice", setOf("AGENT"))`
+|Alice is signed in and holds these roles. Anything restricted to another role is withheld. On an `@OwnedBy` entity, `alice` is compared with each row's owner, so it must be the name the server stamps as the owner — the `sub` claim of the session's token.
+
+|`ViewerRoles.of("AGENT")`
+|The session holds these roles, and the app does not know who it is. Enough for an app with no owned entity; on an owned entity such a viewer owns no row.
+
+|`ViewerRoles.empty()`
+|Nobody is signed in. Nothing restricted is offered, while unrestricted actions still are.
+
+|`ViewerRoles.unrestricted()`
+|Every check passes. The default, and correct for an app that declares no security.
+|===
+
+An entity that declares no `@Secured` restriction emits `canPerform(emptySet())`, which is a grant — an unrestricted entity keeps offering every action to everyone.
+
+NOTE: Role hierarchies are not expanded on the client. If your server treats `ADMIN` as implying `AGENT`, say so in the roles you pass; a client that inferred the hierarchy would disagree with the server the moment it changed, and the disagreement would show up as an action that is offered and then refused.
+
+=== Owned Entities
+
+On an entity declaring `@OwnedBy`, the screens apply the server's row rule as well as the role gate:
+
+* The detail screen offers Edit and Delete only when `viewer.canWriteOwned(row.owner, sharedRoles)` holds — the row is the viewer's own, or it is shared (no owner) and the viewer holds one of the entity's `sharedRoles`. A listener opening a shared tag sees it without the actions the server would answer with `404`.
+* The form never shows the owner as an input, because the server decides it. A viewer holding a `sharedRoles` role gets a *Just me / Everyone* choice instead, which stores the row as their own or as shared; anyone else stores their own row without being asked. The form takes the same `viewer` for this, and the graph passes it on.
+* The words are translatable like every other generated word — `ultima-nexus.ui.sharing`, `ultima-nexus.ui.sharing.private` and `ultima-nexus.ui.sharing.everyone`.
+
+The form's `viewer` parameter is declared only for an owned entity. A `\{Entity}Screens.kt` written before the entity declared `@OwnedBy` is never regenerated, so add `viewer: ViewerRoles = ViewerRoles.unrestricted()` to its form screen and pass it to the default one — the graph passes a viewer to it, and the file does not compile until it accepts one.
+
+An owner that is a relationship stores the related row's id, which the viewer's subject is not, so for such an entity the screens keep the role gate alone and offer no sharing choice; the owner is still not an input. See xref:processors:security.adoc#_what_the_generated_screens_do_about_it[what the generated screens do about ownership] for how the other frontends behave.
+
+=== Fields Only Some Roles May Write
+
+A field carrying `@RestrictedField` (applied on write) is drawn on the form only for a viewer holding one of its roles — `viewer.canPerform(setOf("PAYROLL"))` wraps its input. Where every new record needs the field, its label is marked with `*` while the form creates one. A viewer lacking the role can never complete such a create, so the form says so instead of offering a save: the save control is replaced by the sentence `ultima-nexus.ui.create.restricted` followed by the fields' labels. Editing stays available, since a field an update leaves out keeps its stored value.
+
+This is the same affordance rule as the role gate above, and the same caveat applies: the typed client still sends the request, and the server's restricted-field guard refuses a field supplied without the role (`403`) whatever the screen showed. The form declares a `viewer` parameter for such an entity too; as with an owned entity, a `\{Entity}Screens.kt` written before the entity restricted a field must be given the parameter by hand.
+
+== A Worked Example
+
+`example-project/spring/frontend/example-spring-multiplatform/` is a runnable version of everything above: one annotated entity, a Spring backend, and a sibling multiplatform module the processor generates into.
+
+[source,bash]
+----
+./gradlew :example-spring-multiplatform:bootRun
+----
+
+The app starts its own database through Docker Compose and serves the REST API under `/api/tickets`.
+The generated multiplatform sources land in `example-spring-multiplatform-app` and compile for the JVM and the browser:
+
+[source,bash]
+----
+./gradlew :example-spring-multiplatform-app:compileKotlinJvm
+./gradlew :example-spring-multiplatform-app:compileKotlinWasmJs
+----
+
+The entity mixes a constrained `String`, a number, a `boolean` and an enum on purpose, so the generated form exercises each input control and parsing rule rather than only the string one — the enum also exercising the generated Kotlin peer the shared source set compiles against.
+
+Its `screenshot` attachment is the ticket's picture: the server renders it into sixteen-by-nine
+`screenshotPreview` renditions, the list rows lead with them, and the detail screen shows the larger one.
+Handed a `FilePicker`, the detail screen also frames a newly chosen screenshot to that shape before sending
+it; this example passes none, so the screen says choosing is not supported here. Each platform entry point passes its codec — `SkiaImageCodec` on
+the desktop, iOS and the browser, `AndroidImageCodec` in the Android app. Uploading a screenshot needs
+ffmpeg on the backend's host, which renders the previews.
+
+== Small Runtime Helpers
+
+Two helpers for the screens an application draws itself:
+
+`OutlivingScope` runs work that must finish although the screen that started it has gone.
+`rememberCoroutineScope()` is cancelled as its composition leaves, so a save that navigates away on success cancels its own upload.
+Remember an `OutlivingScope` above the navigation graph (`rememberOutlivingScope()` in the root composable) and `submit` the work to it; it survives the navigation the work triggers and is cancelled when the host leaves.
+It is supervised, a failure other than cancellation reaches the `onFailure` you pass (or the context's exception handler) rather than being swallowed, and work submitted after `dispose` never runs.
+
+[source,kotlin]
+----
+val saves = rememberOutlivingScope(onFailure = ::log)
+Editor(onSave = { draft -> saves.submit { repository.save(draft) }; navController.popBackStack() })
+----
+
+`RowWindow` limits how many rows of a long offline list are drawn.
+Filtering, ordering and search must run over every row the store holds, so what the person sees is the same at any window size; the window only decides how much of that result is composed.
+It grows by `step` rows when the last visible row comes within `margin` of its end, never past the total, and `restarted()` returns it to its initial size when the filter, ordering or search changes.
+
+[source,kotlin]
+----
+var window by remember(filter) { mutableStateOf(RowWindow()) }   // starts over with each new question
+val shown = window.of(filter.applyTo(allRows))
+window = window.scrolledTo(lastVisibleIndex, total = allRows.size)
+----
+
+== See Also
+
+* xref:multiplatform-client.adoc[Multiplatform Client]
+* xref:annotation-processors.adoc[Annotation Processors]

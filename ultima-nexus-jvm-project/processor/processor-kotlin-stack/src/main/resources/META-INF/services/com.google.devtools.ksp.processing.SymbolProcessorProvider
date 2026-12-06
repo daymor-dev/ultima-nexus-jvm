@@ -1,0 +1,7 @@
+dev.daymor.ultimanexus.jvm.processor.kotlin.stack.KotlinStackProcessorProvider
+dev.daymor.ultimanexus.jvm.processor.kotlin.stack.KotlinGatewayProcessorProvider
+dev.daymor.ultimanexus.jvm.processor.kotlin.stack.KotlinSagaProcessorProvider
+dev.daymor.ultimanexus.jvm.processor.kotlin.stack.KotlinApplicationProcessorProvider
+dev.daymor.ultimanexus.jvm.processor.kotlin.stack.KotlinEntityProcessorProvider
+dev.daymor.ultimanexus.jvm.processor.kotlin.stack.KotlinSpringLayerProcessorProvider
+dev.daymor.ultimanexus.jvm.processor.kotlin.stack.KotlinModelImplProcessorProvider

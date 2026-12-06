@@ -1,0 +1,41 @@
+= Base Starter
+:description: starter-spring-base — the hexagonal core every other Ultima Nexus JVM starter builds on.
+
+`starter-spring-base` aggregates the framework's persistence-neutral Spring MVC hexagonal core. It carries no JPA, Hibernate or Spring Data JPA jar: add xref:capability-starters.adoc[`starter-spring-persistence-jpa`] for JPA, or `starter-spring-persistence-jdbc` / `starter-spring-persistence-jooq` for a relational store without it. It is the foundation the xref:archetypes.adoc[archetypes] and most xref:capability-starters.adoc[capability starters] extend, and it is what you depend on directly when you want the framework's building blocks without an archetype's opinions about security, CORS, tenancy, or the database driver.
+
+== Dependency
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-base:{release-version}")
+}
+----
+
+== What's Included
+
+* **Domain** — `domain-identifiable`.
+* **Application** — every input and output port (readable, writable, bulk, filter, pagination, projection, link, action) and their contracts (action, bulk, event, filter, link, pagination, patch, projection, logging).
+* **Adapters** — the input and output adapters for each of those concerns, plus the Jackson serializer and the JSON-Patch adapter.
+* **Infrastructure** — Spring Data repositories, service base interfaces, MVC controller base interfaces, the HATEOAS surface, the web exception handler, and the structured-logging bridge.
+* **Auto-configuration** — the framework's `configuration-spring-*` modules for runtime defaults, pagination, bulk, HATEOAS, patch, events (in-process, async, broker, consumer), state machine, migrations, observation, logging, HTTP client, and the `ultima-nexus.web.api-prefix` path config.
+* **Third-party** — Jackson, Spring Web MVC, and `spring-boot-starter-hateoas`.
+
+== What's NOT Included
+
+`starter-spring-base` deliberately stops short of an application's deployment opinions. It does not pull in:
+
+* a database driver (`postgresql`, …),
+* `spring-boot-starter-web` or `spring-boot-starter-data-jpa` (the full Spring Boot web/JPA auto-configuration),
+* security, CORS, validation, tenancy, or JPA auditing configuration,
+* any capability family (cache, messaging, observability, migrations runner, …).
+
+An xref:archetypes.adoc[archetype] adds exactly those, in a coherent set.
+
+== When to Use It
+
+Use `starter-spring-base` directly when you want the hexagonal core but intend to choose the surrounding stack yourself — a non-PostgreSQL database, a bespoke security setup, or a deployment where you add each capability starter explicitly. If your application matches one of the three supported stacks, prefer the corresponding archetype: it is the same base plus the wiring you would otherwise write by hand.
+
+== Zero-Config Defaults
+
+The framework contributes its opinionated Spring/infrastructure defaults through `EnvironmentPostProcessor` beans registered at lowest precedence, so **any property you set — in `application.properties`, `application.yml`, an environment variable, a command-line argument, or a profile — always wins**. See xref:ROOT:configuration.adoc[Configuration] for the full list of defaults and how to override them.

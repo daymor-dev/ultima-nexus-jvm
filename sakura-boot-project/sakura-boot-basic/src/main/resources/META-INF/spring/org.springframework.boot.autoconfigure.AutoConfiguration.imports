@@ -1,4 +1,0 @@
-dev.daymor.sakuraboot.exceptions.SuperControllerExceptionHandler
-dev.daymor.sakuraboot.basic.aop.RelationshipAspect
-dev.daymor.sakuraboot.basic.aop.SaveRelationshipAspect
-dev.daymor.sakuraboot.basic.configuration.BasicConfiguration

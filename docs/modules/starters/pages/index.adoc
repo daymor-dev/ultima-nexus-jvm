@@ -1,0 +1,52 @@
+= Starters
+:description: Dependency aggregation starters for Ultima Nexus JVM.
+
+Starters bundle framework modules into easy-to-consume dependencies. They contain minimal or no code — just dependency management.
+
+Starters come in three layers, and an application normally combines one from each.
+
+[cols="1,3"]
+|===
+| Layer | What it gives you
+
+| xref:base-starter.adoc[Base starter]
+| The hexagonal core: every port, contract, adapter, Spring Data / service / MVC base type, and the framework's zero-config auto-configuration. Everything else builds on it.
+
+| xref:archetypes.adoc[Archetypes]
+| A whole opinionated application shape, chosen as _stack × topology_ — `classic`, `performance`, or `reactive`, each as a `backend` or `fullstack` variant. One dependency for a runnable app.
+
+| xref:capability-starters.adoc[Capability starters]
+| Opt-in feature families — caching, events, messaging, migrations, observability, API surface, persistence backends, AI. Add only the capabilities the application uses.
+|===
+
+== Choosing a Starter
+
+[cols="2,1"]
+|===
+| Use case | Starter
+
+| New project: classic Spring MVC + JPA REST backend
+| `starter-spring-classic-backend`
+
+| The same, plus a generated Vaadin/htmx frontend
+| `starter-spring-classic-fullstack`
+
+| Non-blocking WebFlux + R2DBC backend
+| `starter-spring-reactive-backend`
+
+| Throughput-tuned backend: WebFlux + R2DBC with reflection-free DSL-JSON
+| `starter-spring-performance-backend`
+
+| The hexagonal core only — you assemble the rest yourself
+| `starter-spring-base`
+
+| One capability (cache, events, tracing, …) on top of any of the above
+| The matching xref:capability-starters.adoc[capability starter]
+
+| Only a handful of modules
+| Import individual modules instead (see xref:ROOT:modules-overview.adoc[Modules])
+|===
+
+== Test Starters
+
+The test-side bundles — `starter-spring-test-base`, `starter-spring-integration-test`, `starter-spring-functional-test`, and `starter-spring-performance-test` — are documented separately in xref:test:test-starters.adoc[Test Starters].

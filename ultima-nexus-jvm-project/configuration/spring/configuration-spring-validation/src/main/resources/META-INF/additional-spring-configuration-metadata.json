@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.validation.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Whether the framework registers its Spring-aware Bean Validation Validator; false leaves validation to the application.",
+      "defaultValue": true
+    }
+  ]
+}

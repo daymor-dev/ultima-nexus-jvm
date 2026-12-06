@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::pageContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Ultima Nexus</h1>
+</th:block>
+<th:block th:fragment="pageContent">
+    <section class="un-index" id="un-index-links">
+        <a th:each="entry : ${unNav}" th:href="@{${entry.path()}}" th:text="${entry.title()}">View</a>
+    </section>
+</th:block>
+</body>
+</html>

@@ -1,0 +1,174 @@
+= Serialization
+:description: Serialization adapters for JSON encoding/decoding in Ultima Nexus JVM.
+:toc:
+:toclevels: 3
+
+The `adapter-serializer` module defines the serialization contract used across the adapter layer.
+Infrastructure modules provide concrete implementations for specific JSON libraries (DSL-JSON and Jackson).
+
+== BaseSerializer Interface
+
+`BaseSerializer<S>` is the core abstraction for converting objects to and from a serialized representation.
+The type parameter `S` represents the wire format -- `byte[]` for DSL-JSON, `String` for Jackson.
+
+[source,java]
+----
+public interface BaseSerializer<S> {
+
+    S serialize(@Nullable Object object);
+
+    @Nullable
+    <T> T deserialize(S data, Class<T> type);
+}
+----
+
+=== serialize
+
+Converts any object into the serialized representation.
+Throws `SerializationException` if the conversion fails.
+
+=== deserialize
+
+Converts serialized data back into an object of the specified type.
+Throws `SerializationException` on failure.
+Some implementations (like Jackson) may throw `InvalidInputException` for binding errors caused by malformed input.
+
+== SerializationException
+
+When serialization or deserialization fails, a `SerializationException` is thrown.
+It extends `BaseException` with the error code `"serialization_error"`.
+
+[source,java]
+----
+public class SerializationException extends BaseException {
+
+    public SerializationException(final String message) {
+        super("serialization_error", message);
+    }
+
+    public SerializationException(final String message, final Throwable cause) {
+        super("serialization_error", message, cause);
+    }
+}
+----
+
+This exception is caught by the infrastructure layer's `ControllerExceptionHandler` and translated into an HTTP 500 response.
+
+== Implementations
+
+Two concrete implementations are provided in the infrastructure layer:
+
+[%autowidth.stretch,cols="1,1,1,2"]
+|===
+| Serializer | Module | Wire Type | Characteristics
+
+| **DSL-JSON**
+| `dsljson-serializer`
+| `byte[]`
+| High-performance, no reflection, GraalVM-friendly. Uses compile-time descriptors.
+
+| **Jackson**
+| `jackson-serializer`
+| `String`
+| Standard JSON library. Maximum flexibility, broad ecosystem integration.
+|===
+
+See xref:infrastructure:dsljson.adoc[DSL-JSON] and xref:infrastructure:jackson.adoc[Jackson] for detailed documentation on each implementation.
+
+== Choosing a Serializer
+
+Use **DSL-JSON** when:
+
+* Performance is critical (benchmarks show significantly faster serialization than Jackson).
+* You are building for GraalVM native images.
+* Your DTOs are simple POJOs without polymorphism.
+
+Use **Jackson** when:
+
+* You need advanced serialization features (polymorphism, custom deserializers, mix-ins).
+* You use Spring HATEOAS (HAL links) or Swagger/OpenAPI annotations.
+* Third-party libraries in your stack depend on Jackson's `ObjectMapper`.
+
+== Using the Serializer
+
+The serializer is typically injected into adapter components that need to convert between domain objects and their wire representation.
+
+[source,java]
+----
+@Component
+public class CompanyJsonAdapter {
+
+    private final BaseSerializer<byte[]> serializer;
+
+    public CompanyJsonAdapter(BaseSerializer<byte[]> serializer) {
+        this.serializer = serializer;
+    }
+
+    public byte[] toJson(Company company) {
+        return serializer.serialize(company);
+    }
+
+    public Company fromJson(byte[] json) {
+        return serializer.deserialize(json, Company.class);
+    }
+}
+----
+
+== Auto-Configuration
+
+Both serializer implementations are auto-configured by their respective Spring configuration modules.
+`starter-spring-base` -- and therefore every archetype -- includes Jackson by default.
+You do not need to create `BaseSerializer` beans manually -- the framework handles it.
+
+To switch from Jackson to DSL-JSON, add the `configuration-spring-dsljson-serializer` module.
+
+== Collections On The Reactive Stack
+
+On WebFlux a handler may return a `Flux` of many elements, and both serializers write it as a single
+JSON array under `application/json`:
+
+[source,json]
+----
+[{"id":"...","filename":"a.mp3"},{"id":"...","filename":"b.mp3"}]
+----
+
+A `Mono` is written as the bare value rather than a one-element array, so an endpoint returning a
+single object is unaffected.
+
+NOTE: This is the behaviour a client expects, and it is what makes a typed or multiplatform client
+able to decode a collection response. Element-per-document output belongs to streaming media types
+such as `application/x-ndjson`, which these serializers do not advertise.
+
+== Creating a Custom Serializer
+
+If you need a different wire format (XML, Protobuf, etc.), implement `BaseSerializer` with your chosen type:
+
+[source,java]
+----
+public class ProtobufSerializer implements BaseSerializer<byte[]> {
+
+    @Override
+    public byte[] serialize(@Nullable Object object) {
+        try {
+            // Convert object to Protobuf bytes
+            return ProtobufUtil.toBytes(object);
+        } catch (Exception e) {
+            throw new SerializationException(
+                "Protobuf serialization failed", e);
+        }
+    }
+
+    @Override
+    @Nullable
+    public <T> T deserialize(byte[] data, Class<T> type) {
+        try {
+            return ProtobufUtil.fromBytes(data, type);
+        } catch (Exception e) {
+            throw new SerializationException(
+                "Protobuf deserialization failed", e);
+        }
+    }
+}
+----
+
+Register your custom serializer as a Spring bean and the framework will use it automatically.

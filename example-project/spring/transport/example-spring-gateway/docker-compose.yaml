@@ -1,0 +1,21 @@
+services:
+  # The two backend services the gateway routes to. The gateway holds neither
+  # address: its routes name "billing" and "logistics", and the discovery
+  # client resolves those names to whichever instances are registered.
+  billing:
+    image: 'wiremock/wiremock:latest'
+    container_name: example-spring-gateway-billing
+    command: [ '--disable-banner', '--disable-http2-plain' ]
+    ports:
+      - '9201:8080'
+    volumes:
+      - './wiremock:/home/wiremock'
+
+  logistics:
+    image: 'wiremock/wiremock:latest'
+    container_name: example-spring-gateway-logistics
+    command: [ '--disable-banner', '--disable-http2-plain' ]
+    ports:
+      - '9202:8080'
+    volumes:
+      - './wiremock:/home/wiremock'

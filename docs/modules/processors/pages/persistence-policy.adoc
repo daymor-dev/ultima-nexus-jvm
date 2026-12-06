@@ -1,0 +1,152 @@
+= Persistence Resilience & Routing (`@PersistencePolicy`)
+:description: @PersistencePolicy wraps an entity's generated output port with framework-managed persistence behaviors — transient-failure retry, read-replica routing, and port-boundary metrics — changing how persistence behaves without touching the use case.
+:toc:
+:toclevels: 3
+
+`@PersistencePolicy` changes *how persistence behaves* — retrying a transient failure, routing reads to a replica, timing the store round-trip — as opt-in behaviors woven *around* the generated output port. It never changes the use case that drives the port, and it needs no change to the generated code: the framework wraps the port bean at startup with the behaviors the policy selects.
+
+[source,java]
+----
+@GenerateStack
+@PersistencePolicy(retry = "resilient", readReplica = true)
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+This `Order` keeps its default REST controller and JPA persistence, but every store call its `OrderOutputPort` makes now runs under a retry policy and — for reads — against a read replica. Writes still go to the primary; a read that hits a deadlock is retried; nothing about the controller, service, or repository changed.
+
+== Which policy vs. what the policy is
+
+The annotation carries *which* behaviors apply; it never carries the tunable numbers. This is the same split xref:cache.adoc[`@Cached`] and xref:rate-limiting.adoc[`@RateLimit`] already use — configuration-as-code in the annotation, configuration-as-environment in the properties:
+
+[cols="1,3", options="header"]
+|===
+| Surface | Answers
+
+| `@PersistencePolicy(retry = "resilient", ...)` on the entity
+| *Which* policy — a developer commits "this entity needs the resilient retry policy and reads from the replica" in source.
+
+| `ultima-nexus.persistence.retry.resilient.*` in the environment
+| *What* the policy's values are — an operator sets "resilient = five attempts, 200ms backoff, retry on deadlock" per environment, no recompile.
+|===
+
+[source,yaml]
+----
+ultima-nexus:
+  persistence:
+    enabled: true                 # master switch (default true)
+    retry:
+      default:   { max-attempts: 3, initial-backoff: 100ms, on: [deadlock, connection] }
+      resilient: { max-attempts: 5, initial-backoff: 200ms, max-backoff: 2s, jitter: true, on: [deadlock, connection] }
+    read-replica:
+      enabled: true
+      replica-data-source: replicaDataSource
+----
+
+`@PersistencePolicy` is entirely optional. An entity with none inherits the `default` policy (or no wrapping at all when persistence behaviors are disabled). Naming a retry policy that is not defined in configuration resolves to `default` at startup with a single warning that names the missing policy — a typo degrades gracefully rather than failing the build or the boot.
+
+== The behaviors
+
+[cols="1,1,3", options="header"]
+|===
+| Member | Selects | Behavior
+
+| `retry`
+| a named retry policy
+| Wraps the port in Spring Framework's native retry engine. A transient failure (a deadlock or connection failure the store rolls back) is re-attempted with escalating backoff. Only the failure categories the policy's `on` list names are retried, so a write whose failure left a partial effect is never re-run. Empty inherits `default`; a policy whose `max-attempts` is `1` disables retry.
+
+| `readReplica`
+| `true` / `false`
+| Routes this entity's side-effect-free reads (`findById`, `findAll`, `existsById`, `count`) to the configured read replica while every write runs against the primary. Inert unless `ultima-nexus.persistence.read-replica.enabled` is set.
+
+| `portMetrics`
+| `true` / `false`
+| Records a timer per store round-trip at the port boundary, tagged with the entity, the read/write kind, and the outcome — the database call's latency measured distinctly from the use-case latency xref:observability.adoc[`@Observed`] produces. Requires a metrics backend on the classpath.
+|===
+
+The framework's own behaviors compose in a fixed order — metrics outermost, then retry, then replica-routing innermost — so a retried attempt is the one the router already targeted and the metrics time the whole attempt. A custom behavior slots into this order too (see <<custom-behaviors>>).
+
+== How it is applied
+
+Every backend generates the persistence port as two types: the composed `\{Entity}OutputPort` *interface* — the hexagonal contract, extending the framework's fine-grained output-port interfaces the entity's operation set needs — and a `\{Entity}PersistenceAdapter` `@Component` that implements it. The generated service injects the *interface*, so the framework can substitute a proxy of it transparently.
+
+The framework registers a bean post-processor that wraps each generated `\{Entity}PersistenceAdapter` bean with a JDK interface proxy exposing that composed `\{Entity}OutputPort` interface. Because the service injects the interface, it receives the proxy without any change to the generated port or service, and the adapter class stays `final`. The custom-output-port escape hatch is untouched: a hand-written output port with no policy binding runs unwrapped.
+
+The processor emits one small `\{Entity}PersistencePolicyBinding` bean per policy-carrying entity, naming its adapter bean and the selected policy; the post-processor reads these bindings to decide which policy wraps which port. A CQRS entity has two ports (read and write), so it yields two bindings.
+
+[[custom-behaviors]]
+== Custom behaviors (the open SPI)
+
+The three built-in behaviors are not the whole story: the port-wrapping seam is an open extension point. Declare a Spring `@Component` that implements `PersistenceBehavior` and the framework folds it into every generated port's chain automatically — no change to any generated code, no annotation to add. This is where a capability the framework does not ship first-party lives: a circuit breaker, per-tenant datasource routing, a write-side field encryptor, an audit-trail recorder, or a port-level cache.
+
+[source,java]
+----
+@Component
+@Order(PersistenceBehaviorOrder.CIRCUIT_BREAKER + 100)
+public final class AuditPersistenceBehavior implements PersistenceBehavior {
+
+    @Override
+    public <T> T around(PersistenceOperationKind kind, String portName, PersistenceCallable<T> call)
+        throws Exception {
+
+        if (kind == PersistenceOperationKind.WRITE) {
+            auditTrail.record(portName);
+        }
+        return call.call();          // must always invoke the callable
+    }
+}
+----
+
+A custom behavior receives the call's kind (read or write), the port's bean name (a stable, low-cardinality tag), and a deferred invocation of the real port method. It may run the call once, retry it, time it, short-circuit it, or route it — but a behavior that does not apply to a call *must* invoke the callable unchanged, never swallowing the result or the exception.
+
+Custom behaviors apply *globally* by default — to every port. Order them relative to the built-ins with `@Order` (or by implementing `Ordered`) against the reference points in `PersistenceBehaviorOrder`; lower means further out from the store:
+
+[cols="1,1,3", options="header"]
+|===
+| `PersistenceBehaviorOrder` | Position | A custom behavior ordered here…
+
+| `METRICS`
+| outermost
+| …wraps even the metrics timing.
+
+| `CIRCUIT_BREAKER`
+| outside the retry
+| …sees the aggregate call, not each retried attempt (where a breaker belongs).
+
+| `DEFAULT` (`0`)
+| the middle band
+| …runs inside the circuit-breaker slot and outside the retry — the default for a behavior that declares no order.
+
+| `RETRY`
+| inside the custom band
+| …wraps each retried store attempt.
+
+| `ROUTING`
+| innermost
+| …runs closest to the datasource, per attempt.
+|===
+
+== Read-replica routing
+
+Replica routing sends only side-effect-free reads to the replica. The framework supplies the routing datasource (`RoutingDataSource`, an `AbstractRoutingDataSource`) and the read-routing behavior; the application wires the primary and replica datasources behind a `LazyConnectionDataSourceProxy` — the datasource topology is the application's to declare. The routing behavior marks the current call as replica-preferred for the duration of a read, and the routing datasource honours that mark (or an active read-only transaction) when it acquires a connection.
+
+Enable it with the routing module on the classpath and `ultima-nexus.persistence.read-replica.enabled=true`:
+
+[source,properties]
+----
+ultima-nexus.persistence.read-replica.enabled = true
+ultima-nexus.persistence.read-replica.replica-data-source = replicaDataSource
+----
+
+== Independence
+
+The behaviors wrap the *output port*, so they apply uniformly across every input transport (xref:transports.adoc[`@ExposeRest`], `@ExposeMessaging`, reactive) and compose with every store backend (`@PersistJpa`, xref:jooq-persistence.adoc[`@PersistJooq`], xref:r2dbc-persistence.adoc[`@PersistR2dbc`]). An entity can carry `@PersistencePolicy` alongside any transport annotation, or none — the persistence path is decorated independently of how the write arrives.
+
+== Enabling the runtime
+
+The persistence-behavior runtime is opt-in: add the `configuration-spring-persistence` module (which brings the behavior registrar and the retry / port-metrics backends) to a consuming application; add `spring-persistence-routing` as well for read-replica routing. It is registered automatically and gated on `ultima-nexus.persistence.enabled` (default `true`):
+
+[source,properties]
+----
+# disable the persistence-behavior runtime without removing the dependency
+ultima-nexus.persistence.enabled = false
+----

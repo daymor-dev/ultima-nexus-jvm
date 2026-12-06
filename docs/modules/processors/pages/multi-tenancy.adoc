@@ -1,0 +1,450 @@
+= Multi-Tenancy (`@TenantScoped`)
+:description: A single @TenantScoped annotation on a CRUD entity turns on Hibernate multi-tenancy for that entity. Row-level isolation adds a tenant discriminator column Hibernate auto-populates and filters by; schema-per-tenant routes each tenant to its own database schema. The active tenant is resolved once per request from a header or the caller's validated token claim, bound to a thread-local context, and reused across persistence, caching, logging, observability, and CORS.
+:toc:
+:toclevels: 3
+
+Serving many tenants from one deployment without leaking one tenant's data into another's request is a 2026 baseline for SaaS. The framework wires https://hibernate.org[Hibernate]'s native multi-tenancy behind one annotation: place `@TenantScoped` on a `@GenerateStack` entity and its rows are isolated per tenant — no hand-written tenant predicate, connection router, or filter.
+
+The active tenant is established once at the edge of each request and reused everywhere: the persistence layer scopes reads and writes to it, the cache keys entries by it, the logging MDC and observation pipeline tag records with it, and per-tenant CORS resolves allowed origins by it.
+
+== Quick start
+
+[source,java]
+----
+@GenerateStack
+@TenantScoped
+public record Company(@Nullable UUID id, String name) {}
+----
+
+Enable the runtime and pick how the tenant is carried:
+
+[source,properties]
+----
+ultima-nexus.tenancy.enabled     = true
+ultima-nexus.tenancy.resolver    = HEADER
+ultima-nexus.tenancy.header-name = X-Tenant-Id
+----
+
+The predefined application starter already bundles the tenancy auto-configuration; no extra dependency is needed.
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-backend:<version>")
+----
+
+Every request now carries a tenant (read from the `X-Tenant-Id` header), the generated `CompanyEntity` gains a `tenantId` column Hibernate auto-populates on insert, and every query against it is silently filtered to the current tenant.
+
+== The annotation
+
+`@TenantScoped` is a source-level marker the code generator reads; it is legal on a `@GenerateStack` or `@GenerateEntity` type, and on an entity declared inside `@GenerateApplication`, written in Java or Kotlin, whose store is JPA, Spring Data JDBC, jOOQ or R2DBC, under either strategy. On an entity that keeps no rows in any of them it is a compile-time error: see <<_supported_stores>>.
+
+[cols="1m,1,3",options="header"]
+|===
+| Attribute | Default | Meaning
+
+| strategy
+| `ROW_LEVEL`
+| The isolation strategy. `ROW_LEVEL` keeps every tenant's rows in the same tables, partitioned by a discriminator column. `SCHEMA` routes each tenant to its own database schema; no discriminator column is emitted.
+|===
+
+The `strategy` attribute selects the *generated shape* of the entity. The *runtime* strategy is selected app-wide by `ultima-nexus.tenancy.strategy` (below); keep the two aligned — a row-level entity needs the row-level runtime, a schema entity needs the schema runtime.
+
+== Row-level isolation
+
+Under `ROW_LEVEL` (the default), the generator emits a Hibernate `@TenantId` field on the entity:
+
+[source,java]
+----
+@Entity
+@Table(name = "company")
+public class CompanyEntity implements Company {
+
+    @Id
+    private UUID id;
+
+    @TenantId
+    @Nullable
+    private String tenantId;
+
+    // ... user-declared fields ...
+}
+----
+
+Hibernate owns the column entirely: it auto-populates `tenantId` from the current tenant when an entity is made persistent, and silently adds a `WHERE tenant_id = ?` predicate to every read. The generated repository, service, controller, and DTOs are unchanged — the `tenantId` is never part of the request or response contract, so a client cannot read or forge another tenant's identifier.
+
+Hibernate does not filter native SQL by tenant. The generated repository of a restorable entity (`@Persistence(restorable = true)`) needs native SQL for its restore, its read of a deleted row and its trash listing (`GET \{base}/deleted`), because the soft-delete restriction hides deleted rows from every query Hibernate builds. On a row-level tenant-scoped entity each of these statements therefore carries the tenant condition itself:
+
+[source,java]
+----
+@Query(value = "select * from memo where deleted = true and tenant_id = ?#{requireTenantId()}", nativeQuery = true)
+List<MemoEntity> findAllDeleted();
+----
+
+The tenancy auto-configuration registers the Spring Data query extension that answers `requireTenantId()` from the current tenant, and refuses the statement with `TenantRequiredException` when no tenant is bound instead of running it across every tenant. System work (a scheduled job or the outbox relay inside `SystemWorkScope`) gets no exception to this: with no tenant bound, a native query is refused there too, so background work never reads every tenant's rows through it. Another tenant's deleted row is neither listed, read nor restored: a restore by its id answers `404`. JPQL and Criteria statements, the bulk `UPDATE` and `DELETE` ones included, are confined by Hibernate itself.
+
+NOTE: A native query you write by hand against a tenant-scoped table is not filtered either. Add `and tenant_id = ?#{requireTenantId()}` to it, as the generated ones do.
+
+== Schema-per-tenant isolation
+
+Under `SCHEMA`, no discriminator column is emitted; isolation is achieved by routing each tenant's connections to its own database schema. Annotate the entity and switch the runtime strategy:
+
+[source,java]
+----
+@GenerateStack
+@TenantScoped(strategy = "SCHEMA")
+public record Invoice(@Nullable UUID id, BigDecimal amount) {}
+----
+
+[source,properties]
+----
+ultima-nexus.tenancy.enabled        = true
+ultima-nexus.tenancy.strategy       = SCHEMA
+ultima-nexus.tenancy.default-schema = public
+----
+
+The framework routes every connection of the application to the schema of the tenant bound to the request, on every persistence stack: JPA (a Hibernate connection provider), Spring Data JDBC and jOOQ (a routing `DataSource` over the application's pool), and R2DBC (a routing `ConnectionFactory` outside the application's pool). A connection borrowed while a tenant is bound has its schema selected before anyone uses it (`Connection.setSchema` on JDBC, `SELECT set_config('search_path', $1, false)` with the schema bound as a parameter on R2DBC, which supports PostgreSQL only) and is put back on `default-schema` when it is released. If putting it back fails, the physical connection is aborted instead of returned to the pool, so no connection carries one tenant's schema into the next checkout. A connection borrowed with no tenant bound stays on the default schema, where the migrations and the framework's own tables live; work of no tenant (the outbox relay, Spring Data's startup check of a repository) therefore reads those tables there, and finds no row of a tenant.
+
+On the reactive stack the tenant is read where the connection is requested: from the subscribing pipeline's Reactor context (the tenant filter writes it there at the edge), else from the thread-confined tenant seam.
+
+[source,properties]
+----
+ultima-nexus.tenancy.enabled        = true
+ultima-nexus.tenancy.strategy       = SCHEMA
+ultima-nexus.tenancy.default-schema = public
+----
+
+[#_schema_names]
+=== Tenant identifiers are schema names
+
+Under `SCHEMA` the tenant identifier a request names becomes a schema name, so it is validated before any connection is routed: at most 63 lower-case letters, digits and underscores, starting with a letter or an underscore, and never the `default-schema`, `public`, `information_schema` or a name starting with `pg_`. Anything else is refused with `400` (`tenant_required`, GraphQL `BAD_REQUEST`, gRPC `INVALID_ARGUMENT`) and the message never repeats the identifier. Without this check a caller choosing its tenant by header could name `public` and read the shared schema, or `pg_catalog` and reach the catalogs. Upper-case letters are refused outright because PostgreSQL folds an unquoted schema name to lower case, so `ACME` and `acme` would select one schema and one tenant would read the other's rows. A tenant resolved from a signed token (`CLAIM`) is validated the same way.
+
+=== Fail-closed with no tenant
+
+The generated Spring Data JDBC and jOOQ adapters of a schema-isolated entity state no tenant predicate (each tenant's table holds only that tenant's rows), but they still refuse every statement with `TenantRequiredException` (`400`, `tenant_required`) while no tenant is bound, instead of running it on the default schema. The Spring Data JDBC operations, the SQL operations of the runtime helpers and the jOOQ `DSLContext` the adapter runs through are wrapped for it, so no statement, link table access or owner eraser escapes the rule. jOOQ renders its tables without the schema the generator saw (`RenderSchema` off, set by the tenancy configuration), so the connection's schema decides which tenant's table a statement reaches. Uniqueness stays as declared: each tenant has a table of its own.
+
+[#_provisioning_schemas]
+=== Provisioning a tenant's schema
+
+A tenant's schema must exist, with the application's tables, before the tenant's first request. The `TenantSchemaProvisioner` bean creates it and applies the application's Flyway migrations (the framework's generated ones included) inside it, with its own schema history, so every tenant has its own versions; it is idempotent, remembers the tenants it has applied in this process, and validates the identifier as a schema name before any statement runs. It is registered when Flyway is on the class path (publish your own `TenantSchemaProvisioner` bean to provision another way) and migrates through the connection Spring Boot's Flyway support resolved (`spring.flyway.url`, or the application's data source), which is how a reactive application, with no JDBC data source, provisions.
+
+[source,java]
+----
+@Service
+class Onboarding {
+
+    private final TenantSchemaProvisioner provisioner;
+
+    void onboard(final String tenant) {
+
+        provisioner.provision(tenant);
+    }
+}
+----
+
+The `@GenerateTests` suites of a schema-isolated entity run as the tenant `test_tenant`, and the two-tenant isolation suites ask `globex` as the second tenant; each suite calls the provisioner for the tenants it names before the first request, so the generated suites need no setup of their own when the application has a provisioner.
+
+[#_pooled_connections]
+=== Why the schema is set per connection checkout
+
+The schema is a session setting selected at checkout and reset at release, like the Hibernate provider has always done, which is the standard solution for an in-application pool (HikariCP, `r2dbc-pool`) in front of PostgreSQL. A transaction borrows its connection when it begins and keeps it to the end, so one transaction works in one tenant's schema. Behind a *transaction-mode* connection pooler (PgBouncer), a session setting is not safe, because the next transaction on the same server connection may belong to another client: the practice there is the transaction-scoped `SET LOCAL search_path` (or `set_config(..., true)`) inside every transaction (checked 2026-11, PostgreSQL documentation and current schema-per-tenant guidance), which needs an application-owned transaction around every statement; run the application against a session-mode pooler or the pool of the application itself.
+
+[cols="1m,1,3",options="header"]
+|===
+| Property | Default | Meaning
+| ultima-nexus.tenancy.strategy
+| `ROW_LEVEL`
+| `ROW_LEVEL` for discriminator-column isolation, `SCHEMA` for schema-per-tenant. Must match the entities' `@TenantScoped(strategy = ...)`.
+
+| ultima-nexus.tenancy.default-schema
+| `public`
+| The schema a pooled connection is reset to on release under `SCHEMA` isolation, and a name no tenant may select.
+|===
+
+[#_resolving_the_tenant]
+== Resolving the tenant
+
+The tenant is read once per request, at the edge, and `ultima-nexus.tenancy.resolver` decides what it is trusted from:
+
+[cols="1m,2,2",options="header"]
+|===
+| Resolver | Reads the tenant from | When the filter runs
+
+| HEADER
+| A request header (default `X-Tenant-Id`), set by `ultima-nexus.tenancy.header-name`. The caller chooses it: use it behind a gateway that sets the header from the caller's identity, or where the header only selects among tenants the caller may act for.
+| Ahead of the framework's CORS and security filters (order `-110`), so a per-tenant CORS policy reads the tenant.
+
+| CLAIM
+| A claim of the caller's validated token (default `tenant_id`), set by `ultima-nexus.tenancy.claim-name`. The identity provider signed it, so the caller cannot change it. The header is never taken in its place.
+| Inside Spring Security's filter chain, right after its anonymous-authentication filter: after every authentication filter (bearer token, session, HTTP Basic) and before authorization and the controller, because the tenant is read from the caller the chain authenticated. The same on WebFlux (`SecurityWebFiltersOrder.ANONYMOUS_AUTHENTICATION`).
+|===
+
+[source,properties]
+----
+# Read the tenant from a JWT claim instead of a header
+ultima-nexus.tenancy.resolver   = CLAIM
+ultima-nexus.tenancy.claim-name = tenant_id
+----
+
+Under `CLAIM` the rule is the same on the servlet and the reactive stack, and it follows the https://cheatsheetseries.owasp.org/cheatsheets/Multi_Tenant_Security_Cheat_Sheet.html[OWASP Multi-Tenant Security Cheat Sheet] (the tenant comes from the verified token, a client-supplied identifier is a selector at most):
+
+* A caller whose token names a tenant runs as that tenant. The claim must be non-blank text or a number; a list or an object names no tenant.
+* A caller whose token names no tenant is refused with `403 Forbidden` (problem code `tenant_claim_required`), also when the request carries the tenant header.
+* A request whose tenant header names another tenant than its token is refused with `403 Forbidden` (problem code `tenant_mismatch`). A header naming the token's own tenant is accepted, so a client that always sends it keeps working.
+* An anonymous request — one the security chain let through without a token — runs with no tenant bound; a tenant-scoped store then refuses it (see below).
+
+`CLAIM` needs a Spring Security chain that authenticates the caller from a token, such as the framework's chain with a JWT decoder. The framework contributes the claim filter as a `Customizer<HttpSecurity>` (on WebFlux a `Customizer<ServerHttpSecurity>`) bean, which Spring Security applies to every chain built from its `HttpSecurity` (`ServerHttpSecurity`) bean: the framework's chain and every chain the application declares that way get it, and it does not depend on the order Spring Boot's security module gives the chain among the servlet filters. The application refuses to start under `CLAIM` without the framework's security module, without Spring Security's configuration module, without any security filter chain, or with a chain built without the `HttpSecurity` (`ServerHttpSecurity`) bean, which would carry no claim filter. The claims come from the framework's `SecurityContextAccessor`, which exposes a token-authenticated caller's validated claims on both stacks (see xref:security.adoc[Security]). Per-tenant CORS reads no tenant under `CLAIM`: CORS is decided before authentication, and a preflight request carries no token.
+
+The suites `@GenerateTests` emits are written for one resolver, which the build names in the `ultimanexus.tenancy.resolver` processor option (`HEADER` unless set). Under `CLAIM` they sign their tenant into every token and send no tenant header, and each suite fails before its first test when the application runs with another resolver than the build declared; see xref:test-generation.adoc#_suites_under_the_claim_resolver[Suites of an application reading the tenant from the token].
+
+A request the resolver cannot attribute to a tenant runs with no tenant bound, and every store fails closed on it: the work is refused with `TenantRequiredException` (`400 Bad Request`, error code `tenant_required`; GraphQL `BAD_REQUEST`, gRPC `INVALID_ARGUMENT`; the htmx and Vaadin pages show the same bad-request failure) instead of running without a tenant. There is no fallback tenant. What a tenant-scoped entity then does depends on its store:
+
+* *JPA* — Hibernate asks for the tenant when a session opens, so the session itself is refused: every read and write of the request, on a tenant-scoped entity or any other entity of the same `SessionFactory`. A blank tenant is refused the same way. The transaction manager that opens the session reports the refusal wrapped in its own exception; every transport finds it along the cause chain and answers `400` all the same.
+* *Spring Data JDBC and jOOQ* — the generated adapter refuses the statement instead of running it without the tenant predicate.
+* *R2DBC* — the statement is refused when it is subscribed, the pipeline's context and the subscribing thread naming no tenant (see <<_reactive_tenancy>>).
+
+The same holds off the request path: a scheduled task, a job handler, an `ApplicationRunner` or a message carrying no tenant that reaches tenant-scoped rows is refused, so bind the tenant it acts for first with `TenantContext.set` and clear it in a `finally` block (the message consumers and the asynchronous event executor do that for you, see <<_tenant_aware_events>>). Under JPA this covers any transaction, since beginning one opens a session.
+
+Two kinds of framework work open a JPA session with no tenant on purpose, because they never reach a tenant's rows: Spring Data's startup check of a repository's JPQL queries, which parses them and runs no statement, and the framework's own bookkeeping off a request, the outbox relay and the webhook delivery drain, which read and write only their own tables. Their sessions open under a reserved tenant that holds no row and that no caller may name, so a tenant-scoped JPA read there finds nothing. Framework infrastructure marks such work with the `SystemWorkScope` contract; nothing a request carries can enter it, and a Spring Data JDBC, jOOQ or R2DBC statement on a tenant-scoped table is still refused inside it.
+
+The repository check runs inside that scope in Spring Data's default (eager) bootstrap mode; under `spring.data.jpa.repositories.bootstrap-mode=deferred` the check runs after startup with no tenant bound and the application fails to start with `TenantRequiredException`, and under `lazy` it runs on first use, under the tenant of that request.
+
+[#_over_grpc]
+=== Over gRPC
+
+A `@TenantScoped` entity may be exposed with `@ExposeGrpc`. A gRPC call carries no servlet request, so the tenancy runtime registers a gRPC server interceptor (`GrpcTenantInterceptor`) next to the servlet filter whenever Spring gRPC is on the classpath. It decides the call's tenant once, when the call starts, with the same strategy as HTTP:
+
+[cols="1m,3",options="header"]
+|===
+| Resolver | A gRPC call names its tenant in
+
+| HEADER
+| The metadata key of the tenant header, in the lower case gRPC metadata takes: `x-tenant-id` for the default `X-Tenant-Id`. A custom `TenantIdentifierResolver` reads the call's metadata as request headers.
+
+| CLAIM
+| The authenticated caller's validated token only. A call nobody authenticated runs with no tenant, whatever its metadata names; a token naming no single tenant, or an `x-tenant-id` key that disagrees with the token, is refused with `PERMISSION_DENIED` (trailer `x-ultima-nexus-code`: `tenant_claim_required` or `tenant_mismatch`) before the procedure starts.
+|===
+
+The interceptor is ordered right after Spring gRPC's authentication interceptor, so the claim strategy reads the caller that interceptor authenticated. A call's procedure and its callbacks may run on any of the server's threads — a unary or server-streaming procedure when the request is complete, a client-streaming one when the call starts, each later message, cancellation and completion as a callback of its own — so the tenant is bound onto the tenant context and the `tenant.id` logging key around the start of the call and around every callback, and the thread is handed back as it was found afterwards, also when the procedure fails or the client cancels. A call that names no tenant runs every callback with no tenant bound and is refused by the stores with `INVALID_ARGUMENT`, exactly as a REST request naming none is refused with `400`; a tenant's row is `NOT_FOUND` to another tenant on every procedure, the streamed listing included.
+
+[source,java]
+----
+Metadata headers = new Metadata();
+headers.put(Metadata.Key.of("x-tenant-id", Metadata.ASCII_STRING_MARSHALLER), "acme");
+ShipmentServiceGrpc.ShipmentServiceBlockingStub acme = ShipmentServiceGrpc.newBlockingStub(channel)
+    .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+----
+
+A tenant header name ending in `-bin` is refused at startup: gRPC reserves that suffix for binary metadata, which cannot carry a tenant identifier.
+
+=== Custom resolution
+
+To resolve the tenant from the request by some other scheme (a sub-domain, a tenant lookup table), publish your own `TenantIdentifierResolver` bean under `HEADER` — it replaces the built-in header resolver without touching the filter or context, and the gRPC interceptor reads a call's metadata through it too. A resolver runs before authentication and reads the request only; a tenant taken from the caller's token is the `CLAIM` resolver's:
+
+[source,java]
+----
+@Bean
+TenantIdentifierResolver subdomainTenantResolver() {
+
+    return source -> Optional.ofNullable(source.header("Host"))
+        .map(host -> host.split("\\.")[0]);
+}
+----
+
+== Configuration reference
+
+[cols="2m,1,3",options="header"]
+|===
+| Property | Default | Meaning
+
+| ultima-nexus.tenancy.enabled
+| `false`
+| Master toggle. The auto-configuration backs off entirely when `false`.
+
+| ultima-nexus.tenancy.resolver
+| `HEADER`
+| Where the tenant is read from — `HEADER` (a request header) or `CLAIM` (the caller's validated token). See <<_resolving_the_tenant>>.
+
+| ultima-nexus.tenancy.header-name
+| `X-Tenant-Id`
+| Header read when `resolver = HEADER`; under `CLAIM`, a request whose header names another tenant than its token is refused.
+
+| ultima-nexus.tenancy.claim-name
+| `tenant_id`
+| Token claim read when `resolver = CLAIM`.
+
+| ultima-nexus.tenancy.strategy
+| `ROW_LEVEL`
+| Persistence isolation strategy — `ROW_LEVEL` or `SCHEMA`.
+
+| ultima-nexus.tenancy.default-schema
+| `public`
+| Schema a pooled connection resets to on release under `SCHEMA` isolation, and a name no tenant may select.
+|===
+
+== Cross-cutting integration
+
+Binding the tenant once at the edge lets every framework dimension reuse it:
+
+* *Caching* — `@Cached` on a `@TenantScoped` entity keeps the service tier: the by-id read goes through the tenant confinement on every call and serves only the row's payload from the cache, so a tenant never reads a row another tenant loaded. `@Cached(httpCacheControl = PUBLIC)` is a compile-time error, because a shared cache keys a reply by its URL alone; the default is a `private` `Cache-Control` header. Hibernate's second-level cache is keyed by tenant by Hibernate. Every reply names the tenant header in `Vary`, so a browser cache never answers one tenant's request with another tenant's reply. Code that caches through the `EntityCache` port gets tenant-prefixed keys when `ultima-nexus.cache.tenant.enabled = true`; enabling the tenancy runtime publishes the accessor that needs. See xref:cache.adoc[Caching].
+* *Logging* — the tenant is bound onto the logging MDC under `tenant.id`, so every log record emitted during the request carries it.
+* *Observability* — when Micrometer is on the classpath, every observation (the framework's per-CRUD-operation observations and `http.server.requests` alike) is stamped with a low-cardinality `tenant` dimension, queryable in metrics and traces. A request with no tenant is tagged `tenant=none`, keeping cardinality stable.
+* *CORS* — per-tenant allowed origins resolve against the same tenant. See xref:security.adoc#_per_tenant_cors[Per-tenant CORS].
+* *Domain events* — the tenant a write ran under follows its events to the consumer, both in-process and across a broker. See <<_tenant_aware_events>>.
+* *Background jobs* — a job runs under the tenant it was enqueued under, on both stacks and every job store. See <<_tenant_aware_jobs>>.
+
+[#_supported_stores]
+== Supported stores
+
+Four stores confine a tenant-scoped entity's rows; an entity that keeps its rows in none of them refuses the scope at compile time instead of generating an entity whose reads silently span every tenant. All four follow the fail-closed rule of the https://cheatsheetseries.owasp.org/cheatsheets/Multi_Tenant_Security_Cheat_Sheet.html[OWASP Multi-Tenant Security Cheat Sheet]: never fall back to an unscoped query.
+
+[cols="2,1,4",options="header"]
+|===
+| Store | `@TenantScoped` | What is guaranteed
+
+| JPA (`@PersistJpa`, or no `@Persist*` annotation)
+| `ROW_LEVEL` and `SCHEMA`
+| Hibernate fills and filters the `@TenantId` column, or routes the connection to the tenant's schema. The same holds for a Java record, a Kotlin class, a `@GenerateEntity` type and an entity declared inside `@GenerateApplication`. A request naming no tenant is refused with `400` (`tenant_required`) when its session opens (see <<_resolving_the_tenant>>).
+
+| Spring Data JDBC (`@PersistJdbc`)
+| `ROW_LEVEL` and `SCHEMA`
+| Under `SCHEMA` each tenant's rows live in a table of the tenant's own schema, the routing `DataSource` selects it for every connection, and every statement is refused with no tenant bound (see <<_schema_names>>). Under `ROW_LEVEL` the generated entity maps an insert-only `tenant_id` column (marked `@JdbcTenantColumn`) and the migration creates it. The generated adapter reads and writes only through operations confined by `JdbcTenancy`: every lookup, page, count, filter, full-text search, aggregate, existence check, update, compare-and-set write, delete, soft-delete transition, row lock, owner erasure and many-to-many pair states `tenant_id = <the request's tenant>`, and an insert writes it. A request naming no tenant is refused with `400` (`tenant_required`).
+
+| jOOQ (`@PersistJooq`)
+| `ROW_LEVEL` and `SCHEMA`
+| Under `SCHEMA` the tables render without their schema, so the routed connection decides which tenant's table a statement reaches, and a statement is refused with no tenant bound. Under `ROW_LEVEL` the open-source jOOQ edition has no tenant filter (row-level policies are a commercial feature), so the generated adapter states the tenant itself through `JooqTenancy`: every `WHERE` it renders on the table carries `tenant_id = <the request's tenant>`, every insert writes it, and the query executor's pages, counts and aggregates are confined. The upsert's update branch is confined too, so an id another tenant holds reads as absent instead of being overwritten. A request naming no tenant is refused with `400`.
+
+| JPA beside JDBC or jOOQ
+| `ROW_LEVEL` and `SCHEMA`
+| Under `ROW_LEVEL` every store confines by the same `tenant_id` column. Under `SCHEMA` every store runs on the one routing `DataSource`, so Hibernate and the JDBC or jOOQ statements reach the same tenant's schema.
+
+| R2DBC and the reactive transports (`@PersistR2dbc`, `@ExposeReactiveRest`, `@ExposeReactiveMessaging`)
+| `ROW_LEVEL` and `SCHEMA`
+| Under `ROW_LEVEL` the generated entity maps an insert-only `tenant_id` column (marked `@R2dbcTenantColumn`) and the migration creates it. The generated adapter runs every statement through `R2dbcTenancy`: the template it holds is the confined one, so every select, count, existence check, insert, update, delete, compare-and-set write, soft-delete transition, aggregate, projection, link pair and owner erasure states `tenant_id = <the pipeline's tenant>` and an insert writes it. The tenant is read when the statement is subscribed, never when it is assembled (see <<_reactive_tenancy>>), and a statement run with no tenant fails with `400` (`tenant_required`). Under `SCHEMA` the connection factory routes every checkout to the tenant's schema and the confined template refuses a statement with no tenant bound (see <<_schema_names>>).
+
+| No relational store (only HTTP, messaging or AI outputs)
+| Compile-time error
+| The entity keeps no rows any store confines.
+|===
+
+On every store that confines the rows, the guarantees hold for every route family, because each one reaches the rows through the confined adapter:
+
+* *Cross-tenant access answers `404`*, exactly like a missing row: a read, an update, a delete, a compare-and-set write and a soft delete or restore of another tenant's row change nothing.
+* *Lists, counts, filters, searches and aggregates* never include or total another tenant's rows; a filter combined with `OR` stays inside the tenant.
+* *References and links*: a write naming another tenant's row as a to-one reference or a many-to-many member is refused as a missing row, and a link pair is read, created and removed only when both rows are the caller's tenant's.
+* *The audit trail* (`/\{id}/history`) is served only after the entity's own by-id read has found the row in the caller's tenant; an exposed trail on an entity without `FIND_BY_ID` is a compile-time error. The history store reads a trail within the tenant it is asked for, and a read naming no tenant finds only trails recorded without one, never another tenant's.
+* *The trash* of a restorable entity (`GET \{base}/deleted`, `POST \{base}/\{id}/restore`) lists and restores the caller's tenant's deleted rows only, although those statements are native SQL (see above).
+* *Uniqueness is per tenant*: every unique constraint and unique index on a row-level tenant-scoped table leads with `tenant_id`, so two tenants may hold the same code and neither learns the other has it. This holds for the generated migration and for the schema Hibernate creates itself (`ddl-auto` `create`, `create-drop` or `update`): the generated JPA mapping declares the business key, every `@Unique` field, every `@Indexed(unique = true)` index and a field mapped with `@Column(unique = true)` as a table-level unique led by the tenant column, never as a column-level unique.
+* *Business keys are looked up within the tenant*: on a row-level tenant-scoped JPA entity a `@BusinessKey` is not a Hibernate `@NaturalId`, because Hibernate makes a natural id unique across the whole table. The generated repository finds the key with a JPQL query that Hibernate's tenant filter confines, so `/by-business-key/\{value}` answers the caller's tenant's row and `404` everywhere else. `@BusinessKey(cached = true)` on such an entity is a compile-time error: the natural-id cache serves natural-id lookups only. A `SCHEMA`-isolated entity keeps its uniques and its natural id as declared, each tenant having a table of its own. On Spring Data JDBC and jOOQ the lookup is read through the same tenant-confined template or table condition as every other read, so it too finds the caller's tenant's row only.
+* *A unique cannot live in a secondary table under row-level isolation*: the tenant column every unique leads with is in the owner table only, so a unique on a field stored in a secondary table (`@InSecondaryTable`, or `@Column(table = ...)` with `@Column(unique = true)`) would span two tables, which no table can hold. It is a compile-time error naming the field, the constraint and both tables; keep the field in the owner table, or isolate tenants by schema (`@TenantScoped(strategy = "SCHEMA")`). The same refusal covers any unique constraint or index whose fields are stored in different tables, tenant-scoped or not.
+* *The tenant comes from the request only*: it is read from the tenant runtime when the statement runs, never from the body, and the `tenant_id` column is never written after the insert.
+
+* *Files* (`@StoreFile`, under `ROW_LEVEL` and `SCHEMA`, with or without `dedupe = Dedupe.CHECKSUM`): every attachment route reads the row through the entity's own by-id read first, so another tenant's row answers `404` on the listing, a download, a byte range, an upload and a removal, and the many-owner lookup lists nothing for it; nothing is stored, removed or announced for a refused request. Every object is stored under its tenant's key prefix, the deduplication ledger is the tenant's own (a row per tenant and checksum, or a table in the tenant's schema), and `files reconcile` and the background derivation queues visit each tenant of the `TenantDirectory` under `SCHEMA`. See xref:file-storage.adoc#_multi_tenancy[File storage — Multi-tenancy].
+
+The tenancy runtime must be enabled (`ultima-nexus.tenancy.enabled=true`) for a JDBC, jOOQ or R2DBC tenant-scoped entity: its adapter needs the `TenantContext` bean, and without it the application fails to start rather than run unconfined.
+
+Defence in depth: application-level confinement can be backed by PostgreSQL row-level security (`ENABLE` and `FORCE ROW LEVEL SECURITY` with a policy on `tenant_id = current_setting('app.current_tenant')`, the setting established per transaction with `set_config(..., true)`, under a role that is neither a superuser nor `BYPASSRLS`). The framework does not install such policies; they are a deployment decision.
+
+[#_reactive_tenancy]
+=== Tenancy on the reactive stack
+
+A WebFlux application resolves the tenant at the edge and carries it in the Reactor context under `TenantPropagation.CONTEXT_KEY`, so tenant-aware logging, observations and CORS resolve there, and so does the R2DBC adapter. A reactive pipeline hops threads, so the adapter never reads the tenant while it assembles a statement: `R2dbcTenancy` reads it from the context of the pipeline that subscribes the statement, and only a pipeline whose context names no tenant falls back to the tenant bound to the subscribing thread (a scheduled task, a test seeding rows). A blank tenant counts as none, and the statement is refused with `TenantRequiredException`, which every transport answers as `400` (`tenant_required`).
+
+* *Every way into the table is confined*: the template a generated adapter, its query executor, aggregate executor, conditional writer, soft delete, projection reader, link port and owner eraser run through implements Spring Data's `R2dbcEntityOperations` and narrows its fluent `select`, `insert`, `update` and `delete` as well as its entity-taking operations, so no runtime helper has a path around the tenant. A statement given as a prepared operation, and an upsert, name no entity whose column could be stated: they are refused, never run unconfined.
+* *A helper cannot be built unconfined*: a runtime helper handed an unconfined template for a tenant-scoped entity refuses it when it is built, so a hand-written adapter fails at startup rather than reading every tenant's rows.
+* *Messaging*: a reactive consumer writes the tenant of the message into the context of the command it runs, so a write driven by a broker message runs under the tenant that produced it; a message naming no tenant runs with none, and is refused by a tenant-scoped store.
+* *Jobs, the audit trail, the vector store and webhook deliveries* carry the tenant as they do on the servlet stack (see <<_tenant_aware_jobs>>).
+* *References and links*: a write naming another tenant's row as a to-one reference or a link member is refused as a missing row, and a link pair is read, created and removed only when both rows are the caller's tenant's.
+* *Expiry*: an `@Expiry` purge is system work that removes expired rows of every tenant, as on the other stores.
+
+[#_tenant_aware_events]
+== Tenant-aware events
+
+A domain event is consumed away from the request thread — an asynchronous listener runs on a separate executor thread, and a broker consumer runs in a different process entirely. The tenant context is deliberately thread-confined and not inheritable, so without help neither consumer would know the tenant the write ran under. The framework carries it for you, per transport:
+
+* *In-process async* — when the tenancy runtime is active, the framework's asynchronous event executor restores the publishing thread's tenant onto each delivery thread (and clears it afterwards, so a pooled thread never leaks one delivery's tenant into the next). An `@OnEntityEvent` / `@Async @TransactionalEventListener` listener therefore resolves the same tenant the write committed under — a tenant-scoped repository or cache lookup on the listener thread is correct with no extra code.
+* *Across a broker* — the `EventMessage` envelope carries an optional `tenant` field, stamped from the active tenant when the message is published. It is metadata alongside the serialized entity, not part of the entity payload, so the entity schema is unchanged and a backend can route or filter on tenant without deserializing the body. A message-driven consumer re-establishes that tenant for the command's duration, so a write driven by a message from another process runs under the tenant that produced it.
+
+Both paths are automatic: enabling the tenancy runtime contributes the tenant restoration to the event executor and the message envelope, with no annotation or configuration on the entity beyond `@Events`. When tenancy is not enabled, events carry no tenant and behave exactly as before.
+
+A `Note` entity in the example application combines `@TenantScoped` with `@Events(async = true)`; a functional test creates a note as one tenant and asserts the asynchronous listener resolves that same tenant on its executor thread.
+
+[#_tenant_aware_jobs]
+== Tenant-aware background jobs
+
+A background job runs on a worker thread long after the request that asked for it, so it cannot read the request's tenant. The queue records the producer's tenant with the job when it is enqueued, and the worker binds that tenant around the handler and its retry and give-up callbacks, clearing it afterwards; on the reactive stack it is carried in the attempt's Reactor context as well. A handler that reads or writes tenant-scoped rows therefore needs no code of its own, and never reaches another tenant's rows. The guarantees follow the https://cheatsheetseries.owasp.org/cheatsheets/Multi_Tenant_Security_Cheat_Sheet.html[OWASP Multi-Tenant Security Cheat Sheet] on asynchronous work:
+
+* *The tenant comes from the producer's binding*, never from the request it builds: a request naming another tenant is refused.
+* *A job enqueued with no tenant runs with none* — a scheduled task, a startup hook — so a tenant-scoped store refuses it instead of reading every tenant's rows.
+* *Keys, dedupe keys, ordering and replacement are per tenant*, and a client reads, retries and cancels only its own tenant's jobs.
+* *Without the tenancy runtime* an instance refuses to run a job that carries a tenant, rather than run it unconfined.
+
+In the example application a `NoteDigestJob` reads a note through its tenant-scoped repository with no tenant code of its own; `NoteDigestTenantFT` asks for a digest as one tenant and sees the note found under that tenant, asks for the same note's digest as another tenant and sees nothing found, and reads the job's status as the other tenant to get `404`.
+
+Generated file derivations, which an upload enqueues, run under the uploader's tenant this way. A webhook delivery keeps the tenant of the event it delivers in its own delivery record.
+
+The vectors of a semantic collection indexed from an embedding source declared with `withTenantScope()` are stored under their tenant, and the semantic search over it ranks, counts and caches inside the request's tenant only: the pgvector store identifies a document by its tenant and its id and confines every search, listing, count, read and delete to one tenant, and a search of a tenant-scoped collection bound to no tenant is refused with `400 tenant_required`. Another tenant's hits, scores and counts are never observable. See xref:infrastructure:pgvector.adoc#_tenants[pgvector — Tenants] and xref:infrastructure:semantic-search.adoc#_tenant_scoped_collections[Semantic search — Tenant-scoped collections].
+
+Work that runs on a schedule over tenant-scoped rows runs once per tenant: a `@Schedule` on a `@TenantScoped` entity, and the AI enrichment and embedding sweeps of a source declared with `withTenantScope()`, run once for every tenant the application's `TenantDirectory` bean lists, each with that tenant bound, so they never read or write across tenants. A tenant whose run fails does not keep the next one from running. Such a schedule or source refuses to start without a directory. See xref:application:scheduling.adoc#tenant-scoped-schedules[Scheduling on a tenant-scoped entity], xref:infrastructure:ai-enrichment.adoc[AI enrichment] and xref:infrastructure:embedding-indexer.adoc[Embedding indexer].
+
+[source,java]
+----
+@Bean
+TenantDirectory tenantDirectory(final TenantRepository tenants) {
+
+    return tenants::findAllActiveIds;
+}
+----
+
+When `@GenerateTests` emits a `@DataJpaTest` persistence slice for a tenant-scoped entity, the slice imports a tenancy test configuration (`TenancyDataJpaTestConfig`) that supplies the per-thread tenant context, the Hibernate tenant resolver and the repository bootstrap scope, and binds a fixed test tenant around each test in `@BeforeTransaction` and `@AfterTransaction` methods: the slice opens each test's transaction, and with it the Hibernate session, before any `@BeforeEach` method runs. A hand-written slice binds its tenant the same way. The generated repository integration test therefore builds the multi-tenant `SessionFactory` and exercises the tenant-filtered reads and writes without any hand-written test fixture.
+
+Every other suite `@GenerateTests` emits for a tenant-scoped entity runs as one tenant on each transport it drives: the tenant header on REST, GraphQL, the htmx pages and the benchmarks, `--tenant` on the command line, the message's tenant on a broker, and the per-thread tenant context for its own seeding. Row-level entities also get two-tenant isolation suites proving another tenant cannot list, read, replace or delete a resource. See xref:test-generation.adoc#_suites_of_a_tenant_scoped_entity[Suites of a tenant-scoped entity].
+
+== Example application
+
+A complete worked example lives in
+`example-project/spring/tenancy/example-spring-tenancy`: a multi-tenant SaaS app
+where every entity is `@TenantScoped`, the tenant runtime is enabled globally,
+and a functional test creates data as one tenant and proves a second tenant
+never sees it. Its `Voucher` entity, with a business key and a `@Unique` label,
+proves in the schema Hibernate creates that two tenants may issue the same code,
+one tenant cannot issue it twice, the business-key lookup stays in the tenant,
+and the unique keys equal the generated migration's. Its `Shipment` entity is
+served over gRPC only: `ShipmentGrpcTenantFT` proves each procedure runs as the
+tenant the call's `x-tenant-id` metadata names, another tenant's shipment is
+`NOT_FOUND` to read, update and delete, the streamed listing holds only the
+caller's tenant, and a call naming no tenant is refused with `INVALID_ARGUMENT`.
+Its `Invitation` entity is expired nightly by a scheduled bulk action:
+`InvitationExpiryTenantFT` proves the run expires the invitations of both tenants
+its `TenantDirectory` lists and never touches those of a tenant it does not list.
+
+`example-project/spring/tenancy/example-spring-tenancy-relational` does the same
+over Spring Data JDBC and jOOQ: two tenants hold rows with the same unique codes,
+and its functional tests prove every route family confined per backend and a
+request naming no tenant refused. Its `Branch` (JDBC) and `Ledger` (jOOQ) also
+serve htmx screens. Its `ClaimTenantFT` runs the application under `CLAIM` with
+signed tokens: a row is missing to another tenant's token, a token naming no
+tenant is refused even with the header set, and a header disagreeing with the
+token is refused. Both examples also run the suites `@GenerateTests` emits for
+their tenant-scoped entities, the htmx frontend suites included: the JPA example
+under `HEADER`, the relational example under `CLAIM` (its build sets
+`-Aultimanexus.tenancy.resolver=CLAIM` and its test profile
+`ultima-nexus.tenancy.resolver = CLAIM`, while its hand-written header suites pin
+`HEADER`).
+
+`example-project/spring/tenancy/example-spring-tenancy-schema-jpa` runs the schema strategy over JPA (`Folder`, `FolderSchemaFT`): Hibernate borrows every connection from the routing data source, and its generated suites, the two-tenant isolation suites included, provision both tenants' schemas before they run. `example-project/spring/tenancy/example-spring-tenancy-schema` runs it over Spring Data JDBC (`Branch`, `Shipment`) and jOOQ (`Ledger`): every tenant's rows live in a schema of its own, two tenants hold rows with the same ids and unique codes, and its functional tests (`BranchSchemaFT`, `LedgerSchemaFT`) prove every route family served from the caller's own schema, another tenant's row `404`, nothing written to the default schema, and a request naming no tenant refused. `HostileTenantFT` proves a caller naming `public`, `pg_catalog`, `information_schema` or a name that is no plain identifier is refused before any connection is routed. `example-project/spring/tenancy/example-spring-tenancy-schema-reactive` does the same over R2DBC on the reactive stack (`ParcelSchemaFT`), through a pooled `ConnectionFactory` the tenant is selected on at every checkout.
+
+`example-project/spring/tenancy/example-spring-tenancy-reactive` serves tenant-scoped entities over R2DBC on the reactive stack under `ROW_LEVEL`: two tenants hold rows with the same unique codes, and its functional tests prove every route family confined and another tenant's row `404`: `DepotTenantFT` (REST, the filtered list, count and aggregate, the trash and the restore, the audit trail, the bulk delete, a request naming no tenant refused with `400`), `DepotMessagingTenantFT` (the broker consumers run under the message's tenant), `PalletTenantFT` (a reference to another tenant's depot refused, the file routes of its delivery note), `CarrierLinkTenantFT` (the many-to-many link) and `LaneGraphQlTenantFT` (GraphQL). The suites `@GenerateTests` emits for `Depot` run as one tenant and add the two-tenant isolation suites.
+
+NOTE: Because a single `@TenantScoped` entity switches the whole Hibernate
+`SessionFactory` into multi-tenant mode, and a session of that factory opens
+only under a tenant, every JPA read and write of such an application needs a
+tenant, its non-tenant entities included. Mix tenant-scoped and non-tenant
+entities only in an application whose tenant runtime is always enabled and
+whose every request names a tenant — a dedicated multi-tenant application (as
+in the example) is the cleanest shape.
+
+== See also
+
+* xref:security.adoc[Security] — per-tenant CORS and field-level authorization
+* xref:cache.adoc[Caching] — what `@Cached` keeps on a tenant-scoped entity
+* xref:annotations.adoc[Annotations] — the full annotation catalog

@@ -1,0 +1,147 @@
+= Test Starters
+:description: Pre-bundled test dependencies for Ultima Nexus JVM applications — one dependency per test type.
+
+Test starters aggregate all the framework test modules you need for each test type into a single dependency. Instead of importing individual test modules, add the corresponding starter to your build and get everything wired up.
+
+== Available Starters
+
+[cols="1,2"]
+|===
+| Starter | Description
+
+| `starter-spring-integration-test`
+| All integration test interfaces for data, service, web, and exception testing.
+
+| `starter-spring-reactive-test`
+| Reactor's `StepVerifier` and the `@WebFluxTest` slice that the generated unit and controller-slice tests of a reactive application run against. A reactive application declares it (compile-only, plus the unit and integration tiers); a blocking application never gets it.
+
+| `starter-spring-functional-test`
+| All functional test interfaces for full-stack CRUD and exception testing with Testcontainers.
+
+| `starter-spring-performance-test`
+| All performance benchmark base classes for adapter, Jackson, and endpoint testing with JMH.
+|===
+
+== Integration Test Starter
+
+The integration test starter bundles everything you need for `src/integrationTest/java`:
+
+=== What It Includes
+
+* `spring-data-readable-integration-test` -- repository find and exists tests
+* `spring-data-writable-integration-test` -- repository save and delete tests
+* `spring-service-readable-integration-test` -- service find and exists tests
+* `spring-service-writable-integration-test` -- service save, update, patch, delete tests
+* `spring-web-mvc-readable-integration-test` -- controller find and exists tests
+* `spring-web-mvc-writable-integration-test` -- controller save, update, patch, delete tests
+* `spring-web-mvc-exception-integration-test` -- exception handler tests
+* `spring-web-mvc-exception` -- the framework's exception handler for `@Import`
+* Mockito Core for `@MockitoBean` in controller tests
+* Spring Boot test slices: `spring-boot-data-jpa-test`, `spring-boot-jpa-test`, `spring-boot-webmvc-test`
+* H2 database (runtime) for in-memory JPA tests
+* JsonPath (runtime) for response body assertions
+
+=== Gradle Configuration
+
+[source,kotlin]
+----
+dependencies {
+    integrationTestImplementation(
+        "dev.daymor.ultimanexus.jvm:starter-spring-integration-test")
+}
+----
+
+== Functional Test Starter
+
+The functional test starter bundles everything you need for `src/functionalTest/java`:
+
+=== What It Includes
+
+* `spring-readable-functional-test` -- `FTFindByIdTest`, `FTExistsByIdTest`
+* `spring-writable-functional-test` -- `FTSaveTest`, `FTUpdateByIdTest`, `FTPatchByIdTest`, `FTDeleteByIdTest`
+* `spring-exception-functional-test` -- `FTExceptionHandlerTest`
+* `spring-http-client-functional-test` -- `HttpDownstreamTestConfig`, `HttpDownstream`, `FTHttpDownstreamTest`, `HttpClientStubTestConfig`, `RecordingHttpClientPort`
+* `spring-ai-functional-test` -- `AiStubTestConfig`, `RecordingAiPort`
+* `spring-web-mvc-exception` -- the framework's exception handler for `@Import`
+* `spring-boot-test` for `@SpringBootTest`
+* `spring-boot-resttestclient` for `@AutoConfigureRestTestClient`
+* JsonPath (runtime) for response body assertions
+
+The last two provide the outbound boundaries -- a real downstream HTTP server, or a recording substitute for the HTTP or model port -- so a test never depends on a service outside the build -- see xref:functional-tests.adoc[Functional Tests].
+
+NOTE: The `PostgresContainerTestConfig` and `FTTestBase` come from the `spring-functional-test` module, which is pulled in transitively.
+
+=== Gradle Configuration
+
+[source,kotlin]
+----
+dependencies {
+    functionalTestImplementation(
+        "dev.daymor.ultimanexus.jvm:starter-spring-functional-test")
+}
+----
+
+== Performance Test Starter
+
+The performance test starter bundles everything you need for `src/performanceTest/java`:
+
+=== What It Includes
+
+* `adapter-performance-test` -- `AbstractAdaptableBenchmark` for adapter chain benchmarks
+* `jackson-performance-test` -- `AbstractJacksonSerializeBenchmark`, `AbstractJacksonDeserializeBenchmark`
+* `spring-readable-performance-test` -- `AbstractPTReadableBenchmark` for GET/HEAD benchmarks
+* `spring-writable-performance-test` -- `AbstractPTWritableBenchmark` for POST/PUT/PATCH/DELETE benchmarks
+* JMH Core for benchmark annotations and runner
+* Jackson Databind for serializer benchmarks
+* Testcontainers PostgreSQL for real database during benchmarks
+* PostgreSQL JDBC driver (runtime)
+
+=== Gradle Configuration
+
+[source,kotlin]
+----
+dependencies {
+    performanceTestImplementation(
+        "dev.daymor.ultimanexus.jvm:starter-spring-performance-test")
+    performanceTestAnnotationProcessor(libs.jmh.generator.annprocess)
+}
+----
+
+NOTE: The JMH annotation processor must be added separately because annotation processors are not transitive.
+
+== Choosing Between Starters and Individual Modules
+
+[cols="1,1"]
+|===
+| Scenario | Approach
+
+| Standard REST API project with all test types
+| Use the starters -- one dependency per test type.
+
+| Only need repository integration tests
+| Import `spring-data-readable-integration-test` and/or `spring-data-writable-integration-test` directly.
+
+| Custom test infrastructure with selective tests
+| Import individual modules and compose your own test classes.
+|===
+
+== Complete Build Example
+
+A typical `build.gradle.kts` for an application module that uses all three starters:
+
+[source,kotlin]
+----
+dependencies {
+    // Application dependencies
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-base")
+
+    // Test starters
+    integrationTestImplementation(
+        "dev.daymor.ultimanexus.jvm:starter-spring-integration-test")
+    functionalTestImplementation(
+        "dev.daymor.ultimanexus.jvm:starter-spring-functional-test")
+    performanceTestImplementation(
+        "dev.daymor.ultimanexus.jvm:starter-spring-performance-test")
+    performanceTestAnnotationProcessor(libs.jmh.generator.annprocess)
+}
+----

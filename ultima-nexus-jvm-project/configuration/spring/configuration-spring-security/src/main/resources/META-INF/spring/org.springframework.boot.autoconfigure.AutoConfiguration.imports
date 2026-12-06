@@ -1,0 +1,5 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.security.SecurityAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.ReactiveSecurityAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.MethodSecurityAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.ReactiveMethodSecurityAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.SystemActorAutoConfig

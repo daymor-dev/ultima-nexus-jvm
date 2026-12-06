@@ -1,0 +1,150 @@
+= Row retention with @Expires
+:description: Delete the expired rows of an entity with a generated, scheduled, cluster-locked batch purge on the blocking and the reactive stack.
+:toc:
+:toclevels: 3
+
+Tokens, sign-in attempts and one-time states are written once and are worthless after a while.
+Left alone they grow a table without bound, and the hand-written purge that usually follows is the same few lines in every store: a scheduled task, a cutoff, a delete.
+`@Expires` states the rule once, on the entity, and the framework generates the task.
+
+[source,java]
+----
+@GenerateStack
+@Expires(field = "attemptedAt", after = "P1D", name = "login-attempt-expiry")
+public record LoginAttempt(@Nullable UUID id, String address, @Indexed Instant attemptedAt) {}
+----
+
+The generated `LoginAttemptExpiryRegistrar` registers a purge of the `login_attempt` table with the scheduling port (see xref:scheduling.adoc[Scheduling]).
+It therefore runs like every other scheduled task: claimed by one instance of a cluster when a lock backend is configured, never overlapping a run still going, retunable by name, and startable on demand with `runNow("login-attempt-expiry")`.
+
+== What is deleted
+
+`field` names the record component the purge compares.
+It is either the moment a row expires (`after` left at `PT0S`: a token valid until `expiresAt`) or the moment it was written, with `after` the retention (`after = "P30D"` on a `createdAt`).
+A row is deleted when its field is older than _now minus the retention_.
+The field must be an `Instant`, `OffsetDateTime`, `LocalDateTime` or `LocalDate`.
+
+A row whose field is not past the cutoff is never deleted.
+Each batch selects the keys of the oldest expired rows and deletes exactly those keys, repeating the expiry test in the `DELETE`, so a row that stopped being expired between the two statements survives.
+
+The purge works on the table directly, once per table and across tenants.
+It runs as the system rather than as a user, so row ownership and tenant filters do not narrow it, and it raises no domain events and writes no history.
+Children are removed by the database's own foreign-key cascade; without one the delete fails and the run is recorded as `FAILED`.
+
+== Rows spent before they expire
+
+A refresh token that was rotated or revoked, a one-time code that was already used: the row authorises nothing any more, long before its `expiresAt`.
+`spent` names the record component that says so, and the same purge deletes those rows too, as a second rule with its own bounded batches.
+
+[source,java]
+----
+@GenerateStack
+@Expires(field = "expiresAt", spent = "revoked", name = "refresh-token-expiry")
+public record RefreshToken(@Nullable UUID id, String hash, @Indexed Instant expiresAt, @Indexed boolean revoked, ...) {}
+
+@GenerateStack
+@Expires(field = "expiresAt", spent = "consumedAt", spentAfter = "PT5M", name = "one-time-code-expiry")
+public record OneTimeCode(@Nullable UUID id, @Indexed Instant expiresAt, @Indexed @Nullable Instant consumedAt, ...) {}
+----
+
+* A `boolean` (or `Boolean`) component marks a row spent when it is true; the row is deleted at once.
+* A nullable temporal component marks a row spent once it is set, and the row is kept for `spentAfter` past that moment, so a token consumed a minute ago can still be recognised as spent when someone presents it again. A `spentAfter` on a boolean is refused at build time, because a flag has no moment to count from.
+* The spent component must carry `@Indexed`, like the expiry field.
+* Like the expiry rule, the delete repeats the test (`revoked = TRUE`, or `consumed_at < cutoff`), so a row that stopped being spent between the select and the delete survives. A row that is neither expired nor spent is never deleted.
+
+== Parents that lost their children
+
+A sign-in session whose last refresh token is gone authorises nothing either, and no time field says so.
+`@PurgeChildless` is declared on the *parent*, with the relationship: the child entity and the to-one property through which it points at the parent.
+
+[source,java]
+----
+@GenerateStack
+@PurgeChildless(
+    field = "createdAt", after = "PT1H", name = "sign-in-session-childless",
+    children = @PurgeChildless.Child(type = RefreshToken.class, via = "session"))
+public record SignInSession(@Nullable UUID id, String subject, @Indexed Instant createdAt) {}
+----
+
+The generated `SignInSessionChildlessRegistrar` schedules the purge exactly like the `@Expires` one (cluster lock, no overlap, retune by name, `runNow`, blocking and reactive).
+Each batch selects the oldest parents that have no row in any child table and deletes exactly those, repeating the `NOT EXISTS` test in the `DELETE`.
+
+Races are closed by design rather than by luck:
+
+* A parent is written before its first child, so a parent younger than the grace (`after`, default `PT1H`, never zero) is never taken. That is why the parent's creation field is required and must be `@Indexed`.
+* A parent that gains a child between the select and the delete survives, because the delete repeats the test; the foreign key the framework creates from the child to the parent (`ON DELETE RESTRICT` for a required reference) refuses it as well.
+* A parent with several child kinds is deleted only when none of them has a row pointing at it.
+* The child property is checked at build time: the child must be a `@GenerateStack` entity, the property must exist and must point at the parent. The foreign-key column is already indexed by the framework.
+
+The purge that deletes the children and the one that deletes the parent are separate schedules; a sign-in is removed in the run after its last token was, which is why the grace and the cadence are tuned together.
+
+== What a purge says it did
+
+Each purge reports its result with the run: `NOTHING_PENDING` when nothing had expired, `COMPLETED` with the `deleted` and `batches` counts, `PARTIAL` when the batch limit stopped the run with expired rows left (the next run continues).
+The run-now route and the `lastRun` of the schedule listing show it, so a purge that deleted nothing is not mistaken for one that did not run: see xref:scheduling.adoc#run-detail[What a run did].
+
+== Safe on a large table
+
+A purge is bounded by construction.
+One run issues at most `maxBatches` delete statements of at most `batchSize` rows per rule (expired rows, spent rows, childless parents), so it deletes at most `batchSize * maxBatches` rows per rule and a table that has fallen far behind is worked off over several runs instead of one statement that locks it.
+Both limits are capped (1 to 10 000), and a value outside the cap stops the build, or the application at start-up when it comes from configuration.
+
+The oldest rows go first and the field must carry `@Indexed`: a purge that scanned the table on every run would be the load it exists to relieve, so a missing index is a build error.
+
+Every run logs the rows it deleted and the batches it used, and warns when it stopped at its limit with expired rows left, which is the sign to raise the cadence or the limits.
+The outcome of each run (`SUCCEEDED`, `FAILED`, `NOT_OWNED`) is the `ScheduleRun` of the schedule.
+
+== Blocking and reactive
+
+A blocking entity registers a task that runs the purge over a `JdbcClient`, one runtime for the JPA, Spring Data JDBC and jOOQ stacks alike.
+A reactive entity registers the purge as a publisher over a `DatabaseClient`; the backend subscribes to it on each firing and no thread blocks for the run.
+`starter-spring-base` brings `jdbc-expiry` and `starter-spring-reactive` brings `r2dbc-expiry`, so nothing else is declared.
+
+== Tuning per environment
+
+The annotation names the purge and fixes its defaults; the environment retunes it under `ultima-nexus.schedule.tasks.<name>.*`, next to the cadence keys of xref:scheduling.adoc#configuration[Scheduling].
+A configured value always wins over the declared one, and a member left unset keeps the declared value.
+
+[source,properties]
+----
+ultima-nexus.schedule.tasks.login-attempt-expiry.cron=0 */10 * * * *
+ultima-nexus.schedule.tasks.login-attempt-expiry.retention=7d
+ultima-nexus.schedule.tasks.login-attempt-expiry.batch-size=500
+ultima-nexus.schedule.tasks.login-attempt-expiry.max-batches=20
+ultima-nexus.schedule.tasks.login-attempt-expiry.enabled=false
+----
+
+[cols="2,3"]
+|===
+| Key | Effect
+
+| `…tasks.<name>.retention`
+| How long past its field a row is kept. `0s` deletes a row as soon as its field has passed; a negative value is refused.
+
+| `…tasks.<name>.spent-retention`
+| How long a row marked spent by a moment is kept past it. `0s` deletes it at once; a negative value is refused. For `@PurgeChildless`, `retention` is the grace a parent must outlive.
+
+| `…tasks.<name>.batch-size`
+| The most rows one delete statement removes, 1 to 10 000.
+
+| `…tasks.<name>.max-batches`
+| The most delete statements one run issues, 1 to 10 000.
+
+| `…tasks.<name>.cron`, `enabled`, `zone`, …
+| The cadence and switch keys of every schedule.
+|===
+
+A test can keep the cadence from ever firing (`cron=0 0 0 1 1 *`), retune the limits to a handful of rows, and start each run itself with `runNow`.
+Supplying an `ExpiryPolicies` bean of your own replaces the property-based resolver.
+
+== On more than one instance
+
+A due moment is reached by every instance at once.
+With a `ScheduleLockPort` (the ShedLock backend, see xref:scheduling.adoc#running-on-more-than-one-instance[Running on more than one instance]) only one instance runs the purge and the others record `NOT_OWNED`.
+Note that an explicit `runNow` does not take the lock.
+
+== Examples
+
+* `example-spring-schedule` declares `LoginAttempt` on the blocking stack. `LoginAttemptExpiryFT` proves that an attempt within its retention is never deleted and that a run deletes at most `batch-size * max-batches` rows, so a backlog is worked off over several runs; `LoginAttemptExpiryLockFT` proves that while another instance holds the lease the due runs are `NOT_OWNED` and delete nothing, and that the next run after the lease is released does.
+* `example-spring-action-reactive` does the same over R2DBC with the same two tests.
+* Both examples also declare `RefreshToken` and `SignInSession`. `SessionPurgeFT` proves that a revoked (blocking) or consumed (reactive, after `spent-retention`) token is deleted before it expires while a live one is not, that a sign-in without tokens is deleted while one with a token or inside its grace is not, and that a sign-in goes in the run after its last token was purged.

@@ -1,0 +1,9 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_memo id uuid not null, text varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+002 create_budget id uuid not null, title varchar(255) not null, amount numeric not null, PRIMARY KEY (id)
+003 alter_budget account_number varchar(255)
+004 create_bookmark id uuid not null, url varchar(255) not null, "owner" varchar(255), notebook_id uuid not null, PRIMARY KEY (id), INDEX idx_bookmark_notebook_id (notebook_id)
+005 alter_memo notebook_id uuid, section varchar(255), INDEX idx_memo_notebook_id (notebook_id)
+006 create_notebook id uuid not null, title varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+007 add_foreign_keys fk_bookmark_notebook_id FOREIGN KEY (notebook_id) REFERENCES notebook (id) ON DELETE RESTRICT, fk_memo_notebook_id FOREIGN KEY (notebook_id) REFERENCES notebook (id) ON DELETE SET NULL

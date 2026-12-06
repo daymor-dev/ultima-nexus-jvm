@@ -1,0 +1,627 @@
+= PATCH Strategies
+:description: Configure how generated CRUD endpoints accept partial updates -- partial-DTO merge, RFC 7396 Merge Patch, and RFC 6902 JSON Patch.
+
+The `@Patch` annotation customises the partial-update surface of every `@GenerateStack` (and `@GenerateApplication`) entity.
+The framework recognises three wire-format strategies, each paired with a distinct HTTP `Content-Type`:
+
+[cols="1,2,2"]
+|===
+| Strategy | Wire format | Reference
+
+| `MERGE_DTO`
+| `application/json` (a partial DTO)
+| Framework default for `MERGE_DTO`-only setups -- a partial DTO with the same shape as the full update payload
+
+| `MERGE_PATCH`
+| `application/merge-patch+json`
+| https://datatracker.ietf.org/doc/html/rfc7396[RFC 7396 -- JSON Merge Patch]
+
+| `JSON_PATCH`
+| `application/json-patch+json`
+| https://datatracker.ietf.org/doc/html/rfc6902[RFC 6902 -- JSON Patch] (uses https://datatracker.ietf.org/doc/html/rfc6901[RFC 6901 -- JSON Pointer])
+|===
+
+A `@GenerateStack` entity that requests `PATCH_BY_ID` and carries a bare `@Patch` accepts all three strategies -- partial DTO (`application/json`), RFC 7396 Merge Patch (`application/merge-patch+json`), and RFC 6902 JSON Patch (`application/json-patch+json`) -- with RFC 7396 deletion semantics on `null` under `MERGE_DTO`. Narrow `allowed` per entity to refuse a specific wire format.
+The same `PATCH /\{id}` endpoint accepts every enabled strategy; the controller picks the right strategy per request based on the incoming `Content-Type` header.
+
+== Picking a Strategy
+
+No single strategy is universally correct -- the right choice depends on the entity's domain shape:
+
+[cols="1,2,2"]
+|===
+| Strategy | When to pick it | When to avoid it
+
+| `MERGE_DTO`
+| You want the simplest possible client experience and no client tooling. A field the body omits is left alone, as RFC 7396 requires — and because a typed partial cannot tell an omitted field from one set to `null`, a `null` is left alone too, under both `MergeNullSemantic.DELETE` (the default) and `IGNORE`; `REJECT` refuses a `null`. To clear a field, send a merge patch or a JSON Patch, whose bodies carry presence.
+| You need to allow `null` as a meaningful stored value AND every PATCH client should preserve the column unchanged when omitting the field.
+
+| `MERGE_PATCH`
+| The resource is tree-shaped (scalars + nested embeddables) and `null` is **never** a meaningful stored value. RFC 7396 deletion semantics: `null` clears the field, omitted means "leave alone", arrays are replaced wholesale.
+| The entity has element-collections that need element-wise updates -- arrays are wholesale-replaced under MERGE_PATCH. The entity has columns where `null` is a legitimate stored state.
+
+| `JSON_PATCH`
+| The resource has element-collection fields that need indexed updates (`add`, `remove`, `replace` at a specific position), or you want auditable wire-format change logs, or you need conditional updates via `op:test`.
+| Casual clients writing patches by hand. Single-field updates -- the verbosity overhead dominates.
+|===
+
+[TIP]
+====
+The default already enables all three strategies, so a bare `@Patch` lets clients pick the wire format that fits their needs without any per-entity configuration. Narrow the `allowed` list only when a specific resource cannot safely accept one of the formats.
+====
+
+== Annotation Examples
+
+=== Default -- bare opt-in
+
+A bare `@Patch` accepts all three strategies (partial DTO, RFC 7396 Merge Patch, RFC 6902 JSON Patch). `MERGE_DTO` is the bare-`application/json` fallback and applies RFC 7396 deletion semantics on `null` (a `null`-valued field deletes the corresponding column).
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+import dev.daymor.ultimanexus.jvm.annotation.Patch;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateStack
+@Patch  // accepts all three Content-Types; null under MERGE_DTO means "delete" (RFC 7396-aligned)
+public record Company(@Nullable UUID id, String name) {}
+----
+
+=== Single strategy via shorthand
+
+The `value` attribute auto-narrows `allowed` to the singleton when `allowed` is left at its default:
+
+[source,java]
+----
+@GenerateStack
+@Patch(PatchStrategy.JSON_PATCH)
+public record AuditLog(@Nullable UUID id, String message, List<String> tags) {}
+----
+
+Equivalent to:
+
+[source,java]
+----
+@Patch(value = PatchStrategy.JSON_PATCH, allowed = { PatchStrategy.JSON_PATCH })
+----
+
+=== Narrowing the accepted strategies
+
+The default `allowed` covers all three strategies; explicitly list a subset to refuse a wire format the resource cannot safely accept (for example, dropping `JSON_PATCH` on a resource whose element-collection invariants the indexed-update operations would violate).
+
+[source,java]
+----
+@GenerateStack
+@Patch(allowed = {
+    PatchStrategy.MERGE_DTO, PatchStrategy.MERGE_PATCH
+})
+public record Article(@Nullable UUID id, String title, @Nullable String draftBody) {}
+----
+
+The generated controller advertises every accepted `Content-Type` in its `consumes` clause; requests carrying any other `Content-Type` receive HTTP 415 with an `application/problem+json` body listing the accepted set.
+
+=== Strict null-semantic for typed APIs
+
+[source,java]
+----
+@GenerateStack
+@Patch(mergeNullSemantic = MergeNullSemantic.REJECT)
+public record Account(@Nullable UUID id, String email, @Nullable String displayName) {}
+----
+
+Pair with DTO `JsonNullable<T>` field wrappers when the wire format must distinguish "absent" from "present-with-null".
+
+== Strategy Reference
+
+=== `MERGE_DTO` -- partial-DTO merge
+
+Wire format: `application/json`.
+
+The request body is deserialised into the same DTO shape as the full update.
+Fields with `null` values are interpreted according to the entity's `MergeNullSemantic` policy:
+
+[cols="1,2"]
+|===
+| `MergeNullSemantic` | Meaning of `null` on the wire
+
+| `DELETE` (default)
+| The corresponding column is set to NULL. RFC 7396 semantics over the plain `application/json` wire format -- aligns with `MERGE_PATCH` so that a client can switch `Content-Type` without observing a different null-handling policy.
+
+| `IGNORE`
+| The corresponding column is left unchanged. Use when the entity has nullable columns whose stored NULL state must be reachable from the partial-DTO wire format. The trade-off: a client cannot clear a nullable field through this strategy.
+
+| `REJECT`
+| The request is rejected with HTTP 400. The strictest semantic -- useful when DTO fields use `JsonNullable<T>` wrappers so that "absent" and "present-with-null" are encoded distinctly.
+|===
+
+[NOTE]
+====
+The "null paradox" of partial-DTO PATCH is well-known: in Java, an absent field and a field explicitly set to `null` both materialise as `null` after deserialisation, with no built-in way to tell them apart.
+The three `MergeNullSemantic` values pick one of the three coherent answers.
+====
+
+=== `MERGE_PATCH` -- RFC 7396 JSON Merge Patch
+
+Wire format: `application/merge-patch+json`.
+
+The request body is a partial JSON document interpreted per RFC 7396:
+
+* A field set to `null` is "delete this field" (set the column to NULL).
+* A field omitted from the document is "leave this field alone".
+* Arrays are replaced wholesale -- there is no element-wise patch operation.
+* Nested objects are merged recursively (deep-merge for embeddable fields).
+
+[source]
+----
+PATCH /companies/123abc
+Content-Type: application/merge-patch+json
+
+{
+  "name": "Acme Corp Updated",
+  "address": {
+    "city": "New York"
+  },
+  "displayName": null
+}
+----
+
+In this example, `name` is replaced, `address.city` is updated while sibling fields (`address.street`, `address.zip`) are preserved, and `displayName` is set to NULL.
+
+[IMPORTANT]
+====
+**Relationship-field MERGE_PATCH is rejected by default.** The framework cleanly rejects relationship fields (`@OneToMany`, `@ManyToMany`, `@ManyToOne`) under MERGE_PATCH with a diagnostic that points to sub-resource endpoints (e.g. `POST /companies/123/tags/\{tagId}`). Cross-aggregate edits go through the related aggregate's own controller.
+
+**Opt-in wholesale-replace via `@Relationship(patchable = true)`** -- collection relationships (`@OneToMany`, `@ManyToMany`) annotated with `patchable = true` accept a JSON:API-shaped wholesale replacement under MERGE_PATCH:
+
+[source,json]
+----
+{ "tags": [ { "id": "0190-..." }, { "id": "0190-..." } ] }
+----
+
+The framework loads each id via `EntityManager.find(...)` and rewrites the parent's collection in one transaction; Hibernate diff-tracks the join-table mutations (per-row DELETE/INSERT). Wire elements MUST be objects containing only an `id` member; nested-object writes (e.g. `{"label":"premium"}`) are rejected. A `null` value clears the collection. An `id` that does not resolve to an existing target row is rejected with HTTP 400 and a diagnostic naming the missing id (`"No <Type> exists for id <id>"`); the whole transaction rolls back atomically, leaving the parent's existing collection untouched. Singular relationships (`@ManyToOne`, `@OneToOne`) ignore `patchable` and always accept FK-swap regardless of the flag.
+====
+
+=== `JSON_PATCH` -- RFC 6902 JSON Patch
+
+Wire format: `application/json-patch+json`.
+
+The request body is an ordered array of operations targeting JSON Pointer paths within the resource.
+Six verbs are supported: `add`, `remove`, `replace`, `move`, `copy`, `test`.
+
+[source]
+----
+PATCH /companies/123abc
+Content-Type: application/json-patch+json
+
+[
+  { "op": "test", "path": "/name", "value": "Acme Corp" },
+  { "op": "replace", "path": "/name", "value": "Acme Corporation" },
+  { "op": "add", "path": "/aliases/-", "value": "Acme Inc" },
+  { "op": "remove", "path": "/aliases/0" },
+  { "op": "replace", "path": "/address/city", "value": "Boston" }
+]
+----
+
+NOTE: `remove` cannot apply to a primitive field. A primitive has no absent state to remove to, so the operation is rejected rather than silently writing a default; make the field a wrapper type if it needs to be removable.
+
+== On the reactive stack
+
+Everything on this page applies unchanged to a reactive entity. The wire formats, the strategy allow-list, and the per-entity merge behaviour are transport-neutral — the parser takes a body and a content type, neither of which knows whether a servlet or a reactive controller is asking — so the reactive stack reuses that machinery rather than carrying a parallel copy. Only the composition around it is reactive: the load, the precondition check, the merge and the persist compose on one publisher inside one read-write reactive transaction. See xref:reactive.adoc[Reactive Stack].
+
+Operations execute in order; the entire request is atomic.
+A failure on any operation rolls back the transaction.
+The `test` operation succeeds when the value at the pointer matches per RFC 6902 §4.6 mathematical equivalence (e.g. `1` equals `1.00`); a failed `test` returns HTTP 400 Bad Request per RFC 6902 §5 ("If a normative requirement is violated by a JSON Patch document ... the server MAY indicate the failure with an error of `400 Bad Request`").
+The `application/problem+json` body identifies the failed operation, the pointer, and the expected value so the client can diagnose the precondition mismatch.
+
+=== JSON Pointer paths
+
+Paths follow RFC 6901:
+
+[cols="1,2"]
+|===
+| Pointer | Resolves to
+
+| `/name`
+| Top-level scalar field `name`
+
+| `/address/city`
+| Nested field `city` inside the embeddable `address`
+
+| `/aliases/0`
+| First element of the indexed `List<String>` field `aliases`
+
+| `/aliases/-`
+| Append target for `add` operations on `aliases`
+|===
+
+=== Element-collection support
+
+Indexed list operations are supported on `List<T>`-shaped `@ElementCollection` fields:
+
+[cols="1,2"]
+|===
+| Operation | Behaviour
+
+| `add /list/-`
+| Append at end (uses RFC 6901's append marker `-`).
+
+| `add /list/N`
+| Insert at index `N` (existing elements shift right). Range `[0, length]` inclusive.
+
+| `replace /list/N`
+| Set at index `N`. Range `[0, length-1]` -- `replace` at `length` works as `add`-equivalent.
+
+| `remove /list/N`
+| Remove + shift left. Range `[0, length-1]`.
+
+| `replace /list [...]`, `add /list [...]`
+| Wholesale-replace -- the field is overwritten with the wire array (RFC 6902 §4.1 / §4.3). The wire value MUST be a JSON array; non-array values return HTTP 400. `add` and `replace` are equivalent at the leaf.
+
+| `replace /list null`, `add /list null`
+| Clears the field (sets it to `null`).
+
+| `remove /list`
+| Clears the field (sets it to `null` per RFC 6902 §4.2).
+|===
+
+NOTE: Whole-list operations on `List<Embeddable>` are not yet supported -- use the indexed `/N` or `/-` access for embeddable elements.
+
+=== `Set<T>` element-collections
+
+`Set<T>` `@ElementCollection` fields support PATCH via JSON Merge Patch (RFC 7396) only -- the wire array is wholesale-replaced into a `LinkedHashSet`:
+
+[source,json]
+----
+{ "categories": ["gold", "silver", "platinum"] }
+----
+
+[cols="1,2"]
+|===
+| Wire format | Behaviour
+
+| `application/merge-patch+json` body `{"categories": [...]}`
+| Wholesale-replaces the set with the wire array elements (RFC 7396 §1 -- arrays in Merge Patch are always wholesale-replaced regardless of the underlying collection shape). Each wire element is coerced through the same scalar pipeline used by other `@ElementCollection` fields (`String`, `UUID`, `Integer`, `BigDecimal`, enum, ...).
+
+| `application/merge-patch+json` body `{"categories": null}`
+| Clears the set entirely.
+
+| `application/merge-patch+json` body `{"categories": "not-an-array"}`
+| HTTP 400 -- the wire value MUST be a JSON array or null.
+
+| `application/json-patch+json` `add /categories/-`, `replace /categories/0`, `remove /categories/N`, ...
+| HTTP 400 with the diagnostic `"sets have no positional semantics. Use Merge Patch (application/merge-patch+json) to wholesale-replace the set, or convert the field to List<> for indexed JSON Patch operations"`. Sets are unordered so RFC 6902 array indices are meaningless on them.
+|===
+
+[NOTE]
+====
+**Use `List<T>` only when indexed JSON Patch operations are required.** A `List<T>` `@ElementCollection` annotated with `@OrderColumn` accepts the full RFC 6902 array verbs (`add /aliases/-`, `replace /aliases/0`, `remove /aliases/2`) at the cost of carrying an order column in the join table. `Set<T>` is the right shape when element identity matters but order does not -- the Merge Patch wholesale-replace path works the same for both shapes.
+====
+
+[NOTE]
+====
+**`@ElementCollection` fields nested inside an `@Embeddable` are fully patchable** -- e.g. `@Embeddable Address { List<String> phoneNumbers; }` referenced from an entity field `address` accepts `replace /address/phoneNumbers/0`, `add /address/phoneNumbers/-`, `remove /address/phoneNumbers/0`, and the whole-list ops at `/address/phoneNumbers`.
+The generated embeddable carries the JPA collection annotations (`@ElementCollection`, `@CollectionTable`, `@JoinColumn`, `@OrderColumn` for `List<T>`) with the collection table joining back to the owner entity's identity column per the JPA-spec behaviour for collections nested in an embeddable.
+`Set<T>` nested inside an `@Embeddable` accepts the same JSON Merge Patch wholesale-replace as the entity-level case (`{"address": {"tags": [...]}}`) and rejects indexed JSON Patch operations with the same diagnostic. `List<Embeddable>` nested inside an `@Embeddable` is still rejected (embeddable-list whole-replace is not yet emitted).
+====
+
+[TIP]
+====
+The processor emits a compile-time **warning** for any `List<T>` `@ElementCollection` field without `@OrderColumn` when the entity's `@Patch.allowed` includes `JSON_PATCH` or `MERGE_PATCH`.
+Without `@OrderColumn`, Hibernate does not preserve list order across save/load, which makes indexed JSON Patch ops non-deterministic.
+====
+
+=== Relationship support
+
+Singular relationships (`@ManyToOne`, `@OneToOne`) accept `add`, `replace`, `remove`, and `test` at the relationship leaf. Sub-paths under the relationship (e.g. `replace /department/title`) are rejected -- PATCH the related resource via its own endpoint instead.
+
+[cols="1,2"]
+|===
+| Operation | Behaviour
+
+| `replace /rel null`, `add /rel null`
+| Clears the FK (sets it to `null`).
+
+| `replace /rel {"id": "..."}`, `add /rel {"id": "..."}`
+| Loads the target entity for the given id via `EntityManager.find(...)` and assigns it to the field. The wire object MUST contain only the `id` member -- any additional members return HTTP 400 (cross-aggregate edits must go through the related aggregate's own controller). The id value is type-coerced at runtime via the target's JPA metamodel-declared id type, so callers can pass either a string or a numeric/UUID literal as appropriate. An id that does not resolve to an existing row returns HTTP 400 with `"No <Type> exists for id <id>"`; the transaction rolls back leaving the existing FK untouched.
+
+| `remove /rel`
+| Clears the FK (sets it to `null`).
+
+| `test /rel null`
+| Succeeds when the FK is unassigned.
+
+| `test /rel {"id": "..."}`
+| Succeeds when the assigned target's id (compared as a string) equals the wire id.
+|===
+
+Collection relationships (`@OneToMany`, `@ManyToMany`) are rejected wholesale under JSON Patch by default -- use the relationship's link/unlink sub-resource endpoints to manage them.
+
+=== Collection-relationship wholesale-replace via `@Relationship(patchable = true)`
+
+Annotate the collection relationship with `patchable = true` to opt into JSON:API-shaped wholesale replacement under JSON Patch:
+
+[source,java]
+----
+@Relationship(type = RelationshipType.MANY_TO_MANY, patchable = true)
+@Nullable Set<Tag> tags
+----
+
+The generated applier accepts:
+
+[cols="1,2"]
+|===
+| Operation | Behaviour
+
+| `replace /tags [{"id":"..."}, ...]`
+| Wholesale-replaces the parent's join-table entries: every wire id is loaded via `EntityManager.find(targetClass, id)`, the parent's collection is cleared, and the resolved entities are added back. Hibernate emits per-row diff DELETEs for removed mappings and per-row INSERTs for added ones at flush time. Wire elements MUST be objects containing only an `id` member; nested-object writes (e.g. `{"label":"premium"}`) return HTTP 400. An id that does not resolve to an existing row returns HTTP 400 with `"No <Type> exists for id <id>"`; the whole replace operation rolls back atomically, leaving the parent's existing collection unchanged.
+
+| `add /tags [{"id":"..."}, ...]`
+| Identical to `replace /tags` -- the path targets the whole collection, not an indexed slot, so RFC 6902 §4.1 wholesale semantics apply.
+
+| `remove /tags`
+| Clears the join-table entries by replacing the collection with an empty set. Hibernate emits per-row DELETEs for each removed mapping.
+
+| `test /tags ...`
+| Currently rejected. A future lift may add cross-aggregate identity comparison.
+|===
+
+=== How each store persists a patched collection
+
+The applier builds the replacement collection from the wire ids alone: each member is an id-only stub of the related type, and persistence treats the collection as a set of ids (a `null` collection on a write means "not supplied" and changes nothing; an empty one clears it). What differs is who writes it:
+
+[cols="1,3"]
+|===
+| Store | Behaviour
+
+| JPA
+| Hibernate diffs the join table (or, for an inverse `@OneToMany`, the applier re-points the children's foreign key through the entity manager) as described above. An id that resolves to no row is `400`.
+
+| Spring Data JDBC
+| A `@ManyToMany` is held in a transient `Set` of the related entity (or related model); after the owner row is stored, in the same transaction, the generated adapter replaces the owner's rows of the join table `<owner>_<target>` (columns `<owner>_id`, `<target>_id`) with the ids carried. A member the caller cannot reach (absent, or another tenant's row) answers `400` and nothing is written, as on every other store. A `@OneToMany` is the aggregate's own child collection, written and deleted with its owner; replacing it from ids would store each child as an empty stub, so `patchable = true` on it is a compile-time error. Patch the children through their own endpoints.
+
+| jOOQ
+| A `@ManyToMany` join table is rewritten by the adapter on every write that carries the collection. A `patchable` `@OneToMany` re-parents the children by foreign key: the owner's other children are detached (`<child>.<field>_id = NULL`; a `NOT NULL` column refuses it and the write fails with nothing stored) and the given ones attached. A member that names no row, or a row outside the caller's tenant, answers `400` and the whole write rolls back.
+
+| Spring Data R2DBC
+| The same two writes as jOOQ, composed into the reactive chain of the owner's write through the `DatabaseClient`; every member must exist before the membership is touched, otherwise `400` and nothing is written.
+|===
+
+A patch rebuilds each member through the related type's builder, so on a store whose domain model is distinct from the entity the related type must have a generated model (`@GenerateDto`) -- otherwise the declaration is refused at compile time with that advice.
+
+[CAUTION]
+====
+**`patchable = true` on `@OneToMany(orphanRemoval = true)` is destructive.** A wholesale-replace patch will DELETE the orphaned children themselves from the database, not just unlink them. The annotation processor emits a compile-time WARNING when this combination is detected -- drop `orphanRemoval` or remove `patchable` to make the contract explicit. The flag is silently ignored on to-one relationships (singular FK swap is always supported regardless).
+====
+
+=== JSON Pointer strictness
+
+The `pointerCheck` attribute decides what happens when a JSON Pointer references a field the entity does not declare:
+
+[cols="1,2"]
+|===
+| `PointerCheck` | Behaviour
+
+| `STRICT` (default)
+| Reject the request at the controller boundary with HTTP 400 and an `application/problem+json` body naming the unknown path and the entity's accepted field set. The right policy for every public API.
+
+| `LENIENT`
+| Follow RFC 6902 to the letter. Operations referencing unknown paths parse successfully and are evaluated at apply time per the RFC's permissive rules. Choose this when integrating with a client that emits extension fields the framework does not know about, or when the entity is intentionally schema-flexible.
+|===
+
+=== Root-pointer replace
+
+The `rootPointer` attribute decides what the framework does when an RFC 6902 operation addresses the root JSON Pointer (`""`):
+
+[cols="1,2"]
+|===
+| `RootPointerPolicy` | Behaviour
+
+| `MERGE` (default)
+| Accept `add ""` and `replace ""` and deep-merge the wire object into the entity per RFC 6902 §4.3 (per-field semantics: present fields overwrite, absent fields are left alone). The wire value MUST be a JSON object; non-object values return HTTP 400. `test ""` is also accepted and compares the entire entity against the wire JSON object per RFC 6902 §4.6 (set-equality of member names under STRICT, recursion through per-field comparators -- collection relationships are excluded). `remove ""` and `move`/`copy` to root remain rejected (no defined RFC semantic for "remove the resource" or "move/copy to whole-resource").
+
+| `REJECT`
+| Reject every root-pointer operation with HTTP 400 and a diagnostic pointing the client to `PUT /\{id}` for whole-resource replacement. Pick this when the team wants every full-resource swap to flow through `PUT`'s validation pipeline.
+|===
+
+[source,java]
+----
+@GenerateStack
+@Patch(value = PatchStrategy.JSON_PATCH, rootPointer = RootPointerPolicy.REJECT)
+public record AuditLog(@Nullable UUID id, String message) {}
+----
+
+=== Per-request operation cap
+
+The `maxOperationsPerRequest` attribute caps the operation count of a single JSON Patch request:
+
+[source,java]
+----
+@GenerateStack
+@Patch(value = PatchStrategy.JSON_PATCH, maxOperationsPerRequest = 50)
+public record AuditLog(@Nullable UUID id, String message) {}
+----
+
+Requests exceeding the cap are rejected with HTTP 422 Unprocessable Entity.
+A negative value (the default) defers to the global property `ultima-nexus.patch.max-operations-per-request` (default `1000`).
+
+== Bulk PATCH Operations
+
+The bulk variants `BulkOperation.PATCH_ALL` (`PATCH /entities`) and `BulkOperation.PATCH_FILTERED` (`PATCH /entities?filter=...`) inherit the per-entity `@Patch` strategy choice.
+The `@Bulk` annotation does not duplicate the strategy knob.
+
+== Body Deserializer
+
+Every `PATCH`-enabled entity uses the multi-strategy controller surface, which binds the raw HTTP body as `byte[]` and hands it to a `BodyDeserializer` SPI implementation chosen by the application. The strategy-shared parsers (RFC 7396 merge-patch, RFC 6902 JSON-patch) and the `PatchPayloadParser` façade register conditionally on a `BodyDeserializer` bean being present.
+
+=== Jackson is the default
+
+`starter-spring-base` (and therefore `starter-spring-classic-backend` and the `ultima-nexus-jvm-application` Gradle bundle) include `jackson-patch` + `configuration-spring-jackson-patch` transitively. So a starter-based application gets a working `PATCH` stack with no extra configuration -- the Jackson 3 `BodyDeserializer` reuses the application's `JsonMapper` bean (the same one Spring Boot 4's `JacksonAutoConfiguration` registers), so any modules / customizers registered on the application mapper -- including the framework's own `Hibernate7Module` customizer -- also apply to `PATCH` body parsing.
+
+=== Swapping to DSL-JSON
+
+To use DSL-JSON instead of Jackson, add `dsljson-patch` + `configuration-spring-dsljson-patch` to the application. DSL-JSON has lower allocation per parse than Jackson -- useful for high-throughput `PATCH` endpoints. Its auto-config registers a DSL-JSON-backed `BodyDeserializer` conditional on a `DslJson` bean being present. If both `jackson-patch` and `dsljson-patch` are on the classpath at the same time, both auto-configs try to register a `BodyDeserializer` and the `@ConditionalOnMissingBean` guard means whichever auto-config fires first wins -- order is not deterministic, so don't mix the two adapters; pick one. To override the default explicitly, declare a `@Bean BodyDeserializer` of your own (any implementation) and the auto-configured one backs off.
+
+[cols="1,2,3"]
+|===
+| Module | When | Rationale
+
+| `jackson-patch` + `configuration-spring-jackson-patch`
+| Default (bundled by the application starter)
+| Backed by `tools.jackson.databind.json.JsonMapper`. Reuses the application's `JsonMapper` bean so customizers apply to `PATCH` parsing too.
+
+| `dsljson-patch` + `configuration-spring-dsljson-patch`
+| You prefer DSL-JSON (replaces Jackson)
+| Lower allocation per parse than Jackson; useful for high-throughput endpoints. Provides the same `BodyDeserializer` SPI.
+
+| `configuration-spring-patch`
+| Always (transitively pulled by the starter)
+| Registers the `PatchContentTypeNegotiator`, the two strategy-shared parsers (RFC 7396 / RFC 6902), and the `PatchPayloadParser` façade that bundles them into a single dispatch surface for generated controllers. The shared parsers + façade register conditionally on a `BodyDeserializer` bean being present. Holds the `ultima-nexus.patch.*` configuration properties.
+|===
+
+Bare-module applications (no starter, hand-wired dependencies) must add one body-deserializer adapter explicitly -- `jackson-patch` + `configuration-spring-jackson-patch` (or the DSL-JSON pair) -- the same way they opt into every other module.
+
+== Configuration Properties
+
+Global defaults applied to every `@Patch`-enabled entity, overridable per-entity via the annotation attributes.
+
+[source,properties]
+----
+ultima-nexus.patch.default-strategy             = MERGE_DTO
+ultima-nexus.patch.merge-null-semantic          = DELETE
+ultima-nexus.patch.pointer-check                = STRICT
+ultima-nexus.patch.max-operations-per-request   = 1000
+ultima-nexus.patch.max-array-growth-per-request = 1000
+----
+
+[cols="2,1,3"]
+|===
+| Property | Default | Effect
+
+| `ultima-nexus.patch.default-strategy`
+| `MERGE_DTO`
+| Strategy used when the request omits `Content-Type` or sends bare `application/json`. Per-entity override via `@Patch(value = ...)`.
+
+| `ultima-nexus.patch.merge-null-semantic`
+| `DELETE`
+| Default null-handling policy for `MERGE_DTO` (RFC 7396-aligned -- a `null`-valued field deletes the corresponding column). Per-entity override via `@Patch(mergeNullSemantic = ...)`.
+
+| `ultima-nexus.patch.pointer-check`
+| `STRICT`
+| Default JSON Pointer validation strictness. Per-entity override via `@Patch(pointerCheck = ...)`.
+
+| `ultima-nexus.patch.max-operations-per-request`
+| `1000`
+| Global cap on JSON Patch operation count per request. Per-entity override via `@Patch(maxOperationsPerRequest = ...)`.
+
+| `ultima-nexus.patch.max-array-growth-per-request`
+| `1000`
+| Global cap on the absolute number of new elements inserted into element-collection fields by a single request. Defence-in-depth knob to bound worst-case array growth.
+|===
+
+== Conditional Updates (RFC 7232)
+
+When the source record opts into optimistic locking via `@EntityConfig(versioned = true)` or modification-time auditing via `@EntityConfig(auditable = true)`, generated controllers automatically participate in HTTP conditional requests so concurrent clients cannot silently overwrite each other's changes.
+
+[cols="2,3"]
+|===
+| Validator | When emitted / honoured
+
+| `ETag` response header
+| `GET /entities/\{id}` and `PATCH /entities/\{id}` responses include a strong `ETag` header derived from the entity's `@Version` counter -- e.g. `ETag: "5"`. Emitted when `versioned = true`.
+
+| `Last-Modified` response header
+| Same responses include a `Last-Modified` header truncated to second precision per RFC 7232 §2.2, derived from the entity's `lastModifiedAt` audit timestamp. Emitted when `auditable = true`.
+
+| `If-Match` request header
+| Honoured on `PATCH /entities/\{id}`. Compares each comma-separated tag (or the `*` wildcard) against the loaded entity's current `@Version`. A mismatch returns `412 Precondition Failed` and the patch is not applied.
+
+| `If-Unmodified-Since` request header
+| Honoured on `PATCH /entities/\{id}`. Compares the supplied HTTP-date against the loaded entity's `lastModifiedAt`. If the server-side timestamp is strictly after the supplied bound, returns `412 Precondition Failed`. Both timestamps are truncated to second precision before comparison.
+|===
+
+The precondition is evaluated _after_ the entity is loaded but _before_ the patch is applied, inside the same read-write transaction. When neither header is supplied the request passes through unchanged -- conditional updates are an opt-in client feature, not a server-side gate.
+
+[source]
+----
+# Read the current ETag
+GET /companies/3a8e... HTTP/1.1
+HTTP/1.1 200 OK
+ETag: "5"
+
+# Concurrent patch with stale ETag → 412
+PATCH /companies/3a8e... HTTP/1.1
+If-Match: "4"
+Content-Type: application/json
+{"name": "..."}
+
+HTTP/1.1 412 Precondition Failed
+Content-Type: application/problem+json
+
+# Patch with matching ETag → 200
+PATCH /companies/3a8e... HTTP/1.1
+If-Match: "5"
+Content-Type: application/json
+{"name": "..."}
+
+HTTP/1.1 200 OK
+ETag: "6"
+----
+
+== HTTP Status Codes
+
+[cols="1,2"]
+|===
+| Status | When
+
+| `200 OK`
+| Patch applied successfully. Response body is the merged resource. Includes `ETag` / `Last-Modified` headers when the entity is `versioned` / `auditable`.
+
+| `400 Bad Request`
+| Malformed wire format, unknown JSON Pointer path under `STRICT`, `MergeNullSemantic.REJECT` triggered, RFC 6902 `op:test` precondition not satisfied, or any other unsupported operation. Per RFC 6902 §5 a failed `test` is signalled with `400 Bad Request`; the `application/problem+json` body identifies the failed operation and the expected value.
+
+| `409 Conflict`
+| A concurrent transaction modified the entity after this request loaded it -- the JPA optimistic-lock check fired during commit. Reload the entity, re-apply the change, and retry.
+
+| `412 Precondition Failed`
+| An `If-Match` header refers to a stale `ETag` (the entity's current `@Version` does not match), or `If-Unmodified-Since` refers to a date strictly before the entity's current `lastModifiedAt`. Reload the entity to read the current `ETag` / `Last-Modified` and retry.
+
+| `415 Unsupported Media Type`
+| The request `Content-Type` does not match any strategy in `@Patch.allowed`.
+
+| `422 Unprocessable Entity`
+| The request exceeds `maxOperationsPerRequest` or `maxArrayGrowthPerRequest`.
+|===
+
+All error responses include an `application/problem+json` body (RFC 7807) describing the failure, the unknown path or rejected field where applicable, and the entity's accepted field / strategy set.
+
+== Behavior under each DTO mode
+
+PATCH composes cleanly with every `@GenerateDto` topology. The wire-side strategy contract (`MERGE_DTO` / `MERGE_PATCH` / `JSON_PATCH`) is identical across modes; only the body shape the strategy operates on changes.
+
+[cols="1,3"]
+|===
+| DTO mode | PATCH behavior
+
+| `NONE`
+| The PATCH request body deserializes directly into the domain type. `MERGE_DTO` reads the domain's `toBuilder()` to rebuild the merged instance; `MERGE_PATCH` and `JSON_PATCH` operate on the domain's JSON shape. No mapper translation step.
+
+| `SINGLE`
+| The PATCH request body deserializes into the wire `\{Entity}Dto` record. `MERGE_DTO` reads the dto's `toBuilder()` and the mapper converts the merged DTO back to the domain. `MERGE_PATCH` / `JSON_PATCH` operate on the DTO shape, then the mapper translates the result. The DTO must therefore expose every patchable field — fields excluded by `@DtoField(readOnly = true)` are rejected.
+
+| `SPLIT` (default)
+| The PATCH request body deserializes into the dedicated `\{Entity}PatchRequest` record (a narrower shape than the response). `MERGE_DTO` reads the patch-request's `toBuilder()` and the mapper converts to the domain (ignoring fields the patch-request excludes). `MERGE_PATCH` / `JSON_PATCH` operate on the patch-request shape. `@DtoField(readOnly = true)` excludes a field from the patch request — patching it returns 400.
+|===
+
+In every mode, RFC 7232 conditional-update semantics (`If-Match`, `If-Unmodified-Since`) are applied at the controller boundary before the body is parsed, so optimistic-lock failures (412) precede body-level validation.
+
+== See Also
+
+* xref:annotations.adoc#patch[`@Patch` reference]
+* xref:security.adoc[Security] — `@Secured` writeRoles enforced at the HTTP layer before patch parsing; `@RestrictedField(onWrite = true)` rejects unauthorised writes with `403` even when the body parses cleanly.
+* https://datatracker.ietf.org/doc/html/rfc7396[RFC 7396 -- JSON Merge Patch]
+* https://datatracker.ietf.org/doc/html/rfc6902[RFC 6902 -- JSON Patch]
+* https://datatracker.ietf.org/doc/html/rfc6901[RFC 6901 -- JSON Pointer]
+* https://datatracker.ietf.org/doc/html/rfc7232[RFC 7232 -- Conditional Requests]
+* https://datatracker.ietf.org/doc/html/rfc7807[RFC 7807 -- Problem Details]

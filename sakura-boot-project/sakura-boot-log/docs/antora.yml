@@ -1,5 +1,0 @@
-name: sakura-boot-log
-version: 'latest'
-title: Sakura Boot — log
-nav:
-  - modules/ROOT/nav.adoc

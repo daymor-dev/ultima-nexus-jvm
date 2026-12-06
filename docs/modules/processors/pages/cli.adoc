@@ -1,0 +1,131 @@
+= Command-Line Input (`@ExposeCli`)
+:description: @ExposeCli names a command-line input adapter — a picocli command group whose subcommands drive the same write use cases from arguments passed on the command line, with no HTTP request or running broker. It is a peer of REST and messaging: name it alone for a pure command-line tool, or beside @ExposeRest / @ExposeMessaging to compose transports over one core.
+:toc:
+:toclevels: 3
+
+`@ExposeCli` exposes an entity's write use cases over a command-line transport. It is the peer of xref:transports.adoc[`@ExposeRest` and `@ExposeMessaging`]: naming it generates a picocli command group with one subcommand per write operation, each rebuilding the model from a JSON body argument and calling the same input port a controller or a broker message would. It is the transport of choice for scripting, cron jobs, CI pipelines, and local administration — driving a write without an HTTP surface or a running broker.
+
+[source,java]
+----
+@GenerateStack
+@ExposeCli(command = "courier")
+public record Courier(@Nullable UUID id, String reference) {}
+----
+
+Because `@ExposeCli` names the entity's input transport, it *replaces* the conventional REST default — this `Courier` generates the inner use-case core with a `courier` command group as its only transport and **no REST controller**. (Add `@ExposeRest` to keep the HTTP surface as well; the transports compose freely — see below.) The command group drives the same write over the command line:
+
+[source,console]
+----
+$ app courier save   --body '{"reference":"C-001"}'
+$ app courier update  <id> --body '{"reference":"C-002"}'
+$ app courier delete  <id>
+----
+
+== What is generated
+
+The generator emits a `\{Entity}Cli` command group — a `@Component` carrying picocli's `@Command`, named by the `command` member (or the lower-cased entity name when empty) — holding one nested `@Command` subcommand per carried write operation:
+
+[cols="1,2,3", options="header"]
+|===
+| Subcommand | Arguments | Drives
+
+| `save`
+| `--body <json>`
+| `InputPortSave` — rebuilds the model from the body and saves it.
+
+| `update`
+| `<id> --body <json>`
+| `InputPortUpdateById` — updates the entity the id refers to.
+
+| `delete`
+| `<id>`
+| `InputPortDeleteById` — deletes the entity the id refers to.
+
+| `restore`
+| `<id>`
+| `InputPortRestoreById` — reinstates a soft-deleted row (only when the entity is `@Persistence(restorable = true)`).
+
+| `patch`
+| `<id> --body <json>`
+| `InputPortApplyPatchById` — merge-patches the entity (only when `PATCH_BY_ID` is enabled with a JPA output).
+|===
+
+Every subcommand also accepts an optional `--tenant <id>` that binds the tenant for the command's duration, so a multi-tenant write reaches the correct tenant from the command line.
+
+Each subcommand injects the entity's serializer and service and builds a `CliCommandDispatcher` over the write input ports — the broker-neutral heart shared with the messaging consumer. The JSON body is deserialized through the application's serializer, the same one the REST and messaging transports use, so a command-line write accepts the identical wire shape.
+
+[[cli-business-key]]
+== Reading a row by its business key
+
+A command line that can only write cannot be scripted against, so an entity that declares `@BusinessKey` also carries a
+read, `find-by-business-key`, with one positional argument per key property in key order (picocli converts each to the
+property's type and answers a usage error for a malformed one) and the usual `--tenant`:
+
+[source,console]
+----
+$ app consignment save --body '{"waybill":"WB-1001","destination":"Rotterdam"}'
+$ app consignment find-by-business-key WB-1001
+{"id":"7f0c...","waybill":"WB-1001","destination":"Rotterdam"}
+$ echo $?
+0
+----
+
+The row is printed as one line of JSON in the shape a `save` body accepts, through the application's serializer. The read
+goes through the same find-by-business-key use case as the other transports, as the configured command-line principal
+(see <<_fields_only_some_roles_may_write>>) and the tenant named with `--tenant`, so an `@OwnedBy` or tenant-scoped
+entity is read in that scope. A key no visible row holds ends the command with exit code `4`, prints nothing on the output
+stream and one line on the error stream that does not say whether a hidden row exists; any other failure keeps picocli's
+exit code. The subcommand is carried unless `operations` scopes the group to a set that leaves out `FIND_BY_ID`, the read
+of one row.
+
+== Scoping the command-line surface
+
+By default the command group carries every write operation the core enables. Narrow it with the `operations` member to accept only a subset on the command line. Naming `@ExposeRest` alongside keeps the full REST surface while the CLI is scoped down:
+
+[source,java]
+----
+@GenerateStack
+@ExposeRest                                             // full CRUD over REST
+@ExposeCli(command = "courier", operations = {"SAVE"})  // but only `courier save` on the command line
+public record Courier(@Nullable UUID id, String reference) {}
+----
+
+== How commands run
+
+The framework registers a single one-shot runner that assembles every generated command group under one top-level application command and executes it *only when the application is started with command-line arguments*. A web application started with none is unaffected — the runner stays dormant and the server runs normally; a genuine command-line invocation runs the matching subcommand and exits with its status code. A command word first marks an invocation: an argument starting with `-` is a Spring option (`--server.port=0`) and leaves the application running, so settings for a command run are best given as environment variables (`SERVER_PORT=0`), since every argument after the command word belongs to the command. The application ends with the command's status once the command has run; `ultima-nexus.cli.exit-after-command=false` leaves it running.
+
+Command resolution and dependency injection are framework-owned: a picocli `IFactory` resolves each command class as a Spring bean, so command collaborators are autowired without any third-party Spring-Boot starter. Nothing in the generated code names picocli's runtime beyond the annotations.
+
+== Independence
+
+The command-line transport shares nothing transport-specific with REST or messaging. It drives the same transport-neutral use cases through the same write input ports, so an entity can carry `@ExposeRest`, `@ExposeMessaging`, and `@ExposeCli` together — or `@ExposeCli` alone for a pure command-line tool — and the persistence output is chosen independently. The three transports compose freely over one core.
+
+== Validation
+
+A `save` or `update` body is validated like the REST body it stands for: a `save` missing a field every new record needs, or a body violating a constraint, ends the command with a non-zero exit code, naming each field, and writes nothing. A `patch` body names only the fields it changes, so it is checked for the restricted fields it carries and not against the constraints of a whole model, which would refuse a required field the patch leaves out. See xref:validation.adoc#command-transports[Messages, command-line commands and GraphQL mutations].
+
+== Fields only some roles may write
+
+A command line has no signed-in user: whoever can start the application can pass it arguments, and an argument naming a role would be only as honest as the person typing it. The generated commands therefore write as one principal the deployment names explicitly:
+
+[source,properties]
+----
+ultima-nexus.cli.principal.name = payroll-operator
+ultima-nexus.cli.principal.roles = PAYROLL
+----
+
+On an entity with `@Secured(fieldAccess = true)`, a `@RestrictedField` that applies on write is accepted in a `save`, `update` or `patch` body only when this principal holds one of the field's roles; otherwise the command fails naming the field and nothing is written. A `save` that leaves out a restricted field every new record needs fails the same way, naming the field as required. Both end with a non-zero exit code.
+
+Unconfigured, the principal holds no role, so the command line writes no restricted field — and cannot create an entity whose required field is restricted — until the deployment grants the role. Declare a `CliPrincipal` bean instead of the properties to decide the principal in code.
+
+On an `@OwnedBy` entity the principal is also the subject the commands act for: it is bound as the acting principal for the duration of each command, so a `save` stamps it as the owner of a row that names none, a row naming another owner is refused, and `update`, `patch`, `delete` and `restore` reach only the rows it owns. A command line whose principal is unconfigured acts as nobody and reaches only what the ownership policy shares.
+
+== Enabling the runtime
+
+The command-line runtime is opt-in: add the `configuration-spring-cli` module (which brings picocli and the CLI runtime) to a consuming application. A starter that ships a command brings the runtime with it: `starter-spring-file-local` and `starter-spring-file-s3` ship xref:file-reconcile.adoc[`files reconcile`], so an application on either starter runs commands without adding the module. It is registered automatically and gated on `ultima-nexus.cli.enabled` (default `true`):
+
+[source,properties]
+----
+# disable the command-line runtime without removing the dependency
+ultima-nexus.cli.enabled = false
+----

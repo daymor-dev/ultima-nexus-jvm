@@ -1,0 +1,830 @@
+= Multiplatform Client
+:description: Generate a Kotlin Multiplatform typed client from the same entity that generates your REST API.
+
+Ultima Nexus JVM can generate a Kotlin Multiplatform client alongside the JVM one, so an Android, iOS or desktop app calls your API through generated, type-safe functions instead of hand-written HTTP code.
+
+You do not write Kotlin to get it.
+The generator emits the multiplatform source; a Java-only project opts in with one compiler argument.
+
+== What Gets Generated
+
+Both clients are planned from the same endpoint model, so they always expose the same operations.
+The multiplatform client differs only where the target forces it:
+
+[cols="1,1,1"]
+|===
+| Concern | JVM client | Multiplatform client
+
+| Language
+| Java
+| Kotlin
+
+| Calls
+| Blocking methods
+| `suspend` functions
+
+| Serialization
+| Jackson, by class
+| `kotlinx.serialization`, by serializer
+
+| Transport
+| `ClientTransport`
+| `KmpClientTransport`
+|===
+
+For an entity carrying `@GenerateClient`, the generator emits one client class per entity into a `client.kmp` sub-package:
+
+[source,kotlin]
+----
+public class CompanyClient(
+    private val transport: KmpClientTransport,
+) {
+
+    public suspend fun findById(
+        id: kotlin.String,
+    ): CompanyEntity? {
+        val request = KmpClientRequest(
+            method = KmpHttpMethod.GET,
+            service = "companies",
+            pathTemplate = "/companies/{id}",
+            pathVariables = mapOf("id" to id.toString()),
+        )
+        return transport.sendForObject<CompanyEntity>(request)
+    }
+}
+----
+
+== Enabling It
+
+Multiplatform output is opt-in, because it goes somewhere the rest of the generated code does not.
+
+Every other generated artefact is Java that the same compilation goes on to compile.
+Multiplatform sources are compiled by a different toolchain for a different set of targets, so the annotation processor writes them to a directory of their own — under the application's build directory — and the multiplatform module compiles them from there as part of its shared source set.
+Nothing generated is written into a `src` tree, so nothing generated is committed.
+
+Name the multiplatform module in the application's `gradle.properties`:
+
+[source,properties]
+----
+ultimaNexusJvm.multiplatform.clientProject = :app-shared
+----
+
+and name the application in the multiplatform module's `gradle.properties`:
+
+[source,properties]
+----
+ultimaNexusJvm.multiplatform.serverProject = :app-server
+----
+
+The application bundle then has the processor write the client to `build/generated/ultimanexus/kmp/commonMain/kotlin` and exposes that directory as a Gradle variant; the multiplatform bundle resolves it from the application it names and adds it to `commonMain`.
+The directory carries the compilation that writes it, so building the multiplatform module compiles the application first — no hand-wired task dependency.
+The files a user is meant to own — the Compose theme and each entity's screens, scaffolded as a delegation to the generated defaults — are the one exception: they are written once into the multiplatform module's `src/commonMain/kotlin` and never regenerated, so an edit survives every build.
+Both modules are always named, never discovered: a build holding several applications and one multiplatform module compiles and scaffolds only the client of the application that names it.
+Without `clientProject` nothing is written and nothing changes, so a project that has not opted in is unaffected.
+
+A build that does not use the bundles passes both destinations to the processor itself — `ultimanexus.kmp.output` for the regenerated files, `ultimanexus.kmp.scaffold` for the ones scaffolded once (without it they are written with the regenerated files) — and adds the output directory to the multiplatform module's `commonMain`:
+
+[source,kotlin]
+----
+tasks.named<JavaCompile>("compileJava") {
+    val kmpSources = layout.buildDirectory.dir("generated/ultimanexus/kmp/commonMain/kotlin")
+    outputs.dir(kmpSources)
+    options.compilerArgs.add("-Aultimanexus.kmp.output=${kmpSources.get().asFile}")
+    options.compilerArgs.add("-Aultimanexus.kmp.scaffold=${rootDir}/app-shared/src/commonMain/kotlin")
+}
+----
+
+== The Client Runtime
+
+The generated client targets `ultima-nexus-jvm-kmp-client`, which your multiplatform module depends on:
+
+[source,kotlin,subs="attributes+"]
+----
+kotlin {
+    androidTarget()
+    iosArm64()
+    jvm()
+
+    sourceSets {
+        commonMain {
+            dependencies {
+                implementation("dev.daymor.ultimanexus.jvm:ultima-nexus-jvm-kmp-client:{release-version}")
+            }
+        }
+    }
+}
+----
+
+It provides:
+
+`KmpClientTransport`:: The seam every generated client sends through. One method per shape of response, all `suspend`.
+`KtorClientTransport`:: A Ktor-backed implementation. Ktor is the multiplatform HTTP client, so one transport serves every target; only the engine differs per platform.
+`KmpClientRequest`:: One request, naming a *logical service* rather than a URL.
+`KmpByteStream`:: A response body read incrementally rather than held in memory — see <<_binary_downloads>>.
+`KmpClientException`:: Raised when a request fails or a service has no configured base URL. When the server answered, `status` is the HTTP status, `problem` the parsed RFC 9457 document (`KmpProblem`: `type`, `title`, `status`, `detail`, `instance`, `code` and an `extensions` map, with `extension("resumeAt")` for a text member) and `retryAfter` the `Retry-After` delay when given in seconds; `problemCode` is shorthand for `problem?.code`. A failure that never reached the server leaves all three `null`.
+
+== Listing With A Total
+
+`findAll` returns the rows of one page and nothing about the rest, which is what a list that only scrolls needs. A screen that shows "50 of 1,204" or must know when the last page arrived asks for the count, and the server counts only when asked, because the count is a second query.
+
+Declare it on the entity:
+
+[source,java]
+----
+@GenerateStack
+@GenerateClient(service = "library", pages = true)
+public record Track(@Nullable UUID id, String title) {}
+----
+
+Every list operation then has a twin named after it with `Page` appended, taking the same filters, `page`, `size` and `sort`, and returning a `KmpPage` that carries the total:
+
+[source,kotlin]
+----
+val page = client.findAllPage(titleContains = "blue", size = 50, sort = "title,asc")
+
+page.content        // the rows of this page
+page.totalElements  // how many rows match across all pages
+----
+
+`totalElements` is `null` when the server answered a plain array or did not count. Without `pages = true` the generated client is unchanged. The runtime function behind it, `sendForPage`, is available to a hand-written call as well.
+
+== Totals And Groups
+
+An entity that serves the aggregate endpoint (`@Queryable(aggregate = true)`, see xref:application:aggregation.adoc[Aggregation]) gets an `aggregate` operation: counts, sums, averages, minimums and maximums computed by the server, one row per distinct value of the group-by fields, filtered by the same parameters as `findAll`.
+
+[source,java]
+----
+@GenerateStack
+@GenerateClient(service = "play-event")
+@Queryable(aggregate = true)
+public record PlayEvent(@Nullable UUID id, @Groupable String track, @Aggregatable @Nullable Long playedAt) {}
+----
+
+The request is typed. The processor writes `PlayEventAggregation.kt` beside the client: `PlayEventAggregateField` lists the `@Aggregatable` fields and `PlayEventGroupField` the `@Groupable` ones, so a request can only name a field the server's allowlist accepts. A projection is built with `KmpAggregateProjection.count()`, `count(field)`, `sum`, `avg`, `min` or `max`, each with an optional alias, and the same projection reads its value back from a row:
+
+[source,kotlin]
+----
+val plays = KmpAggregateProjection.count()
+val lastPlayed = KmpAggregateProjection.max(PlayEventAggregateField.PLAYED_AT)
+
+val rows = client.aggregate(listOf(plays, lastPlayed), groupBy = listOf(PlayEventGroupField.TRACK))
+
+rows.map { row -> Triple(row.group(PlayEventGroupField.TRACK), row.long(plays), row.long(lastPlayed)) }
+----
+
+A row reads a value with `long` (a count, or a whole-number sum, minimum or maximum, also when the database answers it as `12.0`), `double` (an average) or `text` (the minimum or maximum of a text, date or time field, as it travels), and the group with `group(field)`. A value the server computed as null, or left out, reads as `null`; reading a projection or group the request did not name throws `IllegalArgumentException`, because that is a mistake in the calling code rather than an answer.
+
+The request is checked on the device before it is sent (`KmpAggregateQuery`): it needs at least one projection, an alias must start with a letter or `_` and hold only letters, digits and `_`, and no two columns of the answer may share a key (two `count()` projections, or an alias equal to a group-by field). An entity with no `@Aggregatable` field takes `List<KmpAggregateProjection<Nothing>>`, which only the row count fits, and an entity with no `@Groupable` field has no `groupBy` parameter.
+
+Aggregates are network only. The server computes the answer from its rows when the call is made; the answer is not cached on the device and the call is not queued by the offline repository, because a total computed from the rows a device happens to hold would be wrong without saying so. Without a network the call throws a `KmpClientException` whose failure is `KmpFailureKind.OFFLINE` (retryable), and the caller decides whether to show nothing, an answer it kept, or a retry. A request the server refuses answers `KmpFailureKind.INVALID`.
+
+The runtime pieces, `KmpAggregateQuery` and `sendForAggregate`, are available to a hand-written call as well.
+
+== Conditional Writes
+
+When the entity is versioned (`@EntityConfig(versioned = true)`), the by-id writes -- `updateById`, `patchById` and `deleteById` -- take one more, optional argument, `ifMatch`:
+
+[source,kotlin]
+----
+client.updateById(id, body, ifMatch = row.version?.toString())
+----
+
+It is sent as the `If-Match` header. The server compares it with the row's current version and answers `412 Precondition Failed` when someone else saved the row first, instead of silently replacing their work (see xref:processors:etags.adoc[Conditional Requests]).
+A bare version such as `5` is sent as the strong tag the server emits, `"5"`; a value that already is a tag, or `*`, is sent unchanged.
+Leaving `ifMatch` out sends an unconditional write, so a caller that tracks no versions is unchanged.
+
+The response model of a versioned entity has a `version` property in a single row and in every row of a list, so a row read from the server carries what a later write must name.
+The value is the one in the `ETag` header of a single-row read (the header stays).
+The offline repository reads it from there by default; pass `ifMatch` yourself only to override it.
+
+A `412` or `409` reaches the caller as a `KmpFailureKind.CONFLICT` failure; the offline repository turns it into a conflict the user can resolve (xref:multiplatform-frontend.adoc#_when_two_devices_edit_the_same_row[When Two Devices Edit The Same Row]).
+
+== Idempotent Writes
+
+Every write of a generated client -- `save`, `updateById`, `patchById`, `deleteById`, business actions, relationship links and the bulk create; not a file upload -- takes one more optional argument, `idempotencyKey`:
+
+[source,kotlin]
+----
+val key = newIdempotencyKey()
+client.save(body, idempotencyKey = key)
+client.save(body, idempotencyKey = key) // a retry: the server answers the first result
+----
+
+It is sent as the `Idempotency-Key` header, a quoted string as `draft-ietf-httpapi-idempotency-key-header-08` (22 October 2026) shows it.
+`newIdempotencyKey()` returns a random UUID; the key must be generated once per write, sent unchanged on every retry of that write, and never reused for another request.
+A key the header cannot carry (anything but printable ASCII without quotes and backslashes, or over 255 characters) is refused with an `IllegalArgumentException` before anything is sent.
+A server that does not use the header ignores it, and leaving the argument out sends no header.
+The offline repository passes the key it stored with the queued write, see xref:multiplatform-frontend.adoc#_a_write_is_sent_at_most_once_the_idempotency_key[A Write Is Sent At Most Once].
+
+A `KmpClientException` tells the server's two answers about a key apart: `isIdempotencyInFlight` (`409`, a duplicate of the key is still running; retry the same key after `retryAfter`) and `isIdempotencyKeyReused` (`422`, the key was used with another body; correct the request and use a new key).
+
+== Binary Downloads
+
+A JSON response decodes into a typed object. A file — an audio track, an image, a PDF — must not:
+collecting one into a `ByteArray` puts the whole thing on the heap, which is exactly what a mobile
+client cannot afford for the payloads worth streaming.
+
+When an entity carries `@StoreFile`, the generated multiplatform client gains a `downloadFile`
+that hands the body over as a `KmpByteStream` instead:
+
+[source,kotlin]
+----
+val bytesWritten = client.downloadFile(id = trackId, fileId = fileId) { stream ->
+    stream.consumeEachChunk { buffer, count ->
+        sink.write(buffer, 0, count)
+    }
+}
+----
+
+The consumer is *scoped* on purpose. The connection stays open only while the block runs and is
+released when it returns, so the stream must be consumed inside it — a stream stored and read
+later is already closed. Whatever the block returns is what `downloadFile` returns.
+
+`KmpByteStream` exposes one primitive, `readChunk`, because that is what every engine on every
+target can honour. Two conveniences are built on it: `consumeEachChunk` drains the body one
+reusable buffer at a time, and `readAllBytes` collects it whole — deliberately named for what it
+costs, and appropriate only for a body already known to be small.
+
+The stream also carries `contentLength` and `contentType` when the server declared them.
+`contentLength` is `null` for a chunked response, so never treat it as a guarantee of how much
+`readChunk` will produce.
+
+=== When Something Else Does The Fetching
+
+`downloadFile` hands you the bytes. A platform component that fetches for itself — a media player,
+an image view, a download manager, a share sheet — needs the opposite: a reference it can open its
+own connection to, issue its own range requests against, and buffer on its own terms. For those,
+the generated client emits `fileUrl` beside `downloadFile`:
+
+[source,kotlin]
+----
+val audio = client.fileUrl(id = trackId, fileId = fileId)
+
+player.setMediaItem(audio.url)      // the player fetches, and seeks, by itself
+dataSource.setHeaders(audio.headers)
+----
+
+`KmpResolvedRequest` carries the URL the transport would have sent to and the headers that would
+have travelled with it, the credential included. Nothing is sent.
+
+The credential is in a header rather than the URL on purpose: a signed URL leaks into anything that
+logs one, and every platform component that fetches accepts per-request headers. Resolve again
+rather than caching the result — a queue built now may still be playing after the token behind it
+has been replaced.
+
+The credential is named once, to `kmpHttpClient`, which records it on the client it builds. The
+transport reads it from there for every request it resolves, so a resolved reference carries exactly
+the credential the transport's own calls carry — there is no second place to supply it, and nothing
+to forget:
+
+[source,kotlin]
+----
+KtorClientTransport(
+    httpClient = kmpHttpClient(engine, credentials = credentials),
+    baseUrls = baseUrls,
+)
+----
+
+`fileUrl` is generated for the multiplatform client only. The JVM typed client runs on a server,
+where nothing else does the fetching.
+
+=== Several Attachments
+
+An entity declaring more than one `@StoreFile` gets the whole set of methods for each. The unnamed
+attachment keeps `uploadFile`, `listFiles`, `downloadFile`, `fileUrl` and `deleteFile`; a named one
+carries its name in every method, and each call addresses that attachment's own endpoints:
+
+[source,kotlin]
+----
+// @StoreFile(contentTypes = "audio/*")
+// @StoreFile(name = "artwork", contentTypes = "image/*")
+val coverId = client.uploadArtworkFile(trackId, cover)          // multipart, like uploadFile
+val covers = client.listArtworkFiles(trackId)                   // List<KmpStoredFile>
+val cover = client.artworkFileUrl(id = trackId, fileId = coverId) // for an image view
+val bytes = client.downloadArtworkFile(trackId, coverId) { it.readAllBytes() }
+----
+
+A named attachment's upload and download have exactly the shapes of the unnamed one's: the upload
+takes a `KmpFileUpload`, the download is the scoped stream, and each has its `…FileUrl` reference.
+
+An attachment the server computes is read-only here too. A derived attachment gets no upload or
+delete function; it gains `downloadArtworkRenditionVariant` and the reference
+`artworkRenditionVariantUrl`, addressing one derived file by its name — the URL an image view loads
+for a thumbnail without listing anything first. An attachment holding one file gains
+`downloadCurrentArtworkFile` and `currentArtworkFileUrl`:
+
+[source,kotlin]
+----
+// @StoreFile(name = "artwork", maxSize = "5MB", single = true, inspectors = PngSignature::class)
+// @StoreFile(name = "artworkRendition", derivedFrom = "artwork", derivation = ArtworkRenditions::class)
+val thumbnail = client.artworkRenditionVariantUrl(id = trackId, variant = "small.webp")
+val cover = client.currentArtworkFileUrl(id = trackId)
+----
+
+For an `@ImageRenditions` attachment the variant names are fixed by the declaration, so the client nests
+an enum of them and takes it instead of a string:
+
+[source,kotlin]
+----
+// @StoreFile(name = "artworkPreview", derivedFrom = "artwork", image = @ImageRenditions(sizes = {144, 512}))
+val thumbnail = client.artworkPreviewVariantUrl(id = trackId, variant = TrackClient.ArtworkPreviewVariant.SIZE_144)
+val chosen = TrackClient.ArtworkPreviewVariant.fromWireName("512.webp")
+----
+
+A derived attachment declared `derive = Derive.IN_BACKGROUND` is written after its source's upload is
+answered, so it also gains the read of where its newest derivation stands, answering the runtime's
+`KmpJobStatus` — `state`, `attempts`, `lastError`, and `isFinished()` telling whether waiting longer can
+change anything:
+
+[source,kotlin]
+----
+// @StoreFile(name = "artworkBackdrop", derivedFrom = "artwork", derive = Derive.IN_BACKGROUND,
+//     image = @ImageRenditions(aspect = "16:9", sizes = 640))
+val status = client.artworkBackdropDerivation(id = recordingId)
+if (status?.state == "SUCCEEDED") {
+    val backdrop = client.artworkBackdropVariantUrl(id = recordingId, variant = RecordingClient.ArtworkBackdropVariant.SIZE_640)
+}
+----
+
+The state is kept as text, so a client built against this runtime still decodes a state a newer server
+adds.
+
+A generated Compose screen for such an entity gives every attachment clients upload to its own section,
+calling that attachment's methods by their own names; a derived attachment gets none.
+
+=== Exports
+
+An `@Export` format is a file too, so `exportCsv`, `exportXlsx` and the other export methods are
+scoped streams on the multiplatform client, never decoded:
+
+[source,kotlin]
+----
+client.exportCsv { stream -> stream.consumeEachChunk { buffer, count -> sink.write(buffer, 0, count) } }
+----
+
+=== Listing What Is Attached
+
+`downloadFile` and `deleteFile` both take a file id, and `listFiles` is how a client learns one:
+
+[source,kotlin]
+----
+val attachments = client.listFiles(trackId)
+
+attachments.filter { it.contentType.startsWith("audio/") }
+    .forEach { println("${it.filename} (${it.size} bytes)") }
+----
+
+Each row is a `KmpStoredFile` carrying the attachment's `id`, `filename`, `contentType` and `size`.
+It deliberately does not carry the storage bucket or key: those are the backend's own coordinates,
+and publishing them would let a client address the bytes directly. The `id` is what the download
+and delete operations accept.
+
+The listing is metadata only — no content is transferred — so it is cheap enough to drive a UI that
+decides how to present each attachment before fetching any of it.
+
+==== Listing a Page of Owners at Once
+
+A list screen that needs each row's file id (to play a track, say) would otherwise call `listFiles`
+once per row. `listFilesByOwners` resolves a whole page in one request and labels each row with the
+owner it belongs to:
+
+[source,kotlin]
+----
+val files = client.listFilesByOwners(page.map { it.id })
+val audioByTrack = files
+    .filter { it.contentType.startsWith("audio/") }
+    .associateBy { it.ownerId }
+----
+
+It sends `GET /tracks/files/by-owners?ownerIds=1&ownerIds=2`, and `KmpStoredFile.ownerId` is set
+only on this call. An owner with no files contributes no row, an id named twice is listed once, and
+asking for more than 500 owners is refused with a 400, so page the ids. Each owner is listed exactly
+as its own `listFiles` would list it (the current upload of a single-file attachment, the checksum of
+a deduplicating one), because the endpoint delegates to that listing. A named attachment gets its own
+method and path (`listArtworkFilesByOwners`, `/tracks/artwork/by-owners`).
+
+Offline, the file rows are not part of the offline row store: resolve them while online and keep
+the ids with the screen state, as the single-owner listing is used today.
+
+=== Uploading
+
+`uploadFile` sends a `KmpFileUpload`, which the transport turns into the `multipart/form-data` part
+the generated file controller binds:
+
+[source,kotlin]
+----
+val cover = KmpFileUpload("cover.jpg", "image/jpeg") {
+    SystemFileSystem.source(Path("cover.jpg"))
+}
+
+val fileId = client.uploadFile(trackId, cover)
+----
+
+Content arrives through a `kotlinx.io` `RawSource` rather than as a `ByteArray`, for the same reason
+a download streams: a large attachment is never required to be whole in memory. The lambda is called
+once per send attempt, so a retried request reads from the start rather than resuming a drained
+source. For content already in memory — a captured photo, a short recording — `KmpFileUpload.ofBytes`
+is the shorter form.
+
+A browser file cannot be read synchronously: its bytes arrive only by waiting for them. `KmpFileUpload.lazy`
+takes a suspending lambda for that case, and the transport opens it only when the request body is written, with
+`upload.open()` being the same call for code that reads an upload itself:
+
+[source,kotlin]
+----
+val song = KmpFileUpload.lazy(file.name, file.type, file.size) {
+    Buffer().apply { write(file.awaitBytes()) }
+}
+----
+
+Nothing is read when the upload is built, so a picker can hand back many chosen files holding none of them, and
+a batch that sends them one after another holds one at a time. The announced `Content-Length` is still known
+from `size` before anything is read.
+
+A request that fails before any response arrives -- no network, a refused connection, a browser's rejected
+`fetch` -- is reported as a `KmpClientException` whose failure kind is `OFFLINE` (or `TIMEOUT`). Every
+`Throwable` the engine raises is mapped that way except a cancellation, which always propagates: on Kotlin/Wasm a
+failed fetch is a JavaScript exception that is not a Kotlin `Exception`, and it reaches the caller classified like
+any other connection failure.
+
+== Pointing At An Environment
+
+A generated client names a logical service, never a host.
+The transport resolves that name, so the same client binary runs against local, staging and production by configuration alone:
+
+[source,kotlin]
+----
+val transport = KtorClientTransport(
+    httpClient = HttpClient(CIO),
+    baseUrls = mapOf("companies" to "https://api.example.com"),
+)
+
+val client = CompanyClient(transport)
+val company = client.findById(id)
+----
+
+A service with no configured base URL raises `KmpClientException` naming the missing service, rather than sending a request to a malformed URL.
+
+[#timeouts]
+=== Timeouts
+
+A multiplatform application has no Spring environment, so the per-service `connect-timeout` / `read-timeout` a JVM client reads from `ultima-nexus.client.services.<name>` (see xref:processors:typed-client.adoc#timeouts[Typed client timeouts]) is set in code with `KmpClientTimeouts` — once for the whole client through `kmpHttpClient`, and per logical service through the transport:
+
+[source,kotlin]
+----
+val transport = KtorClientTransport(
+    httpClient = kmpHttpClient(OkHttp, timeouts = KmpClientTimeouts(readTimeout = 3.seconds)),
+    baseUrls = mapOf("companies" to "https://api.example.com", "reports" to "https://reports.example.com"),
+    serviceTimeouts = mapOf("reports" to KmpClientTimeouts(requestTimeout = 60.seconds)),
+)
+----
+
+[cols="1,1,3"]
+|===
+|Property |Default |Bounds
+
+|`connectTimeout`
+|`2s`
+|Establishing the connection — the same default as the JVM clients.
+
+|`readTimeout`
+|`5s`
+|How long the connection may stay silent while the response is awaited or arriving; the JVM clients' `read-timeout`.
+
+|`requestTimeout`
+|`10s`
+|The whole call, including a large download whose bytes are still arriving.
+|===
+
+A service with an entry in `serviceTimeouts` is called with its own timeouts; every other service keeps the client's. The read default is shorter than the JVM clients' `30s` on purpose: a phone whose backend is down would otherwise show a spinner long enough that the application reads as frozen, and a server that has not answered in a few seconds is not about to. Size each value from how long a successful call takes.
+
+`serviceTimeouts` needs Ktor's `HttpTimeout` plugin on the client, which `kmpHttpClient` installs. A client built with a bare `HttpClient(engine)` cannot apply them — the transport rejects the combination when it is constructed rather than dropping part of the timeouts silently.
+
+== Authenticating
+
+A generated client never names a credential: it describes a call, and the transport decides what travels with it.
+That is what lets the same generated code run against a secured and an unsecured backend, and what keeps a token out of code that is regenerated on every build.
+
+Build the client with `kmpHttpClient` and supply a `KmpClientCredentials`:
+
+[source,kotlin]
+----
+class StoredCredentials(private val storage: TokenStorage) : KmpClientCredentials {
+
+    override suspend fun current(): KmpToken? = storage.read()
+
+    override suspend fun refreshed(expired: KmpToken): KmpToken? =
+        expired.refreshToken?.let { storage.exchange(it) }
+}
+
+val transport = KtorClientTransport(
+    httpClient = kmpHttpClient(OkHttp, credentials = StoredCredentials(storage)),
+    baseUrls = mapOf("companies" to "https://api.example.com"),
+)
+----
+
+`current()` returns the credential to send, or `null` before the first sign-in — the call then reaches the server and comes back `401` rather than failing locally.
+
+`refreshed()` is called after a `401`, *once per expiry* however many calls raced into it; every waiting call is then retried with the new credential.
+Returning `null` reports that the session is over: the original `401` surfaces to the caller, which is the signal an application turns into a sign-in prompt.
+
+A client is asked for its credential once and sends it until the server rejects it, which is right for a token that only expires.
+A source whose answer changes underneath a running client — a sign-out followed by another sign-in, a token renewed in the background — declares `override val isDynamic = true` and is asked before every request, so it should answer from memory.
+The xref:multiplatform-account.adoc[account session] is such a source.
+
+A `401` that carries the RFC 9470 challenge `insufficient_user_authentication` means the token is good and the person must prove the password again.
+The client does not renew on it, because renewing would rotate the refresh token and still be refused; the refusal reaches the caller.
+
+A renewal that fails because the server could not be reached leaves `StoredTokenCredentials` holding the token and its refresh token; only a renewal and a sign-in that both report the session over clear it.
+`amend` and `forget` change the held token under the same lock the renewals take, so a sign-out that overlaps a renewal in flight is not undone when the renewal writes its result.
+A `KmpToken` prints its expiry and nothing else, so a token logged by accident is not a working credential.
+
+TIP: Attaching an `Authorization` header by hand gets the common case right and the `401` cycle wrong — a burst of parallel calls each refresh separately, and each one invalidates the others' token. Supplying `KmpClientCredentials` is what avoids that.
+
+== Keeping The Token Behind A Fingerprint
+
+This section is about a store that asks for a confirmation on every read. For a background session use <<Keeping The Token Silently>> below.
+
+A token kept on a device is readable by anything that can read the application's files.
+`KmpBiometricGate` and `KmpTokenStore` are the two contracts that change that, and Android ships an implementation of both.
+
+`AndroidKeystoreTokenStore` encrypts the token under a key held in the Android Keystore and marked as needing user authentication for every single use:
+
+[source,kotlin]
+----
+val store = AndroidKeystoreTokenStore(context)
+----
+
+The key never leaves the Keystore, so the ciphertext on disk is unreadable without a fresh confirmation.
+That matters more than the prompt itself: an attacker who patches out a dialog is left holding bytes.
+
+IMPORTANT: A gate that only shows a prompt and then returns a plaintext token is defeated by removing the call that shows it. Binding the key to the biometric — what `AndroidKeystoreTokenStore` does — is what makes the confirmation enforceable rather than advisory.
+
+`AndroidBiometricGate` shows the prompt, for the cases where an application wants to confirm somebody is present without encrypting anything:
+
+[source,kotlin]
+----
+val gate = AndroidBiometricGate(activity = { requireActivity() })
+
+if (gate.isAvailable() && gate.confirm("Unlock your library")) {
+
+    // ... the person is present
+}
+----
+
+Only class-3 (`BIOMETRIC_STRONG`) authenticators are accepted, because a weaker one cannot release a Keystore key — a prompt that appeared to work would then fail to decrypt.
+
+`isAvailable()` is `false` on hardware with no sensor and on a device where nothing is enrolled.
+Both are ordinary, so an application checks it rather than treating a failed prompt as an error.
+
+When the device's enrolled biometrics change, Android permanently invalidates the key and the stored token becomes unreadable.
+That is deliberate — a newly enrolled finger must not open what the previous one locked — and the store reports it as "no token held" and drops the ciphertext, so the application signs in again instead of failing forever.
+
+Wrapping `AndroidKeystoreTokenStore` in `BiometricTokenStore` is redundant and costs a second prompt: the confirmation is enforced by the key, not arranged around it.
+`BiometricTokenStore` is for platforms whose store is not itself biometric-bound.
+
+On a target with no implementation yet, supply your own `KmpBiometricGate` — the contract is deliberately two methods so a platform needs little to satisfy it.
+
+== Keeping The Token Silently
+
+A session has to renew in the background, where nobody can answer a biometric prompt, so the store behind it must be readable without one.
+`AndroidSilentTokenStore` is that store:
+
+[source,kotlin]
+----
+val store: KmpTokenStore = AndroidSilentTokenStore(context)                 // default name
+val strict: KmpTokenStore = AndroidSilentTokenStore(context, "work", requireUnlockedDevice = true)
+----
+
+The token is sealed with AES-256-GCM under a key generated in the Android Keystore: non-exportable, no user-authentication requirement, a fresh random 12-byte nonce for every write.
+The sealed bytes go to one private file in `noBackupFilesDir` (so they are never restored to another device, where the key would not exist), replaced atomically: a temporary file is flushed and renamed over the target.
+The store's name is bound in as authenticated data, so a blob copied from another store does not open.
+
+The failure policy is the point of the design.
+Anything unreadable — a corrupt or tampered file, a different store name, an unknown format version, an oversized file, a key the device dropped or invalidated — reads as "no token held".
+It never throws and never returns partial data, and the person signs in again.
+The unreadable file is left in place until the next write or `clear()` replaces it, so a transient Keystore failure cannot destroy a session.
+Nothing is logged, and a `KmpToken` prints only its expiry.
+
+`requireUnlockedDevice = true` adds `setUnlockedDeviceRequired` (API 28 and newer; a lower API fails the constructor rather than silently dropping the protection).
+Use it only when a locked-screen renewal can wait: while the device is locked the key cannot be used, so the store reads as empty.
+
+The store is built from three parts that are plain JVM code and tested on the JVM with a software key: `SealedTokenStore` (format and failure policy, in common code), `AesGcmSealer` with `KmpSealingKeys` (the cipher), and `FileBlobStorage`.
+Another platform supplies a `KmpSealer` and a `KmpBlobStorage` and reuses `SealedTokenStore`.
+
+.Why not `androidx.security:security-crypto`
+[NOTE]
+====
+Every API of `androidx.security:security-crypto` (`EncryptedSharedPreferences`, `MasterKey`) is deprecated since 1.1.0-alpha07 "in favour of existing platform APIs and direct use of Android Keystore" (AndroidX release notes, https://developer.android.com/jetpack/androidx/releases/security, checked 2026-10-31; 1.1.0 stable is dated 2025-07-30 and nothing further is planned).
+The community replacement is DataStore with Tink, but `androidx.datastore:datastore-tink` is still an alpha (reported in 2026 migration guides), and Tink brings a keyset layer this one small secret does not need.
+So the store uses the platform Keystore directly, as the deprecation notice says, with the standard `AES/GCM/NoPadding` cipher.
+Key attestation is not used: the store protects data at rest on the device, it does not prove anything to a server.
+====
+
+Migrating from `EncryptedSharedPreferences`: sign in once with the new store.
+The old preferences file holds a session the person can simply renew, so no copy is needed; delete the old file (`context.deleteSharedPreferences("<name>")`) after the first successful write.
+
+== Seeing What The Client Sent
+
+By default a client logs nothing, so a failing call is invisible from both ends — "never called" and "called and rejected" look identical.
+Pass a logger to make the call visible on the platform's own log:
+
+[source,kotlin]
+----
+val transport = KtorClientTransport(
+    httpClient = kmpHttpClient(
+        OkHttp,
+        credentials = StoredCredentials(storage),
+        logger = { message -> Log.d("api", message) },
+    ),
+    baseUrls = mapOf("companies" to "https://api.example.com"),
+)
+----
+
+The default level is `HEADERS` — method, URL, status, and whether a credential travelled — which is what makes a failure diagnosable without putting request and response bodies in a log.
+`KmpClientLogLevel.BODY` adds them, for diagnostic use only.
+
+[[stream]]
+== Following Changes Live
+
+An entity that declares `@ExposeStream` (see xref:processors:stream.adoc[Live Change Feeds]) gets one more function on its generated client, `changes()`.
+It returns a Kotlin `Flow` of typed changes, so a screen follows the entity as it changes instead of polling:
+
+[source,kotlin]
+----
+companyClient.changes().collect { change ->
+    when (change) {
+        is KmpChange.Created -> list.add(change.entity)
+        is KmpChange.Updated -> list.replace(change.entity)
+        is KmpChange.Deleted -> list.remove(change.entityId)
+        is KmpChange.Resync -> list = companyClient.findAll()
+    }
+}
+----
+
+An entity without `@ExposeStream` has no `changes()`.
+
+The reader behind it lives in the client runtime, so the generated function is a few lines:
+
+* *Same transport.* The request goes through `KmpClientTransport.sendForStream`, so the base URL, the credential and the timeouts are the ones of the other calls of that client. A stream request is given no whole-call or read timeout of its own (a feed may be quiet for a long time); only the connection attempt is bounded.
+* *Reconnects by itself.* When the connection ends or is lost the flow waits and reconnects, with a pause that starts at one second, doubles on every failed attempt and stops growing at thirty seconds. A server's `retry:` field is honoured. `KmpReconnectPolicy` changes any of it, including `maxAttempts`.
+* *Resumes.* The id of the last event is sent back as `Last-Event-ID`, so the server replays what was missed (see xref:processors:stream.adoc#resume[Resuming after a disconnect]). `resumeFrom` starts the first connection from an id the app kept from a previous run.
+* *Tells when it cannot resume.* A `KmpChange.Resync` means the server could not replay from the id it was sent. Changes may have been missed: reload the entity (its list) and keep collecting, because live changes follow on the same connection.
+* *Reports its state.* `onConnection` is called with `KmpStreamConnection.Connected` and `KmpStreamConnection.Reconnecting(failure, attempt, pause)`, so a screen can show "live" or fall back to polling meanwhile.
+* *Ends on a failure retrying cannot fix.* A rejected credential (`UNAUTHENTICATED`), a refusal (`FORBIDDEN`) and every other failure whose `retryable` is `false` end the flow with the `KmpClientException`, the same failure kinds the other calls report; the browser's failed `fetch` is `OFFLINE` and is retried. Replace the `retryable` predicate of the policy to decide otherwise.
+* *Cancels cleanly.* Collecting is structured: cancelling the collecting scope, for example on sign-out, closes the connection and ends the reconnect loop. An exception thrown by the collector ends the flow and does not cause a reconnect.
+
+Events the client does not know are ignored; a known event that cannot be read ends the flow with a `SERVER_ERROR` failure rather than being dropped silently.
+
+The runtime also exposes the layers underneath for a stream that is not an entity feed: `KmpClientTransport.serverSentEvents(request)` yields raw `KmpSseEvent` values (id, event name, data) with the same reconnection, and `KmpSseParser` parses `text/event-stream` from bytes (`id`, `event`, `data`, `retry`, comments, multi-line data, `LF`, `CR` and `CRLF` line ends).
+
+The `Team` entity of `example-spring-multiplatform` declares `@ExposeStream`; `TeamChangesTest` in the app module subscribes through its generated `TeamClient.changes()`.
+
+== Following A Run
+
+A button that starts background work (a schedule's run now, a reprocess, a sweep's queued batches) must say whether the work is queued, running, done, failed or not needed, and how far it is. The start routes answer a run reference (`run`: `id`, `kind`, `name`); the follow routes answer where the run stands, the same way for a schedule, an enrichment source and an embedding collection, on the servlet and the reactive stack.
+
+[cols="2,3"]
+|===
+|Route |Answers
+
+|`GET <admin>/schedules/\{name}/runs/\{id}`
+|a schedule run (`kind` `SCHEDULE`); its `detail` is what the finished run reported
+
+|`GET <admin>/enrichment/\{name}/runs/\{id}`
+|the queued batches of an enrichment source (`ENRICHMENT`)
+
+|`GET <admin>/embeddings/\{name}/runs/\{id}`
+|the queued batches of an embedding collection (`EMBEDDING`)
+
+|`POST <admin>/schedules/\{name}/runs`
+|starts a schedule run and answers `202` at once with `run` and the first `report`
+|===
+
+`KmpRunProgressAdmin` reads one report, `KmpScheduleAdmin` lists, runs now and starts, and `KmpRunFollower` is the state holder a screen collects. `follow` is a cold `Flow` that reads at once, then every `every` (never faster than 200 ms), emits only a changed report and completes after the first terminal state (`DONE`, `FAILED`, `NOT_NEEDED`), when `atMost` is spent (`TimedOut`, the run itself goes on) or when the run cannot be followed (`Unavailable`: `404` at once, a transient failure after bounded retries; never a message). Cancelling the collector stops the polling.
+
+[source,kotlin]
+----
+val follower = KmpRunFollower(KmpRunProgressAdmin(transport, service = "api"))
+
+val started = KmpScheduleAdmin(transport, "api").start("ai-enrichment-sweep:track-tags")
+
+follower.follow(started.run).collect { state ->
+    when (state) {
+        is KmpRunProgressState.Following -> showProgress(state.report.batches, state.report.rows)
+        is KmpRunProgressState.Finished -> showResult(state.report)
+        is KmpRunProgressState.TimedOut -> showStillRunning(state.last)
+        is KmpRunProgressState.Unavailable -> showUnavailable(state.reason)
+    }
+}
+----
+
+A schedule run that queued work names it in `follows` on its listing entry and, once the schedule run is `DONE`, on the polled `KmpRunReport.follows` (`null` while it goes on and for a run that queued nothing; the `202` answer cannot know it yet): follow that reference too to see the batches to their end, with no second read of the schedule listing. The framework ships the sentence of every state as `ultima-nexus.run.state.<state>` in English, French and Japanese.
+
+`KmpRunReport.attempts` (`KmpRunAttempts`: `highest`, `retrying`, `nextRetryAt`, `failure`, and `isWaitingToRetry`) carries the retry of background work: a batch that waits for its retry keeps the run `RUNNING` and a given-up batch makes it `FAILED`, with `failure` (`KmpRunFailure`: `messageKey` and a sanitized `message`) saying why. The reason sentences ship as `ultima-nexus.run.failure.*` (`ai-provider-unavailable`, `ai-rate-limited`, `ai-upstream-error`, `ai-quota-exhausted`, `unknown`) plus `ultima-nexus.run.retrying` and `ultima-nexus.run.attempts`. `KmpRunFollower` emits a new state whenever the attempts change, so a screen sees the retry; a server that predates the field decodes to the defaults (never failed).
+
+== Type Mapping
+
+Some JVM types have no multiplatform equivalent.
+`UUID`, the `java.time` types, `BigDecimal` and `URI` do not exist outside the JVM, so a shared source set cannot name them.
+The generator renders them as `String` — the form they already travel in over the wire — so an identifier reads as `kotlin.String` in the generated signature.
+
+Everything else maps to its Kotlin peer: `int` to `kotlin.Int`, `List<T>` to `kotlin.collections.List<T>`, and your own generated request and response types keep their names.
+
+=== Server contract types have runtime peers
+
+The generated client never imports a server module: those are JVM-only, and a shared source set cannot see them.
+Where a generated method reads or writes a server contract type, the runtime supplies a serializable peer with the same JSON shape.
+Instants and statuses stay text, so a client still decodes a value a newer server adds.
+
+[cols="1,1,2"]
+|===
+|Entity feature |Generated methods |Runtime types
+
+|`@History(exposed = true)`
+|`history`, `historyAt`, and `restoreRevision` when the entity is replaced over REST
+|`KmpHistoryRevision` — `entityType`, `entityId`, `revision`, `kind`, `changedBy`, `changedAt` and the recorded `state` by field name. `restoreRevision` answers the entity's own response type.
+
+|`@WebhookSubscribable`
+|`registerWebhookSubscription`, `rotateWebhookSecret`, `listWebhookSubscriptions`, `findWebhookSubscription`, `listWebhookDeliveries` and the rest
+|`KmpSubscriptionRequest`, `KmpWebhookRegistration`, `KmpWebhookSecret` (the one-time secret a rotation returns), `KmpWebhookSubscription`, `KmpWebhookDelivery`, with `KmpWebhookEvent`, `KmpWebhookAttempt` and `KmpEntityRef` inside them.
+
+|`@PersonalData(subject = ...)`
+|`exportSubject`, `eraseSubject`
+|`KmpSubjectExport`, `KmpErasureRequest`, `KmpErasureReport`, with `KmpSubjectRef`, `KmpSubjectRecord`, `KmpErasedEntity` and `KmpLegalHold` inside them.
+|===
+
+The `Team` entity of `example-spring-multiplatform` exposes its history and accepts webhook subscriptions, so the app module compiles both families on every target.
+
+[[history-client]]
+=== Reading and restoring an entity's history
+
+An entity with an exposed `@History` gets its audit trail on the generated client, with no hand-written requests:
+
+[source,kotlin]
+----
+val revisions = teamClient.history(teamId, page = 1, size = 20)   // newest first
+val first = teamClient.historyAt(teamId, 1)                         // null when never recorded
+val restored = teamClient.restoreRevision(teamId, 1)                // the team as it now is
+----
+
+`restoreRevision` calls `POST /\{entity}/\{id}/history/\{revision}/restore`, which the server runs as an ordinary replace
+of the entity and records as a new revision (see xref:processors:history.adoc#restore[Restoring a revision] for what
+is put back and who may do it). On a versioned entity it takes the optional `ifMatch` of the other by-id writes, so a
+restore based on a version another device already replaced is refused with `412` instead of overwriting it. Like every
+write it takes an optional `idempotencyKey`.
+
+Reading and restoring are online calls. The trail lives on the server and the offline repository does not copy it, so
+offline `history` and `historyAt` fail with the transport's connection failure, as any read the store does not cache.
+`restoreRevision` is not queued by the offline repository either: the server rebuilds the state from a trail the device
+does not hold, so a restore made offline could not be checked against what the device shows. Offline it fails the same
+way, and the caller retries when the connection is back, passing the same `idempotencyKey` so a restore whose answer was
+lost is replayed rather than recorded twice. The restored row reaches a device's local store like any other server-side
+change, with its next pull or over the change feed.
+
+The `Team` entity of `example-spring-multiplatform` restores through the generated client in the app module's
+`TeamHistoryClientTest`.
+
+=== Relationships travel as identifiers
+
+A relationship is carried as a `KmpReference` — the related record reduced to its **id** — a `to-one` as one reference, a collection as a `Set` of them. That is the object the server sends and accepts (`{"album": {"id": "…"}}`), so a write names the related row with `KmpReference(id)` and a read yields its id; the related row's own fields come from the related client. A linked-collection read (`findTags`, `findCourses`) returns the related records' bodies, one page at a time: it takes optional `page` and `size`, and without them the server answers its default page. Read a collection that can outgrow a page by asking for successive pages until one comes back shorter than `size`.
+
+The related type is a JVM class the multiplatform compiler never sees, and it has a Kotlin peer only when it too carries `@GenerateClient`. Naming it would emit a client that compiles for some entities and not others. An id always exists, is what the link and unlink calls send back, and keeps the generated sources closed over types the generator itself produces. Fetch the related rows through that entity's own client when you need more than the identifier.
+
+== Supported Targets
+
+The client runtime is built and tested for Android, iOS, the JVM and the browser through Kotlin/Wasm.
+Those are the default target set, so a consuming module declares nothing beyond the bundle to reach them; building the Android target needs the Android SDK, and the `ios*` targets need Xcode to link and run.
+
+`linuxX64` is deliberately outside that default: Compose Multiplatform publishes nothing for it, so including it would make the default a set no module carrying UI could satisfy — every Compose dependency would fail to resolve for that one platform, reporting the dependency rather than the target that caused it. A headless module that wants it names its own list with `ultimaNexusJvm.multiplatform.targets`.
+
+The same generated client serves all of them, so a browser app and a phone app call your API through identical code.
+Only the Ktor engine differs per platform — `ktor-client-okhttp` on Android, `ktor-client-darwin` on iOS — because the transport names the contract rather than an engine.
+
+== Classifying A Failure
+
+`KmpFailureKind.ofHttpStatus(status)` is the one table from an HTTP status to the kind a screen renders, shared by the transport, the offline sync's bulk answers and your own code: `401` is `UNAUTHENTICATED`, `403` `FORBIDDEN`, `404` and `410` `NOT_FOUND`, `400`, `413`, `415` and `422` `INVALID`, `409` and `412` `CONFLICT`, `429` `THROTTLED`, `408` and `504` `TIMEOUT`, any other `5xx` `SERVER_ERROR`, and everything else, or no status at all, `UNKNOWN` -- never a guess.
+
+[source,kotlin]
+----
+KmpFailure(KmpFailureKind.ofHttpStatus(refusal.status), refusal.detail)
+----
+
+=== Catching Without Swallowing Cancellation
+
+`runCatching` catches `Throwable`, which in a coroutine includes the `CancellationException` that cancels it: the coroutine carries on after its scope is gone, and a cancelled sign-in is reported as "server unreachable".
+`catchingNonCancellation { ... }` returns the block's value, or `null` when it failed for any reason other than cancellation, which it rethrows.
+It is inline, so the block may suspend.
+
+[source,kotlin]
+----
+val row = catchingNonCancellation { client.findById(id) } ?: return
+----
+
+Use it for "use the value, or fall back".
+When the failure itself matters -- to classify, to log -- catch `KmpClientException` explicitly instead.
+
+== See Also
+
+* xref:annotation-processors.adoc[Annotation Processors]
+* xref:configuration.adoc[Configuration]

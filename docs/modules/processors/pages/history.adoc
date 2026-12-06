@@ -1,0 +1,302 @@
+= Audit History (`@History`)
+:description: A queryable record of who changed an entity, to what, and when. One annotation records a revision per committed write and exposes the trail at GET /entities/\{id}/history — the question an entity's own fields can never answer.
+:toc:
+:toclevels: 3
+
+An entity's fields describe what it is *now*. They cannot answer what a field held last Tuesday, or who changed it since. `@History` adds that missing record: every committed create, update, and delete appends one revision to a queryable trail, and the trail is exposed for reading over HTTP.
+
+The framework already stamps an entity with its creator and last modifier. Those stamps describe the entity's current state only — the previous values are gone the moment they are overwritten. An audit trail keeps them.
+
+== One annotation
+
+`@History` records the entity's changes as they commit, so it is paired with `@Events`:
+
+[source,java]
+----
+@GenerateStack
+@History
+@Events
+@PersistJpa
+public record Ledger(@Nullable UUID id, String reference, BigDecimal balance) {}
+----
+
+This generates two read endpoints beside the entity's own:
+
+[cols="1,3"]
+|===
+| Endpoint | Returns
+
+| `GET /ledgers/\{id}/history`
+| The entity's recorded revisions, newest first, paginated with `?page=` and `?size=`.
+
+| `GET /ledgers/\{id}/history/\{revision}`
+| One recorded revision, or `404` when the entity has no such revision.
+
+| `POST /ledgers/\{id}/history/\{revision}/restore`
+| The entity put back to that revision, as an ordinary replace (see <<restore>>). Generated when the entity is read and replaced by identifier over REST.
+|===
+
+A revision is appended only *after* the originating transaction commits, so a write that later rolls back leaves nothing behind — the trail records what happened, never what was merely attempted.
+
+== Append-only by construction
+
+The trail cannot be rewritten. The write contract offers exactly one operation:
+
+[source,java]
+----
+@FunctionalInterface
+public interface HistoryWriterPort {
+
+    void append(HistoryRecord record);
+}
+----
+
+There is no update and no delete — not on the port, and not among the generated endpoints. A trail that could be edited would not be an audit trail, so the restriction is structural rather than a matter of configuration. Restoring an earlier revision does not change this: it writes the *entity*, and the trail records that write as one more revision.
+
+== What a revision holds
+
+Each revision is a `HistoryRecord`: which entity it belongs to, its monotonic revision number within that entity's trail, the kind of change, who made it, when it committed, and the recorded field values.
+
+[source,java]
+----
+public record HistoryRecord(
+    AuditedRef ref, long revision, EventType kind, @Nullable String changedBy, Instant changedAt,
+    Map<String, @Nullable Object> state) {}
+----
+
+`changedBy` is the authenticated principal, or `null` when the write happened outside an authenticated context — a migration or a system job. The recorded `state` is a plain field-name-to-value map rather than a serialized entity, so a revision written today is still readable after the entity class has gained a field, and every persistence backend writes and reads the same shape.
+
+On the wire, the reference is flattened:
+
+[source,json]
+----
+{
+  "entityType": "Ledger",
+  "entityId": "019f94e3-50b1-7151-845f-24c85e72e700",
+  "revision": 2,
+  "kind": "UPDATED",
+  "changedBy": "alice",
+  "changedAt": "2026-07-24T16:09:13.625325Z",
+  "state": { "reference": "ACC-1001", "balance": 77.0 }
+}
+----
+
+== Snapshot or diff
+
+`strategy` chooses how much of the entity each revision keeps:
+
+[source,java]
+----
+@History(strategy = HistoryStrategy.DIFF)
+public record Contract(@Nullable UUID id, String reference, String terms, String counterparty) {}
+----
+
+`SNAPSHOT` (the default) records the entity's full state at every revision, so reading a past version is a single row read. `DIFF` records only the fields whose value actually changed, which is markedly more compact for a wide entity edited one field at a time, and answers "what changed in this revision" directly — at the cost of replaying diffs from the creating revision to rebuild a complete past state.
+
+== Who may read the trail
+
+The trail is a read route of its own, `GET \{basePath}/\{id}/history`, and by default it is under the entity's read
+roles: anyone who may read an entity may read how it was edited. A trail often holds more than the entity shows (who
+edited a row, what it held before), so `readRoles` puts it under roles of its own.
+
+[source,java]
+----
+@GenerateStack
+@Secured(readRoles = "LISTENER", writeRoles = "ADMIN")
+@History(readRoles = "ADMIN")
+@PersistJpa
+public record Album(@Nullable UUID id, String title) {}
+----
+
+A `LISTENER` reads the albums and receives `403` on `/albums/\{id}/history`; an `ADMIN` reads both. The rule is installed
+by the same security filter chain as the role matrix of `@Secured`, on the blocking and the reactive stack alike, and it
+is generated as `\{Entity}HistorySecurityContribution`. It matches only the history sub-tree, so the entity's own reads
+keep their roles. The write and delete roles of the entity are carried over unchanged.
+
+== The trail follows the ownership of the row
+
+On an entity that declares `@OwnedBy` the trail is scoped to the caller by the row it describes. Before the controller
+serves a revision it reads the row through the entity's own by-identifier read, which is narrowed by the same
+predicate as every other read of the entity: the owner, the shared rows the caller may see, the published rows, the
+rows granted to the caller through `@ReadGrant`, and the parent an owned-through entity hangs off. The scope is applied
+on every backend and on both transports; the reactive controller resolves it from the request's own security context.
+
+* The owner and whoever the row was granted to read it receive the trail.
+* Any other caller receives `404`, the answer the entity itself gives for a row that is not theirs, so the trail does
+  not tell a stranger that the row exists.
+* The trail of a row nobody can read any more, a deleted one included, is not served over HTTP. It remains reachable
+  in-process through the history port.
+
+An exposed `@History` on an `@OwnedBy` entity needs the `FIND_BY_ID` operation, since that read is what decides. The
+processor refuses the declaration otherwise, with the choice of adding the operation or setting `exposed = false`.
+
+[[restore]]
+== Restoring a revision
+
+`POST \{basePath}/\{id}/history/\{revision}/restore` puts an entity back to a recorded revision. It is an ordinary replace
+of the entity, run through the entity's own read and `PUT`:
+
+. The entity's field values at that revision are rebuilt from the trail: the revision itself under `SNAPSHOT`, every
+  revision up to it applied oldest first under `DIFF`.
+. The entity is read as the caller sees it now, and the recorded values are put back on top.
+. The result goes through the entity's own replace, with the same ownership check, `If-Match` and
+  `If-Unmodified-Since` preconditions, bean validation and field-restriction rules as a `PUT`, and the same events.
+  The trail records it as a new `UPDATED` revision; nothing already recorded is rewritten.
+
+The answer is the replace's answer: `200` with the restored entity, `404` when the entity or the revision does not
+exist (a deleted row cannot be restored this way), `412` when a precondition fails, and a refusal when the revision
+records a delete or its values are no longer valid for the entity (a field since made mandatory, a value since
+constrained).
+
+What a restore puts back is the entity's own scalar and embedded fields. The identifier, the version and the owner of
+an `@OwnedBy` row keep their current value, a relationship keeps its current target (the trail does not record it in a
+form the request accepts), and a field under `@RestrictedField` is left out of the replace so it keeps its stored value:
+putting it back would write a value the caller may not see or set.
+
+The replace is read through the application's own mapper, which by default rejects unknown properties. The response
+members a request type has no place for (the identifier and version of a split-DTO entity, for one) are skipped by name
+for that one read; a recorded value for a member the request no longer has is still refused, and the mapper's
+configuration is never loosened.
+
+A restore writes the entity and reveals what an earlier revision held, so the caller needs both a write role of the
+entity and a role that reads the trail (`@History(readRoles)`, or the entity's read roles when it names none). One role
+list can only say "any of", so the rule is generated as `\{Entity}HistoryRestoreSecurityContribution`, whose
+`writeAlsoRequires()` makes the security filter chain demand one role of each list, on the blocking and the reactive
+stack alike. On an `@OwnedBy` entity a caller who does not own the row receives `404`, as for the trail.
+
+[source,bash]
+----
+curl -X POST -H 'If-Match: "4"' https://api.example.com/api/ledgers/42/history/1/restore
+----
+
+The route follows the shape of Google's https://google.aip.dev/162[AIP-162] rollback: a `POST` custom method that
+records the restore as a new revision rather than rewinding the trail.
+
+== Recording without exposing
+
+An entity can keep a trail without publishing it:
+
+[source,java]
+----
+@History(exposed = false)
+public record Payroll(@Nullable UUID id, String employeeName, BigDecimal salary) {}
+----
+
+Revisions are still recorded, and still readable in-process through the history port — but no HTTP surface is generated for them. This is the shape for a compliance trail that must exist for later inspection without being readable by the application's own API clients.
+
+== Field restrictions apply to the trail
+
+A field the caller may not see on the entity is masked or omitted in its revisions too, under exactly the same conditions:
+
+[source,java]
+----
+@GenerateStack
+@History
+@Events
+@Secured(fieldAccess = true)
+public record Payroll(
+    @Nullable UUID id,
+    @RestrictedField(roles = "ADMIN", mask = MaskStrategy.LAST_FOUR) String taxId,
+    @RestrictedField(roles = "PAYROLL", onRead = false) BigDecimal salary) {}
+----
+
+The decision is the same one the serializers make for a normal read, so the rule lives in one place and cannot drift between the two surfaces. Without this, `GET /payrolls/\{id}/history` would hand a caller the very field `GET /payrolls/\{id}` withholds, and the audit trail would become a way to read around a field restriction.
+
+Note that the trail *stores* the entity's real values — a trail of masked values would be useless to the auditors it exists for. Restrictions are applied when a revision is read, not when it is recorded.
+
+== Multi-tenancy
+
+A `@TenantScoped` entity keeps each tenant's trail separate. Every read is scoped to the caller's tenant in the query itself rather than in calling code, so no read path can omit the check and cross a tenant boundary. Before the trail of a `@TenantScoped` entity is served over HTTP, the generated controller reads the row through the entity's own by-id read, which every store confines to the caller's tenant, so a trail of another tenant's row answers `404` even for a request that names no tenant; an exposed trail on a tenant-scoped entity without `FIND_BY_ID` is a compile-time error.
+
+== The neutral contract
+
+Reading and recording are expressed against a vendor-neutral port, so an audited entity keeps its trail on whichever persistence backend it uses:
+
+[source,java]
+----
+public interface HistoryPort {
+
+    Page<HistoryRecord> findRevisions(HistoryQuery query, PageRequest request);
+
+    Optional<HistoryRecord> findRevision(HistoryQuery query);
+}
+----
+
+This is why the framework records revisions itself rather than delegating to an ORM-specific auditing module: such a module would confine the capability to that one ORM, and the JPA, jOOQ, and R2DBC stores are peers here, not a primary and its fallbacks.
+
+== The reactive stack
+
+A reactive entity — one persisted with `@PersistR2dbc` and exposed with `@ExposeReactiveRest` — keeps its trail the same way, without blocking the event loop. `@History` on such an entity records a revision per committed reactive write and serves the trail over WebFlux at the same paths, returning a `Mono` and a `Flux` rather than a materialised body:
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveRest
+@PersistR2dbc
+@Events
+@History
+public record Voucher(@Nullable UUID id, String code, BigDecimal balance) {}
+----
+
+Recording a reactive write is not the same problem as recording a blocking one. A reactive transaction commits on a `ReactiveTransactionManager`, which carries its transaction in the reactive context rather than on the thread, so a revision is appended only when the commit actually happens — the reactive recording bridge returns the append as a publisher that the framework subscribes as part of that commit. The reading side mirrors the blocking `HistoryPort` over a `Flow.Publisher`:
+
+[source,java]
+----
+public interface ReactiveHistoryPort {
+
+    Flow.Publisher<Page<HistoryRecord>> findRevisions(HistoryQuery query, PageRequest request);
+
+    Flow.Publisher<HistoryRecord> findRevision(HistoryQuery query);
+}
+----
+
+The store reads and writes the same shared `entity_history` table through a reactive `DatabaseClient`, so a reactive application's trail is byte-identical to a blocking one's and the two can even share a database. Field restrictions, multi-tenancy, and the append-only guarantee all hold unchanged on the reactive stack.
+
+== The generated frontend timeline
+
+An audited entity whose frontend is generated with `@GenerateFrontend` also gets a read-only *timeline* view of its recorded revisions — newest first, one row per revision showing the change kind, who made it, when it committed, and the recorded field values. The timeline renders on both the Vaadin full-page and the htmx partial renderers, and over both the mono-repo `SERVICE` binding (reading the in-process disclosing history port) and the multi-repo `CLIENT` binding (reading the remote trail through the typed client's `history` method) — so the audit trail is visible wherever the entity's list is. The Vaadin route is `\{route}/\{id}/history` and the htmx page is `/ui/\{route}/\{id}/history`. When the entity also exposes a live change feed, the timeline reloads as a revision is recorded, over the same feed the list view uses.
+
+The timeline is generated only for the server-rendered renderers. An entity whose `@GenerateFrontend` names only `compose` gets no timeline accessor or view: the multiplatform client reads the trail through the REST endpoint or the typed client, so an exposed `@History` on such an entity adds nothing that needs the blocking history port, and a reactive application starts without it. On a reactive stack with the `SERVICE` binding, a Vaadin or htmx timeline reads through the reactive history port, collecting the publisher on the request thread the way the generated list views do.
+
+== The typed client
+
+An audited entity generated with `@GenerateClient` gains two trail-read methods on its typed client, so a separate frontend or service reads the trail with no hand-written HTTP:
+
+[source,java]
+----
+List<HistoryRevisionView> revisions = productClient.history(id, 1, 20);
+
+HistoryRevisionView third = productClient.historyAt(id, 3);
+----
+
+`history` reads a page of revisions newest-first — the plain array the endpoint returns — and `historyAt` reads one recorded revision. Both are generated only when the entity actually publishes its trail (`@History(exposed = true)`), because there is otherwise no endpoint to call. The client decodes into the same flat `HistoryRevisionView` every reading surface uses.
+
+Where the entity is read and replaced over REST the client also gains `restoreRevision(id, revision)`, which calls the
+restore route and returns the restored entity:
+
+[source,java]
+----
+ProductResponse restored = productClient.restoreRevision(id, 1L);
+----
+
+The multiplatform client generates the same three calls (`history`, `historyAt`, `restoreRevision`); see
+xref:ROOT:multiplatform-client.adoc#history-client[the multiplatform client].
+
+== Storage
+
+Every audited entity in an application shares one `entity_history` table, so adding `@History` to an entity needs no new schema work. The table is provisioned automatically at startup with an idempotent script, and an application that prefers to own the table outright can simply create it in its own migration — the script leaves an existing table untouched. An application whose schema is managed by migrations takes the table from the generated chain instead (`entity-history` in `ultimanexus.migration.frameworkTables`, see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]).
+
+The natural read — one entity's trail, newest first — is a covered index lookup on `(entity_type, entity_id, revision)`. That composite is also unique, so a concurrent double-allocation of a revision number fails loudly rather than silently corrupting the trail.
+
+The recorded field values are stored as a JSON document, through the application's own configured serializer, so a recorded value serializes exactly as the application's API renders it.
+
+== Requirements
+
+`@History` requires `@Events`: the trail is built from the entity's committed change events, so the entity must publish them.
+
+== See also
+
+* xref:events.adoc[Domain Events (`@Events`)] — the committed-change stream the trail is recorded from
+* xref:security.adoc[Security (`@Secured`, `@RestrictedField`)] — the field restrictions the trail honours
+* xref:stream.adoc[Live Change Feeds (`@ExposeStream`)] — the live peer of the same event stream
+* xref:multi-tenancy.adoc[Multi-Tenancy (`@TenantScoped`)] — how a trail is partitioned per tenant

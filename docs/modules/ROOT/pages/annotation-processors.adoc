@@ -1,0 +1,1570 @@
+= Annotation Processors
+:description: How Ultima Nexus uses compile-time annotation processors to eliminate boilerplate.
+
+Ultima Nexus uses **compile-time annotation processors** to generate the repetitive layers of your application.
+No reflection. No runtime proxies. Just plain Java code generated during compilation.
+
+== How It Works
+
+Annotate a record (or class, interface, abstract class) with one of the code-generation annotations and the processor runs during `javac` compilation, producing Java source files in `build/generated/sources/annotationProcessor/`. The generated code follows the same hexagonal architecture as hand-written code.
+
+== Three Tiers of Code Generation
+
+The annotations are organized into three tiers. Higher tiers compose lower tiers -- you pick the level of control you need.
+
+=== Tier 1: Per-Layer Annotations
+
+Generate individual hexagonal layers independently. Use these when you want fine-grained control -- for example, generate the entity and repository but hand-write the service with custom logic.
+
+[cols="2,3"]
+|===
+| Annotation | Generates
+
+| `@GenerateEntity`
+| JPA entity class with `@Entity`, `@Id`, `@GeneratedValue`, getters, builder, Hibernate-proxy-aware `equals`/`hashCode`/`compareTo`. Automatically adds `@Enumerated(EnumType.STRING)` on enum properties, `@Column(nullable = false)` on non-`@Nullable` properties, and `@Version` when `versioned = true`.
+
+| `@GenerateRepository`
+| Spring Data JPA repository interface extending Ultima Nexus repository fragments
+
+| `@GenerateOutputPort`
+| Spring `@Component` implementing output port interfaces, delegating to the repository
+
+| `@GenerateService`
+| Spring `@Service` implementing service interfaces, delegating to the output port
+
+| `@GenerateInputAdapter`
+| Spring `@Component` implementing input adapter interfaces with `Adaptable` chains
+
+| `@GenerateController`
+| Spring `@RestController` with `@RequestMapping`, implementing MVC controller interfaces
+|===
+
+Each Tier 1 annotation (except `@GenerateEntity`) accepts `operations`, `packageName`, and `entity` attributes. `@GenerateController` also accepts `path`. `@GenerateEntity` accepts a nested `@EntityConfig` annotation via the `value` or `entity` attribute, which groups all entity-related settings (tableName, versioning, auditing, softDelete, inheritance).
+
+==== Tier 1 Attributes (except @GenerateEntity)
+
+[%autowidth.stretch,cols="1,2,1"]
+|===
+| Attribute | Description | Default
+
+| `operations`
+| Which CRUD operations to include
+| All six operations
+
+| `packageName`
+| Package for the generated class
+| Same package as the annotated type
+
+| `entity`
+| Entity class for custom base mode, e.g., `entity = Company.class` (see <<custom-base-mode>>). Ignored in entity mode.
+| `void.class` (resolved by convention)
+
+| `path` +
+(_@GenerateController only_)
+| REST resource path
+| Auto-derived from entity name
+|===
+
+Example -- generate only the entity and repository:
+
+[source,java]
+----
+@GenerateEntity
+@GenerateRepository(operations = { CrudOperation.SAVE, CrudOperation.FIND_BY_ID })
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+=== Tier 2: @GenerateStack
+
+Generates all six layers at once for a single entity. Equivalent to applying all Tier 1 annotations with the same settings.
+
+[source,java]
+----
+@GenerateStack
+public record Company(@Nullable UUID id, @Nullable String name) {}
+
+// Generates: CompanyEntity, CompanyRepository, CompanyOutputPort,
+// CompanyService, CompanyInputAdapter, CompanyController
+----
+
+==== @GenerateStack Attributes
+
+[%autowidth.stretch,cols="1,2,1"]
+|===
+| Attribute | Description | Default
+
+| `operations`
+| Which CRUD operations to include (applied to all generated layers)
+| All six operations
+
+| `path`
+| REST path for the generated controller (e.g., `"/companies"`)
+| Auto-derived from class name (kebab-case, pluralized)
+
+| `entity`
+| Nested `@EntityConfig` for entity-related settings (tableName, versioned, auditable, softDelete, inheritance)
+| Default `@EntityConfig`
+|===
+
+Entity features are configured via the nested `@EntityConfig` annotation: `@GenerateStack(entity = @EntityConfig(versioned = true, auditable = true))`.
+
+=== Tier 3: @GenerateApplication
+
+Generates complete CRUD stacks for multiple entities defined as inner types, plus a `@SpringBootApplication` main class. This is the zero-boilerplate option.
+
+[source,java]
+----
+@GenerateApplication
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, @Nullable String name) {}
+
+    @GenerateStack(path = "/depts")
+    public record Department(@Nullable UUID id, @Nullable String title) {}
+}
+
+// Generates: full CRUD stack for both entities,
+// plus MyAppApplication.java with @SpringBootApplication
+----
+
+Inner types may carry `@GenerateStack` to override per-entity settings. Inner types without `@GenerateStack` inherit the defaults from `@GenerateApplication`.
+
+The generated class imports no exception handler: the MVC or the WebFlux auto-configuration registers the right one, so it is correct on both stacks. An application built from top-level `@GenerateStack` entities needs no host type at all: pass `-Aultimanexus.application.class=com.example.ShopApplication` to the compiler and the main class is generated (see xref:processors:reactive.adoc#_the_main_class_needs_no_file[the main class needs no file]).
+
+[#null-marked-packages]
+==== `@NullMarked` packages without a `package-info.java`
+
+https://jspecify.dev/docs/user-guide/#nullmarked[JSpecify] asks for null-marking at package level: a type in a package that is not marked is "unspecified", and a null checker (NullAway, Spring 7's own checks, Kotlin's interop) cannot tell a missing `@Nullable` from an intentional non-null. Spring Framework 7 and Spring Boot 4 mark their own packages `@NullMarked`, and a package-info file per package is the standard way to do the same. Pass `-Aultimanexus.nullmarked=true` to the compiler and the application processor writes the file for every package of the compilation that has none:
+
+[source,kotlin]
+----
+// build.gradle.kts
+tasks.named<JavaCompile>("compileJava") {
+    options.compilerArgs.add("-Aultimanexus.nullmarked=true")
+    options.compilerArgs.add("-Aultimanexus.nullmarked.exclude=com.example.legacy.*,com.example.generated")
+}
+----
+
+* The option is off unless it is `true`. Any other value except `false` fails the build naming the option.
+* A package that already has a `package-info.java` in the compilation is never touched, so a hand-written one (with its package documentation, or an `@org.jspecify.annotations.NullUnmarked` that opts that one package out) always wins.
+* `-Aultimanexus.nullmarked.exclude` lists packages to leave alone, comma separated; `com.example.legacy.*` also excludes everything below `com.example.legacy`. An entry that is not a package name fails the build.
+* The default package is skipped (Java allows no package-info for it), and so are packages whose only sources another processor generates.
+* `org.jspecify:jspecify` must be on the compile classpath (`compileOnly` is enough; the annotation has class retention). The build fails naming the dependency when it is not, instead of writing files that cannot compile.
+* *Checkstyle's `JavadocPackage` rule* (on in the framework's default configuration, which is also the rule this repository's own gate applies) reads the sources and asks every package for a hand-written `package-info.java` with package Javadoc. A generated file lives in the build output and carries no description, so it cannot satisfy that rule. A project that keeps the rule therefore keeps a hand-written `package-info.java` with Javadoc and `@NullMarked` in each package (the rule's purpose is the package documentation), and the option is for the packages of a project that does not enforce it, or that has no documentation to write. Do not suppress the rule to make the generated files pass; write the file.
+* Java compilations only: Kotlin has no package-info; a Kotlin module's Java sources are covered when the Java compilation runs with the option.
+
+The files are generated into the annotation-processor output, one line of annotation each, with a comment saying they can be replaced by a hand-written file.
+
+==== @GenerateApplication Attributes
+
+[%autowidth.stretch,cols="1,2,1"]
+|===
+| Attribute | Description | Default
+
+| `defaultOperations`
+| Default CRUD operations for inner types without their own `@GenerateStack`
+| All six operations
+
+| `applicationName`
+| Name for the generated `@SpringBootApplication` class
+| `"\{ClassName}Application"`
+
+| `defaultPath`
+| Path prefix prepended to each entity's derived path
+| Empty (no prefix)
+
+| `defaultTablePrefix`
+| Table name prefix prepended to each entity's derived table name
+| Empty (no prefix)
+
+| `defaults` / `value`
+| Nested `@EntityConfig` with application-wide defaults (versioned, auditable, softDelete, entitySuffix, packageName, inheritance)
+| Default `@EntityConfig`
+|===
+
+Application-wide entity defaults are set via `@EntityConfig`: `@GenerateApplication(@EntityConfig(versioned = true, auditable = true))`.
+
+== Business Action Endpoints
+
+CRUD covers create, read, update, and delete — but most real APIs also expose *domain actions*: `ship`, `approve`, `transfer`, `close`, `recalculate`. Write the action as a plain method on your `@GenerateStack` record and the processor generates the full hexagonal stack for it — endpoint, request body, use case, persistence — just like it does for CRUD.
+
+[source,java]
+----
+@GenerateStack
+public record Order(@Nullable UUID id, OrderStatus status, @Nullable String trackingNumber) {
+
+    // Detected automatically -> POST /orders/{id}/ship
+    public Order ship(String trackingNumber) {
+
+        return new Order(id, OrderStatus.SHIPPED, trackingNumber);
+    }
+}
+----
+
+The method is your only business code; the framework wraps it with the load, the persistence, and the HTTP. For `Order.ship` the processor emits an `OrderShipCommand` record (the path id plus the method's parameters), an `OrderShipUseCase` bean that loads the order, calls your method, and saves the result, an `OrderShipInputAdapter`, and a `POST /orders/\{id}/ship` controller method on the generated `OrderController`. The use case is transport-neutral, so the same action can later be driven by other transports.
+
+=== Method Classification
+
+The processor classifies each action by its signature and maps it to a default HTTP shape:
+
+[cols="1,3,2"]
+|===
+| Shape | Method | Default endpoint
+
+| Self-mutation
+| Returns the record type (`Order ship(...)`) — load, call, *save* the result
+| `POST /orders/\{id}/ship`
+
+| Void
+| Returns `void` (`void validate()`) — load, call, no save
+| `POST /orders/\{id}/validate`
+
+| Query
+| Returns another type (`BigDecimal total()`) — load, call, return the value, no save
+| `GET /orders/\{id}/total`
+
+| Static factory
+| `static` returning the record type (`static Order draft(...)`) — call, save, no target to load
+| `POST /orders/draft`
+|===
+
+The returned record carries only the fields you change; the framework preserves the entity's id, optimistic-lock `version`, soft-delete marker, audit columns, and relationships across the action.
+
+On a `@StateMachine` entity the state field is never taken from an action's result: only a transition moves it, and an action returning a different state is refused with `409 Conflict` and saves nothing — see xref:processors:statemachine.adoc#business-actions[Business actions never move the state].
+
+=== Customising and Excluding Actions
+
+Action detection is opt-out, not opt-in. Every public method on the record is an action by default; annotate one with `@Action` to override its endpoint, or `@Action.Exclude` to keep it internal. `@Override` methods (such as a custom `compareTo`) and the structural `builder` / `toBuilder` / `getId` methods are never treated as actions.
+
+[source,java]
+----
+@Action(path = "fast-track", method = "POST", roles = {"ADMIN"}, idempotent = false, async = false)
+public Order expedite() {
+
+    return new Order(id, OrderStatus.EXPEDITED, trackingNumber);
+}
+
+@Action.Exclude
+public boolean isShippable() {
+
+    return status == OrderStatus.CONFIRMED;
+}
+----
+
+`@Action` attributes: `path` (default: kebab-case of the method name), `method` (default: inferred from the shape; `GET`, `POST`, `PUT`, `PATCH` or `DELETE`, case-insensitive, any other value is a compile error, and the blocking and reactive controllers both serve the declared verb), `summary` (default: the method's Javadoc), `roles` (default: the entity's write roles), `idempotent`, and `async`. A method whose name collides with a generated CRUD operation (`save`, `delete`, `findById`, …) is reported as a compile error — rename it or exclude it.
+
+== Automatic JPA Annotation Inference
+
+The entity generator automatically infers JPA annotations from source property metadata, eliminating the need to manually specify common JPA mappings.
+
+=== Enum Properties
+
+Properties whose type is a Java `enum` are automatically annotated with `@Enumerated(EnumType.STRING)`. This persists the enum constant name (not the ordinal position), which is the recommended approach for data safety.
+
+[source,java]
+----
+public enum CompanyStatus { ACTIVE, INACTIVE, CLOSED }
+
+@GenerateEntity
+public record Company(@Nullable UUID id, String name, CompanyStatus status) {}
+
+// Generated entity field:
+// @Enumerated(EnumType.STRING)
+// @Column(nullable = false)
+// private CompanyStatus status;
+----
+
+If you provide your own `@Enumerated` annotation on the source property, the generator respects it and does not add a second one.
+
+=== Non-Nullable Column Inference
+
+Properties that are _not_ annotated with `@Nullable` (from jspecify) automatically receive `@Column(nullable = false)` on the generated entity field. This ensures the database schema enforces non-nullability.
+
+[source,java]
+----
+@GenerateEntity
+public record Company(
+    @Nullable UUID id,     // id is nullable (managed by JPA)
+    String name,           // NOT @Nullable → @Column(nullable = false)
+    @Nullable String note  // @Nullable → no @Column added
+) {}
+----
+
+If you provide your own `@Column` annotation on the source property, the generator respects it and does not add a second one.
+
+=== Optimistic Locking (@Version)
+
+Setting `versioned = true` in `@EntityConfig` (e.g., `@GenerateStack(entity = @EntityConfig(versioned = true))`) generates a `@Version private Long version` field on the entity. Hibernate uses this field for optimistic concurrency control -- it automatically increments the version on each update and throws `StaleObjectStateException` if a concurrent modification is detected.
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(versioned = true))
+public record Company(@Nullable UUID id, String name, CompanyStatus status) {}
+
+// Generated entity includes:
+// @Version
+// @Nullable
+// private Long version;
+// public Long getVersion() { return version; }
+----
+
+On `@PersistR2dbc` and `@PersistJdbc` the field is Spring Data's `@Version @Column("version") Long version`: an insert stores `0`, and every update is `WHERE version = ?` with the next value. A jOOQ-persisted entity cannot be versioned; the processor reports it. See xref:processors:etags.adoc#_reactive_stack_webflux_and_r2dbc[the reactive stack] for the `ETag` and `If-Match` behaviour of a reactive controller.
+
+A versioned entity may be the target of a to-one `@Relationship` or an element of a to-many one. Inside its owner it is a read-only reference: the owner's response shows its `version`, and a write of the owner never carries it nor changes the related row. See xref:processors:etags.adoc#_a_versioned_entity_as_a_relation_target[A versioned entity as a relation target].
+
+For `@GenerateApplication`, use `@EntityConfig(versioned = true)` to enable versioning on all inner entity types:
+
+[source,java]
+----
+@GenerateApplication(@EntityConfig(versioned = true))
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, String name) {}
+    public record Department(@Nullable UUID id, String title) {}
+}
+// Both CompanyEntity and DepartmentEntity get @Version fields
+----
+
+=== Auditing (@CreatedDate, @LastModifiedDate, @CreatedBy, @LastModifiedBy)
+
+Setting `auditable = true` generates the four Spring Data JPA auditing fields on the entity plus the JPA entity listener:
+
+* `@CreatedDate @Column(updatable = false) private Instant createdAt` -- set once on creation
+* `@LastModifiedDate private Instant lastModifiedAt` -- updated on every save
+* `@CreatedBy @Column(updatable = false) private String createdBy` -- set once on creation (requires an `AuditorAware<String>` bean)
+* `@LastModifiedBy private String lastModifiedBy` -- updated on every save (requires an `AuditorAware<String>` bean)
+* `@EntityListeners(AuditingEntityListener.class)` on the entity class
+
+NOTE: The same four properties and columns are available on the non-ORM stores. A `@PersistJdbc` or `@PersistJooq` entity has no JPA entity listener, so its generated adapter stamps the four properties on every write from the same `AuditorAware<String>` bean; see xref:processors:jdbc-persistence.adoc#_audit_columns[Spring Data JDBC] and xref:processors:jooq-persistence.adoc#_audit_columns[jOOQ].
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(versioned = true, auditable = true))
+public record Company(@Nullable UUID id, String name) {}
+
+// Generated entity includes:
+// @EntityListeners(AuditingEntityListener.class)
+// @Entity @Table(name = "company")
+// public class CompanyEntity {
+//     @CreatedDate @Column(updatable = false) @Nullable private Instant createdAt;
+//     @LastModifiedDate @Nullable private Instant lastModifiedAt;
+//     @CreatedBy @Column(updatable = false) @Nullable private String createdBy;
+//     @LastModifiedBy @Nullable private String lastModifiedBy;
+//     ...
+// }
+----
+
+[IMPORTANT]
+====
+Enabling the auditing machinery (`@EnableJpaAuditing`) is **not** the processor's job. The processor only generates per-entity annotations. Bean registration lives in the `configuration-spring-jpa-auditing` auto-configuration module, which is bundled transitively through `starter-spring-classic-backend`.
+
+* Using the **classic archetype** — nothing to do, auditing is wired automatically.
+* Using `starter-spring-base` — add `configuration-spring-jpa-auditing` explicitly:
++
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:configuration-spring-jpa-auditing:{release-version}")
+}
+----
++
+The author of the `by` fields comes from the store-independent `configuration-spring-auditing` module, which that dependency brings along (a JDBC, jOOQ or R2DBC application gets it from its persistence starter and needs no JPA module at all).
+* Using bare framework modules (Tier 1 `@GenerateEntity`) — either add the configuration module above or declare your own `@EnableJpaAuditing` in a `@Configuration` class.
+
+The auto-config applies only when the context has a JPA `EntityManagerFactory` (a Spring Data JDBC or jOOQ application does not start JPA auditing) and is guarded by `@ConditionalOnMissingBean(AuditingHandler.class)` so it backs off if the application supplies its own auditing configuration. See xref:configuration.adoc#jpa-auditing[Configuration / JPA Auditing] for details and for how to wire an `AuditorAware<String>` bean that populates the `by` fields.
+====
+
+For `@GenerateApplication`, set auditable in `@EntityConfig`:
+
+[source,java]
+----
+@GenerateApplication(@EntityConfig(versioned = true, auditable = true))
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, String name) {}
+}
+----
+
+=== Validation Annotation Propagation (@Size)
+
+Jakarta Validation annotations on source properties are automatically propagated to the generated entity. Additionally, `@Size(max = N)` is translated into `@Column(length = N)` for DDL generation:
+
+[source,java]
+----
+@GenerateEntity
+public record Company(
+    @Nullable UUID id,
+    @Size(max = 100) String name      // → @Size(max=100) + @Column(nullable=false, length=100)
+) {}
+----
+
+When both `@Size(max)` and non-nullable apply, they are merged into a single `@Column(nullable = false, length = N)` annotation.
+
+If you provide your own `@Column` annotation, the generator does not add a second one -- your explicit annotation takes precedence.
+
+Other Jakarta Validation annotations (`@NotNull`, `@NotBlank`, `@Email`, `@Pattern`, etc.) are propagated as-is to the generated entity for runtime validation.
+
+=== Soft Delete (@SoftDelete)
+
+Setting `softDelete = true` adds Hibernate 7's `@SoftDelete` annotation to the generated entity, converting physical `DELETE` statements into logical deletes:
+
+* A `deleted` boolean column is added to the database table (managed by Hibernate, not mapped to a Java field)
+* `entityManager.remove()` and Spring Data's `deleteById()` generate `UPDATE ... SET deleted = true` instead of `DELETE`
+* All JPQL, Criteria, and Spring Data queries automatically exclude soft-deleted rows
+* No changes needed in repository, service, or controller layers -- the behavior is transparent
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(versioned = true, auditable = true, softDelete = true))
+public record Company(@Nullable UUID id, String name) {}
+
+// Generated entity includes:
+// @Entity @Table(name = "company")
+// @SoftDelete
+// public class CompanyEntity {
+//     ...
+// }
+----
+
+For `@GenerateApplication`, set `softDelete` in `@EntityConfig`:
+
+[source,java]
+----
+@GenerateApplication(@EntityConfig(versioned = true, auditable = true, softDelete = true))
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, String name) {}
+}
+----
+
+NOTE: On `@PersistR2dbc`, `@PersistJdbc` and `@PersistJooq` soft delete maps an insert-only `deleted` column instead, and `@Persistence(restorable = true)` adds `POST /\{id}/restore` and `GET /deleted`; see xref:processors:reactive.adoc#reactive-soft-delete[R2DBC], xref:processors:jdbc-persistence.adoc#_soft_delete_and_restore[Spring Data JDBC] and xref:processors:jooq-persistence.adoc#_soft_delete_and_restore[jOOQ].
+
+NOTE: Hibernate hides soft-deleted records from every JPA/JPQL query. For a trash and a restore, declare `@Persistence(restorable = true)` rather than writing native SQL: the generated repository reads and restores deleted rows with native statements that, on a `@TenantScoped` entity, stay inside the current tenant (see xref:processors:multi-tenancy.adoc[Multi-tenancy]).
+
+=== JPA Relationships
+
+The processor auto-detects JPA relationships from property types. No explicit annotation is needed for common cases.
+
+==== Auto-Detection Rules
+
+* A **single reference** to another entity type (annotated with `@GenerateEntity`, `@GenerateStack`, or inner type of `@GenerateApplication`) is inferred as `@ManyToOne(fetch = FetchType.LAZY)` with an auto-derived `@JoinColumn(name = "\{field}_id")`.
+* A **`Set<T>`**, `List<T>`, or `Collection<T>` where T is an entity type is inferred as `@OneToMany`.
+
+[source,java]
+----
+@GenerateStack
+public record Company(@Nullable UUID id, String name) {}
+
+// Department.company auto-detected as @ManyToOne
+@GenerateStack
+public record Department(
+    @Nullable UUID id, String title, @Nullable Company company) {}
+
+// Generated DepartmentEntity includes:
+// @ManyToOne(fetch = FetchType.LAZY)
+// @JoinColumn(name = "company_id")
+// private CompanyEntity company;
+----
+
+This also works with `@GenerateApplication` inner types:
+
+[source,java]
+----
+@GenerateApplication(@EntityConfig(versioned = true))
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, String name) {}
+
+    // Auto-detected @ManyToOne: Company → Department → Employee
+    public record Department(
+        @Nullable UUID id, String title, @Nullable Company company) {}
+
+    public record Employee(
+        @Nullable UUID id, String firstName,
+        @Nullable Department department) {}
+}
+----
+
+==== Best Practices
+
+`@ManyToOne` (unidirectional) is the **recommended default** for JPA relationships. It is the cleanest, most efficient mapping -- the child entity owns the foreign key with a single `@JoinColumn`, and no collection management is needed on the parent side. Use `@OneToMany` only when you need to navigate from parent to children.
+
+This follows the recommendations of Vlad Mihalcea and Thorben Janssen (the leading JPA/Hibernate authorities).
+
+==== @Relationship Annotation
+
+For explicit control, use the `@Relationship` annotation on the field:
+
+[source,java]
+----
+@GenerateStack
+public record Department(
+    @Nullable UUID id,
+    String title,
+    @Relationship(
+        type = RelationshipType.MANY_TO_ONE,
+        joinColumn = "fk_company"
+    ) @Nullable Company company) {}
+----
+
+Available attributes:
+
+[cols="1,1,3"]
+|===
+| Attribute | Default | Description
+
+| `type`
+| `AUTO`
+| Relationship type (`MANY_TO_ONE`, `ONE_TO_MANY`, `ONE_TO_ONE`, `MANY_TO_MANY`, `AUTO`)
+
+| `bidirectional`
+| `false`
+| Whether to generate the inverse side
+
+| `mappedBy`
+| (auto)
+| The `mappedBy` value for the inverse side
+
+| `orphanRemoval`
+| `false`
+| Whether removing a child from the collection deletes it
+
+| `cascade`
+| (type-dependent)
+| Cascade operations (`PERSIST`, `MERGE`, `REMOVE`, `ALL`, etc.)
+
+| `joinColumn`
+| (auto)
+| Custom join column name (default: `\{field}_id`)
+
+| `joinTable`
+| `false`
+| Use `@JoinTable` for `@ManyToMany` instead of intermediate entity
+
+| `generate`
+| `{}`
+| Code generation features (`RelationshipFeature[]`, see enum below)
+|===
+
+The `generate` attribute accepts an array of `RelationshipFeature` enum values. Each feature generates a complete hexagonal stack (Repository → OutputPort → Service → InputAdapter → Controller):
+
+[cols="1,3,1"]
+|===
+| Feature | Description | Applies to
+
+| `FIND`
+| Paginated finder + GET endpoint
+| Both
+
+| `EAGER_FIND`
+| Eager-fetch paginated finder with `@EntityGraph` + `GET ?expand=relations` (requires `FIND`)
+| Both
+
+| `COUNT`
+| Count method + GET endpoint
+| Both
+
+| `EXISTS`
+| Existence check + HEAD endpoint (200/404, no body)
+| Both
+
+| `LINK`
+| Link/unlink management (PUT/DELETE) via join entity
+| ManyToMany only
+
+| `SUB_RESOURCE`
+| Nested sub-resource controller (GET + POST under parent URL)
+| ManyToOne only
+
+| `CREATE_WITH_CHILDREN`
+| One request storing a parent together with its children, in one transaction (see below)
+| OneToMany with `mappedBy` only
+
+| `CHILDREN_EDITOR`
+| The ordered children edited in place on the parent's generated Vaadin, htmx and Compose forms, with REST endpoints for clients that have no page of their own (see xref:processors:frontend.adoc#editing-ordered-children[Editing the ordered children in place])
+| OneToMany with `mappedBy` and `orderBy` only
+|===
+
+==== Supported Relationship Types
+
+[cols="1,2,2"]
+|===
+| Type | Generated JPA | Default Cascade
+
+| `@ManyToOne`
+| `@ManyToOne(fetch = LAZY)` + `@JoinColumn` (EAGER if target has `@SoftDelete` per HHH-17463)
+| None (safe default)
+
+| `@OneToMany`
+| `@OneToMany(mappedBy, cascade)` on `Set<T>`
+| `PERSIST` + `MERGE`
+
+| `@OneToOne`
+| `@OneToOne(fetch = LAZY, cascade)`
+| `PERSIST` + `MERGE`
+
+| `@ManyToMany`
+| `@ManyToMany` on `Set<T>`
+| None (safe default)
+|===
+
+==== PATCH Behavior with Relationships
+
+The generated `patchById` method follows RFC 7386 (JSON Merge Patch) best practices:
+
+* **Scalar fields**: patched if non-null, skipped if null
+* **`@ManyToOne` references**: patched by providing the entity reference (null = leave unchanged)
+* **Collection relationships** (`@OneToMany`, `@ManyToMany`): **skipped entirely** -- managed via dedicated sub-resource endpoints
+
+This matches the pattern used by JHipster, Spring Data REST, and API Platform.
+
+==== Generated Repository Methods (opt-in)
+
+Relationship query methods are opt-in via `@Relationship` attributes on `@ManyToOne` fields. No repository methods are generated by default for relationships.
+
+[source,java]
+----
+@Queryable(filterable = true, count = true)
+@GenerateStack
+public record Department(
+    @Nullable UUID id,
+    String title,
+    @Relationship(generate = {RelationshipFeature.FIND})
+    @Nullable Company company) {}
+
+// FIND on a singular relationship auto-registers the
+// `<relationship>.id` filter path. Callers query:
+//   GET /departments?company.id=<id>            (paginated finder)
+//   GET /departments/count?company.id=<id>      (filter-aware count)
+// Both compile through the same Specification chain — no derived
+// `findByCompanyId` / `countByCompanyId` methods on the repository.
+----
+
+Available opt-in features:
+
+[cols="1,2,2"]
+|===
+| Attribute | Generated Code | Use Case
+
+| `RelationshipFeature.FIND`
+| `findAll(Pageable)` + `findByXxxId(ID, Pageable)` in all layers + `GET /children` + `GET /children?parentId=xxx`
+| Paginated collection listing + filtered child listing
+
+| `RelationshipFeature.EAGER_FIND`
+| `findWithRelationsByXxxId(ID, Pageable)` with `@EntityGraph` in all layers + `GET /children?parentId=xxx&expand=relations`
+| Paginated listing with eager-fetched `@ManyToOne` relationships (prevents N+1 queries)
+
+| `RelationshipFeature.COUNT`
+| **Plural relationships only** (`@ManyToMany` / `@OneToMany`): sub-resource cardinality endpoint `GET /\{owner}/\{id}/\{collection}/count`. **No effect on singular relationships** (`@ManyToOne` / `@OneToOne`) — emits a compile-time warning. Use entity-level `@Queryable(count = true)` plus `GET /entities/count?relation.id=<X>` instead.
+| Sub-resource cardinality on plural relationships; dashboard counts on singular relationships are answered by the entity-level filter-aware count surface
+
+| `RelationshipFeature.EXISTS`
+| **Plural relationships only**: `GET /\{owner}/\{id}/\{collection}/exists` (single-row probe on the join table). **No effect on singular relationships** — emits a compile-time warning. Use entity-level `@Queryable(count = true)` plus `GET /entities/count?relation.id=<X>` (interpret `> 0` as "exists") instead.
+| Sub-resource existence probe on plural relationships; existence checks on singular relationships are answered by the entity-level filter-aware count surface
+
+| `RelationshipFeature.SUB_RESOURCE`
+| Sub-resource controller (see below)
+| Nested REST endpoints
+
+| `RelationshipFeature.CREATE_WITH_CHILDREN`
+| `POST /parents/with-children`: the parent and its children stored by one request (see below)
+| Atomic create of a parent with its list of children
+
+| `RelationshipFeature.CHILDREN_EDITOR`
+| `GET` and `PUT` `/\{id}/<collection>-editor` under the parent's path, read and replace of the whole ordered list through an accessor the child's stack generates, which the parent's Vaadin form and htmx edit page and Compose form use as well (see xref:processors:frontend.adoc#editing-ordered-children[Editing the ordered children in place])
+| Add, edit, reorder and remove the children of a parent on its screens
+|===
+
+[NOTE]
+====
+**Singular vs plural semantics for `COUNT` and `EXISTS`:** these flags only generate distinct code on plural relationships. On singular relationships, `FIND` alone auto-registers the `<relationship>.id` filter path on the hosting entity's `FilterRequest`, so the filter-aware count surface enabled by `@Queryable(count = true)` (`GET /children/count?parent.id=<X>`) covers both cardinality and existence questions through one mechanism. Setting `COUNT` or `EXISTS` on the singular side produces a compile-time warning and generates no additional code.
+====
+
+==== Full Hexagonal Flow
+
+When `RelationshipFeature.FIND`, the generated methods flow through every hexagonal layer:
+
+----
+Repository   → Page<Entity> findAll(Pageable)            [paginated collection]
+             → Page<Entity> findByXxxId(ID, Pageable)   [Spring Data derived query]
+OutputPort   → delegates to repository
+Service      → delegates to output port
+InputAdapter → wraps in ResponseEntity.ok()
+Controller   → GET /departments                           [all, paginated]
+             → GET /departments?companyId=xxx             [filtered by parent]
+----
+
+The same delegation pattern used by all existing CRUD operations -- no architectural shortcuts.
+
+==== Eager-Fetch Finder (EAGER_FIND)
+
+When `RelationshipFeature.EAGER_FIND` is enabled alongside `FIND`, the processor generates an additional finder method that uses Spring Data JPA's `@EntityGraph` annotation. This fetches all `@ManyToOne` relationships of the returned entity in a single SQL query with `LEFT JOIN FETCH`, preventing N+1 queries.
+
+[source,java]
+----
+@GenerateStack
+public record Department(
+    @Nullable UUID id,
+    String title,
+    @Relationship(generate = {RelationshipFeature.FIND,
+        RelationshipFeature.EAGER_FIND})
+    @Nullable Company company) {}
+
+// Generated DepartmentRepository includes both:
+// Page<DepartmentEntity> findByCompanyId(UUID companyId, Pageable pageable);
+//
+// @EntityGraph(attributePaths = "company")
+// Page<DepartmentEntity> findWithRelationsByCompanyId(UUID companyId, Pageable pageable);
+----
+
+The `attributePaths` are auto-detected from all `@ManyToOne` fields on the entity. The eager variant flows through the full hexagonal stack and is triggered via the `expand` query parameter:
+
+----
+Repository   → @EntityGraph findWithRelationsByXxxId(ID, Pageable)
+OutputPort   → delegates to repository
+Service      → delegates to output port
+InputAdapter → wraps in ResponseEntity.ok()
+Controller   → GET /departments?companyId=xxx&expand=relations
+----
+
+For `@ManyToMany` with `EAGER_FIND`, the pattern is the same on the join repository:
+
+----
+GET /students/{id}/courses?expand=relations → findLinkedWithRelations(ID, Pageable)
+----
+
+NOTE: `EAGER_FIND` requires `FIND` for `@ManyToOne` and both `LINK` and `FIND` for `@ManyToMany`.
+
+==== Sub-Resource Controller (opt-in)
+
+A sub-resource controller serves a child's rows under its parent's path. It is generated from the child's to-one field that points at the parent, the side holding the foreign key:
+
+[source,java]
+----
+@GenerateStack
+@Queryable(filterable = true, count = true)
+public record Department(
+    @Nullable UUID id,
+    String title,
+    @Relationship(generate = {RelationshipFeature.FIND,
+        RelationshipFeature.SUB_RESOURCE})
+    @Nullable Company company) {}
+
+// Generates CompanyDepartmentSubResourceController:
+// GET  /companies/{companyId}/departments       → paged listing
+// GET  /companies/{companyId}/departments/count → number of departments of that company
+// POST /companies/{companyId}/departments       → create under the parent
+----
+
+Each endpoint is generated only when it is asked for and the child can serve it:
+
+|===
+| Endpoint | Asked for by | Needs on the child
+
+| `GET` listing
+| `FIND` + `SUB_RESOURCE` on the to-one field, or `FIND` on the parent's inverse collection
+| a filtered read (`@Queryable(filterable = true)`) and the `FIND_ALL` operation
+
+| `GET .../count`
+| `COUNT` on the parent's inverse collection
+| the `COUNT` operation
+
+| `POST`
+| `SUB_RESOURCE` on the to-one field
+| --
+|===
+
+* **GET** runs the child's own filtered, paged read with `company_id = \{companyId}` added. It answers the same paged envelope, total and response type as `GET /departments`, and takes the same `page`, `size` and `sort` parameters.
+* **POST** takes the child's own request body, which carries no parent, and supplies the parent from the URL path variable -- `inputAdapter.save(body, amendment)`, full hexagonal flow. The parent is applied to the mapped model rather than read from the body: a nested resource's parent is named by the path, and a request shape's only possible value for an existing parent is an id-only instance of the related type, which is not a valid one wherever that type declares constraints of its own.
+* Single-item operations (GET/PUT/PATCH/DELETE by child ID) remain on the child's own controller (`/departments/\{id}`), since the child has its own globally unique UUID.
+
+The blocking and the reactive stacks both generate the controller. On the reactive stack the listing and the count run through the child's reactive service, and a child under row ownership (`@OwnedBy`) is read and created within the caller's scope.
+
+[[create-with-children]]
+===== Creating A Parent Together With Its Children
+
+A parent that is only ever useful with its children -- a playlist and its entries, a collection and its parts -- should not be stored in one request and filled in by many: a failure midway leaves a half-created parent. `CREATE_WITH_CHILDREN`, declared on the parent's `@OneToMany` collection, generates one request that stores the parent and every child or nothing:
+
+[source,java]
+----
+@GenerateStack
+@GenerateDto
+public record Playlist(
+    @Nullable UUID id, String name,
+    @Relationship(type = RelationshipType.ONE_TO_MANY, mappedBy = "playlist",
+        generate = RelationshipFeature.CREATE_WITH_CHILDREN)
+    @Nullable List<PlaylistEntry> entries) {}
+
+@GenerateStack
+@GenerateDto
+public record PlaylistEntry(
+    @Nullable UUID id, @NotBlank String title, int position,
+    @Relationship(type = RelationshipType.MANY_TO_ONE) @Nullable Playlist playlist) {}
+
+// Generates PlaylistWithEntriesController (in the child's package):
+// POST /playlists/with-entries
+----
+
+The body names the parent under its own name and the children under the collection's name. A child's body is the child's own request body and names no parent: it takes the one being created.
+
+[source,http]
+----
+POST /api/playlists/with-entries
+{"playlist":{"name":"Road trip"},
+ "entries":[{"title":"Intro","position":0},{"title":"Chorus","position":1}]}
+
+201 Created
+Location: /api/playlists/3f7c...
+{"playlist":{"id":"3f7c...","name":"Road trip"},
+ "entries":[{"id":"a1...","title":"Intro","position":0},{"id":"b2...","title":"Chorus","position":1}]}
+----
+
+* **One transaction.** The parent is stored through the parent's own use case, then each child through the child's, with the parent just stored as its parent. A child refused for any reason -- an ownership scope, a write guard, a database constraint -- rolls back the parent and every child stored before it.
+* **Security.** The endpoint is served under the parent's path, so the parent's `@Secured` rules apply to it as to any request there. A secured child adds its own write roles to the endpoint (`@PreAuthorize`; a child with bare `@Secured` requires authentication), so the caller needs the write roles of the parent and of the child: a caller allowed to write the parent only receives `403` and nothing is stored. A child that declares `@PreAuth(save = "...")` has that expression evaluated for every child in the request, before anything is stored, bound as `#body` to the child's request body exactly as on the child's own create; one refused child is a `403` for the whole request.
+* **Order.** The children are stored, and answered, in the order they were sent, and the ids are in the response. To keep that order, declare `orderBy` on the parent's collection, naming an integer property of the child (`int`, `Integer`, `long` or `Long`, primitive or `@Nullable`): the framework stores each child with its index in the list sent, from `0`, whatever the request names for that property, and `GET /parents/\{id}/children` lists the children by it unless the caller passes `sort`. Existing rows keep the value they have; the framework renumbers nothing, and a child created through its own endpoint gets no position.
+* **Validation.** The parent and every child are validated before anything is stored, with the groups a single create uses, so a missing required field is a `400` naming the field by its place in the list: `entries[2].title`. A child whose body names a parent is refused with `422`, because it belongs to the parent being created.
+* **Ownership.** Each child goes through the same use case a single create does, so `@OwnedThrough` and `@OwnedBy` apply to it exactly as they do there. A child of an owned parent is the owner's through the parent being created, and a child cannot be placed under another subject's parent because it cannot name one. The request is secured by the parent's rules.
+
+The child's stack serves the request when it generates a blocking REST input, a save, and a `@GenerateDto` topology on both entities; the child's property pointing at the parent must be `@Nullable`, because a child in the request omits it, and the child's domain must hold the parent as the parent's domain type. Otherwise nothing is generated and the processor says why, as a note on the child. The reactive stack does not offer it and says so in that note. It is proven on JPA and jOOQ. Spring Data JDBC does not serve it: its entities generate no DTO topology with a relationship, which the request needs.
+
+* **Command line and messages.** A child that also carries the command-line input (`@ExposeCli`) gets a `create-playlist-with-entries` subcommand in its command group, and one that carries messaging (`@ExposeMessaging`) gets a `playlistWithEntriesCreate` consumer. Both rebuild the same body as the REST request from a `{"playlist":{...},"entries":[...]}` JSON (the domain models, not the request records), bind the command's or the message's tenant, act as the configured command-line or messaging principal, check the parent and every child as a create, and then call the same one-transaction use case, so a refused child stores nothing. The children are checked like the child's own save (restricted fields, required fields, Bean Validation); the parent is checked by Bean Validation alone, so a parent that restricts the writing of a field (`@RestrictedField`) is not offered as a command and the processor says so in a note on the child. A child's `@PreAuth(save = "...")` expression is a web-security expression over the REST body and is not evaluated for a command, as it is not on the child's `save` command.
+
+===== Reading A Collection From The Inverse Side
+
+`FIND` and `COUNT` may be declared on either side of an association. The endpoint is always served by the side that holds the key, which reads the rows it already stores:
+
+* **`@OneToMany`** -- `FIND` / `COUNT` on the collection generate `GET /parents/\{parentId}/children` and `.../count`, served by the child's filtered read through the `@ManyToOne` field `mappedBy` names.
+* **`@ManyToMany`**, inverse side (the side declaring `mappedBy`) -- `FIND` / `COUNT` generate `GET /tags/\{tagId}/tracks` and `.../count`, served by the owning entity's filtered read. On JPA the read walks the association in its own criteria. On a store without joins (JDBC, jOOQ, R2DBC) it first reads the owner ids from the join table the link surface writes, then reads those owners, so the owning field must also declare `LINK`.
+* **`@ManyToMany`**, owning side -- `FIND` / `COUNT` generate the link endpoints under the owner's own path.
+* **`@ManyToOne`** -- a to-one reference needs no collection endpoint; the value is part of the record.
+
+When the serving side cannot answer, nothing is generated and the processor says why at compile time, naming what to declare. For example:
+
+[source]
+----
+Album.tracks declares FIND, served from Track.album, but Track generates no filtered read to serve
+it from. Declare @Queryable(filterable = true) and the FIND_ALL operation on Track.
+----
+
+A collection with no field on the related type pointing back (no `mappedBy`) cannot be served; the processor reports that the declaration generates no endpoint.
+
+===== To-One References With Generated DTOs
+
+A plain record has no builder and cannot be built from an id, so the generated `\{Source}Model` holds a reference to another plain record as that record's model -- `Book` holds a `ShelfModel`, not a `Shelf`. A collection holds its elements the same way (`Set<GenreModel>`), which also keeps the model serializable. `toRecord()` converts the values back to the spec record, and the model's constructor does the same so the record's own validation still runs.
+
+On JPA the reference is carried both ways:
+
+* **Read** -- the entity mapper reads it through the related type's own mapper, with a `toReference` method that leaves the related row's own relationships out. It is read inside the service's read-only transaction, and the default batch fetch size loads the references of a whole page in one query.
+* **Write** -- the persistence adapter sets it with `EntityManager#getReference` from the model's id: the foreign key is written without loading the related row, and nothing is merged back through a cascade.
+
+A JSON Patch `replace` of `/shelf` with `{"id": "..."}` rebuilds the reference as the related model from that id.
+
+==== ManyToMany Relationships
+
+`@ManyToMany` associations are configured explicitly via `@Relationship(type = RelationshipType.MANY_TO_MANY)` on a `Set<T>` field. There is no auto-detection for ManyToMany -- `Set<T>` defaults to `@OneToMany` unless overridden.
+
+===== Default: Intermediate Entity (Recommended)
+
+By default, the framework generates an **intermediate entity** with `@EmbeddedId` composite key. This is the production best practice because it:
+
+* Enables extra metadata columns (timestamps, ordering) on the relationship
+* Provides a proper lifecycle with its own repository
+* Prevents Hibernate's inefficient delete-all/re-insert behavior on collection mutation
+* Enforces uniqueness at the database level via composite primary key
+
+[source,java]
+----
+@GenerateStack
+public record Student(
+    @Nullable UUID id,
+    String name,
+    @Relationship(type = RelationshipType.MANY_TO_MANY,
+                  generate = {RelationshipFeature.LINK,
+                      RelationshipFeature.FIND,
+                      RelationshipFeature.COUNT,
+                      RelationshipFeature.EXISTS})
+    @Nullable Set<Course> courses) {}
+
+@GenerateStack
+public record Course(@Nullable UUID id, String title) {}
+----
+
+Generated files:
+
+* `StudentCourseId` -- `@Embeddable` composite key with `studentId` + `courseId`
+* `StudentCourseEntity` -- `@Entity` with `@EmbeddedId`, two `@ManyToOne(fetch = LAZY)` + `@MapsId` fields
+* `StudentCourseRepository` -- `@Repository` extending `JpaRepository` with `@Query` JPQL for `findLinked`, plus `countByStudentId` and `existsByStudentId` derived queries
+* `StudentCourseLinkController` -- REST endpoints for link/unlink/findLinked/count/exists
+
+Generated REST endpoints:
+
+----
+PUT    /students/{id}/courses/{courseId}   → link (idempotent)
+DELETE /students/{id}/courses/{courseId}   → unlink
+GET    /students/{id}/courses             → find linked targets (paginated, JPQL @Query)
+GET    /students/{id}/courses/count       → count linked (returns long)
+HEAD   /students/{id}/courses             → has any linked (200/404, no body)
+----
+
+The `findLinked` endpoint returns `Page<Course>` — the related *domain model*, exactly as every other read surface does, never the join entity and never the persistence entity. The store loads its own entity and the related type's generated `CourseEntityMapper` carries the rows out, so the response body is the same shape a client gets from `GET /courses`. (An application whose entity *is* its domain model reads that one type, and no mapping step is generated.)
+
+The rows are loaded via an efficient JPQL query:
+
+[source,sql]
+----
+SELECT j.course FROM StudentCourseEntity j WHERE j.student.id = :studentId
+----
+
+===== Opt-in: Direct @JoinTable
+
+For simple associations that need no extra attributes, set `joinTable = true`:
+
+[source,java]
+----
+@GenerateStack
+public record Student(
+    @Nullable UUID id,
+    String name,
+    @Relationship(type = RelationshipType.MANY_TO_MANY,
+                  joinTable = true)
+    @Nullable Set<Course> courses) {}
+----
+
+This generates a standard `@ManyToMany` + `@JoinTable` mapping on the entity field. No intermediate entity, repository, or link controller is generated.
+
+===== ManyToMany `@Relationship` Attributes
+
+[cols="1,3"]
+|===
+| Feature / Attribute | Description
+
+| `LINK`
+| Generate join entity + link/unlink endpoints (`PUT`/`DELETE`)
+
+| `FIND`
+| Generate `GET /\{id}/target` returning actual target entities via JPQL `@Query` (requires `LINK`)
+
+| `EAGER_FIND`
+| Generate `GET /\{id}/target?expand=relations` with `@EntityGraph` alongside `@Query` (requires `LINK` and `FIND`)
+
+| `COUNT`
+| Generate `GET /\{id}/target/count` + `countByXxxId(ID)` on join repository
+
+| `EXISTS`
+| Generate `HEAD /\{id}/target` (200/404) + `existsByXxxId(ID)` on join repository
+
+| `joinTable = true`
+| Use direct `@JoinTable` instead of intermediate entity (no `generate` features available)
+|===
+
+[#custom-base-mode]
+== Customization: Custom Base Mode
+
+Every Tier 1 annotation (except `@GenerateEntity`) supports two modes. You pick the mode by where you place the annotation.
+
+=== Entity Mode (default)
+
+Place the annotation on the entity record/class. The processor generates a standalone class named `\{Entity}\{Layer}` (e.g., `CompanyService`).
+
+[source,java]
+----
+@GenerateEntity
+@GenerateService
+public record Company(@Nullable UUID id, @Nullable String name) {}
+// Generates: CompanyService (standalone, no custom base)
+----
+
+=== Custom Base Mode
+
+Place the annotation on your own interface or abstract class. The processor generates `\{ClassName}Impl` that extends/implements your type and adds the CRUD methods.
+
+[source,java]
+----
+// Custom service with extra business logic
+@GenerateService
+public interface CompanyService {
+
+    default CompanyReport generateReport(UUID id) {
+        // your custom logic — inherited by the generated class
+        return new CompanyReport();
+    }
+}
+// Generates: CompanyServiceImpl implements CompanyService
+//   - inherits generateReport()
+//   - adds CRUD service methods (save, findById, ...)
+----
+
+[source,java]
+----
+// Custom controller with an extra search endpoint
+@GenerateController(path = "/companies")
+public abstract class CompanyController {
+
+    @GetMapping("/search")
+    public ResponseEntity<?> search(@RequestParam String query) {
+        return ResponseEntity.ok().build();
+    }
+}
+// Generates: CompanyControllerImpl extends CompanyController
+//   - inherits GET /companies/search
+//   - adds POST /, GET /{id}, PUT /{id}, PATCH /{id}, DELETE /{id}
+----
+
+[source,java]
+----
+// Custom repository with a query method
+@GenerateRepository
+public interface CompanyRepository {
+
+    List<CompanyEntity> findByNameContaining(String name);
+}
+// Generates: CompanyRepositoryImpl extends CompanyRepository
+//   - inherits findByNameContaining()
+//   - adds standard Spring Data repository fragments
+----
+
+=== Entity Resolution Convention
+
+In custom base mode, the processor needs to know which entity to generate for. It resolves the entity name by stripping the layer suffix from your class name:
+
+[cols="2,1,1"]
+|===
+| Your class | Stripped suffix | Resolved entity
+
+| `CompanyService`
+| `Service`
+| `Company`
+
+| `CompanyController`
+| `Controller`
+| `Company`
+
+| `CompanyRepository`
+| `Repository`
+| `Company`
+
+| `CompanyOutputPort`
+| `OutputPort`
+| `Company`
+
+| `CompanyInputAdapter`
+| `InputAdapter`
+| `Company`
+|===
+
+When the convention does not apply (e.g., your class is named `CompanyManager` or `OrderProcessingService` for the `Order` entity), use the `entity` attribute:
+
+[source,java]
+----
+@GenerateService(entity = Company.class)
+public interface CompanyManager {
+    // "CompanyManager" doesn't end in "Service" for the Company entity,
+    // so we set entity explicitly.
+}
+
+@GenerateService(entity = Order.class)
+public interface OrderProcessingService {
+    // The convention would strip "Service" and get "OrderProcessing",
+    // but the entity is actually "Order".
+}
+----
+
+=== Operation Inference from Extended Interfaces
+
+When a custom base interface extends specific framework interfaces, the processor **infers the operations** from those interfaces instead of defaulting to all six. This allows selective CRUD generation:
+
+[source,java]
+----
+@GenerateRepository
+public interface DepartmentRepository
+    extends RepositorySave<UUID, DepartmentEntity>,
+    RepositoryFindById<UUID, DepartmentEntity>,
+    RepositoryDeleteById<UUID, DepartmentEntity> {
+    // Only save, findById, and deleteById are generated.
+    // No update, patch, or existsById.
+}
+----
+
+This works at every layer. If `DepartmentService` extends only `ServiceSave` and `ServiceFindById`, the generated `DepartmentServiceImpl` only provides those two operations.
+
+NOTE: When the custom interface extends NO framework interfaces, the processor falls back to the `operations` annotation attribute (which defaults to all six).
+
+=== Custom Dependency Injection via Abstract Getters
+
+Custom base interfaces can declare **abstract getter methods** to inject additional dependencies into the generated class. The processor detects these getters and adds a corresponding field, constructor parameter, and getter implementation.
+
+[source,java]
+----
+@GenerateController(path = "/departments")
+public interface DepartmentController
+    extends MvcControllerSave<UUID, UUID, Department, DepartmentEntity>,
+    MvcControllerFindById<UUID, UUID, DepartmentEntity> {
+
+    // Abstract getter — the generated Impl adds a field and
+    // constructor parameter for DepartmentRepository
+    DepartmentRepository getDepartmentRepository();
+
+    // Default method using the injected dependency
+    @GetMapping("/search")
+    default ResponseEntity<List<DepartmentEntity>> searchByTitle(
+        @RequestParam final String title) {
+
+        return ResponseEntity.ok(
+            getDepartmentRepository().findByTitle(title));
+    }
+}
+----
+
+The generated `DepartmentControllerImpl` receives `DepartmentRepository` via constructor injection (no `@Autowired` — pure constructor injection) alongside the standard `DepartmentInputAdapter` dependency.
+
+Rules for custom dependency getters:
+
+* Method name must start with `get`
+* Must be abstract (no default body)
+* Must have no parameters
+* Must return a non-void type
+* Must NOT be a framework getter (`getOutputPort*`, `getInputPort*`, `getInputAdapter*`, `getModelClass`)
+
+If the getter's field name matches the generator's existing dependency field (e.g., `getDepartmentInputAdapter()` on a controller), only the getter override is added — no duplicate field.
+
+=== Mixing Modes Freely
+
+You can mix entity mode, custom base mode, and hand-written code in the same project. Generate the layers you don't need to customize, write interfaces or abstract classes for the layers you do.
+
+[source,java]
+----
+// Entity + repository + output port + input adapter — entity mode (generated from the record)
+@GenerateEntity
+@GenerateRepository
+@GenerateOutputPort
+@GenerateInputAdapter
+public record Company(@Nullable UUID id, @Nullable String name) {}
+
+// Service — custom base mode (you add business logic)
+@GenerateService
+public interface CompanyService {
+
+    default CompanyReport generateReport(UUID id) {
+        return new CompanyReport();
+    }
+}
+
+// Controller — custom base mode (you add extra endpoints)
+@GenerateController(path = "/companies")
+public abstract class CompanyController {
+
+    @GetMapping("/search")
+    public ResponseEntity<?> search(@RequestParam String query) {
+        return ResponseEntity.ok().build();
+    }
+}
+----
+
+The framework adapts to your level of control. Generate everything, write everything, or anything in between.
+
+== File Attachments (@StoreFile)
+
+`@StoreFile` on a generated entity adds a file sub-resource: a metadata table, its repository, and
+upload, list, download and delete endpoints under the entity's path. Only the metadata is persisted;
+the bytes cross the vendor-neutral `FileStoragePort`, so the same entity works over a
+filesystem-backed development deployment and an object store in production.
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(bucket = "invoices", contentTypes = "application/pdf", maxSize = "10MB")
+public record Invoice(@Nullable UUID id, String number) {}
+----
+
+That serves `/invoices/\{id}/files`.
+
+=== Several Attachments On One Entity
+
+`@StoreFile` is repeatable. Each declaration needs its own `name`, which is both the path segment and
+the qualifier on every generated artefact, and each carries its own content types and size limit:
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(name = "audio", contentTypes = "audio/*", maxSize = "200MB")
+@StoreFile(name = "artwork", contentTypes = "image/*", maxSize = "5MB")
+public record Recording(@Nullable UUID id, String title) {}
+----
+
+Generates two complete, independent stacks:
+
+[cols="2,3,3"]
+|===
+|Declaration |Endpoints |Generated types and table
+
+|`name = "audio"`
+|`/recordings/\{id}/audio`, plus `…/\{fileId}`
+|`RecordingAudioFileEntity`, `RecordingAudioFileRepository`, `RecordingAudioFileSubResourceController`, table `recording_audio_file`
+
+|`name = "artwork"`
+|`/recordings/\{id}/artwork`, plus `…/\{fileId}`
+|`RecordingArtworkFileEntity`, `RecordingArtworkFileRepository`, `RecordingArtworkFileSubResourceController`, table `recording_artwork_file`
+|===
+
+Separate declarations are what let each keep its own rules. One shared bucket would have to accept
+the looser of the two, so the artwork endpoint would accept a 200 MB upload and the audio endpoint
+would accept a PNG.
+
+`name` defaults to `files`, the segment a single attachment has always used, so an entity declaring
+one `@StoreFile` is unaffected: its type names, table and paths are unchanged.
+
+TIP: Two declarations sharing a name are rejected at compile time. They would put two endpoints at
+one path and leave the second unreachable, so there is no correct output to emit.
+
+NOTE: The generated functional suite exercises the *first* declared attachment clients upload to.
+The others are generated and work; they are not covered by a generated test, so add one where the
+second attachment carries behaviour you rely on. An attachment whose inspectors or derivations read the
+bytes refuses the suite's placeholder file, so declare a plain attachment first when the entity has one.
+
+=== Server-Computed Attachments
+
+An attachment can also be written by the server. `inspectors` names beans that check an upload's
+bytes before it is stored, `derivedFrom` and `derivation` declare an attachment computed from another
+one whenever it is stored — thumbnails of an image, a preview of a document — which gets read
+endpoints only, and `single = true` makes an attachment hold one file served at `…/current`:
+
+[source,java]
+----
+@GenerateStack
+@StoreFile(name = "artwork", maxSize = "5MB", single = true, inspectors = PngSignature.class)
+@StoreFile(name = "artworkRendition", derivedFrom = "artwork", derivation = ArtworkRenditions.class)
+public record Track(@Nullable UUID id, String title) {}
+----
+
+See xref:processors:file-storage.adoc#_server_computed_attachments[File Attachments — Server-computed
+attachments] for the write order, the generated attachment service and the `…/variants/\{variant}` read.
+
+== CrudOperation Enum
+
+The `operations` attribute on all annotations accepts a subset of these values:
+
+[cols="1,2"]
+|===
+| Value | HTTP Mapping
+
+| `SAVE`
+| `POST /`
+
+| `FIND_BY_ID`
+| `GET /\{id}`
+
+| `EXISTS_BY_ID`
+| `HEAD /\{id}`
+
+| `UPDATE_BY_ID`
+| `PUT /\{id}`
+
+| `PATCH_BY_ID`
+| `PATCH /\{id}`
+
+| `DELETE_BY_ID`
+| `DELETE /\{id}`
+|===
+
+By default, all operations are generated. Specifying a subset restricts which repository fragments, service interfaces, adapter interfaces, and controller endpoints are included.
+
+== Supported Source Kinds
+
+`@GenerateEntity` (and by extension `@GenerateStack` and `@GenerateApplication`) accepts:
+
+* **Record**: Extracts properties from record components. Must declare an `id` component.
+* **Interface**: Extracts properties from getter methods. Must extend `Identifiable`.
+* **Abstract class**: Extracts properties from abstract getter methods. Must implement `Identifiable`.
+* **Concrete class**: Extracts properties from declared fields. Must declare an `id` field.
+
+Abstract classes are skipped by the entity processor to prevent infinite recursion.
+
+For **Tier 1 per-layer annotations** (all except `@GenerateEntity`), the supported source kinds depend on the mode:
+
+* **Entity mode**: Record, interface, abstract class, or concrete class (same as above).
+* **Custom base mode**: Interface or abstract class. The generated `Impl` class implements or extends it.
+
+== Kotlin Sources
+
+Entities can be written in Kotlin. A Kotlin declaration is read by a
+https://kotlinlang.org/docs/ksp-overview.html[KSP] symbol processor rather than by
+`javac`'s annotation processor, but both front ends read the declaration into the same
+language-neutral model and hand it to the same generators -- so a Kotlin `data class` and
+an equivalent Java record generate the same stack.
+
+The generated code is Java, and a Kotlin author consumes it transparently.
+
+[source,kotlin]
+----
+@GenerateStack
+@Queryable(filterable = true, count = true)
+data class Voucher(
+    val id: UUID?,
+    @get:NotBlank val code: String,
+    @get:Positive val percent: Double,
+)
+----
+
+Add the KSP plugin and put the Kotlin processor on the `ksp` configuration:
+
+[source,kotlin,subs="attributes+"]
+----
+plugins {
+    alias(libs.plugins.ksp)
+}
+
+dependencies {
+    ksp("dev.daymor.ultimanexus.jvm:processor-kotlin-stack:{release-version}")
+}
+----
+
+Generated sources land in `build/generated/ksp/main/java/` instead of
+`build/generated/sources/annotationProcessor/`.
+
+=== Kotlin Property Types
+
+Kotlin's built-in types are compiler-level names for JVM types, and the processor reports
+the JVM name -- `kotlin.String` is read as `java.lang.String`, `kotlin.Int` as
+`java.lang.Integer`. Scalars therefore map to ordinary columns; only a type you declare
+yourself is treated as an embeddable.
+
+Nullability comes from the Kotlin type itself: `val code: String` is non-nullable and
+generates a non-nullable column, while `val code: String?` generates a nullable one. No
+`@Nullable` annotation is needed.
+
+Members the Kotlin compiler synthesizes for a `data class` -- `componentN()` and `copy()`
+-- are not business actions and generate no endpoints.
+
+=== Currently Supported
+
+The Kotlin front end generates the CRUD stack and the query surface (filtering, counting,
+projections, and the filter-request record). Per-entity configuration read from the
+declaration -- `@Export`, `@History`, `@Async`, `@StoreFile`, batch, persistence-policy,
+resilience, schedule, personal-data, and webhook settings -- is applied to the generated
+stack.
+
+The DTO artefacts follow the declared topology: `@GenerateDto(mode = SPLIT)` on a Kotlin
+declaration generates the request, response, and patch-request records plus the
+Domain{empty}<->{empty}Dto and Domain{empty}<->{empty}Entity mappers, exactly as the Java
+front end does; `mode = NONE` keeps the entity itself on the wire.
+
+`@Secured` contributes the entity's per-verb authorization rules to the security filter
+chain, and an entity that declares `@ExposeGrpc` or `@ExposeGraphQl` gets its transport
+contract written alongside the compiled classes -- the `.proto` under `proto/`, the schema
+fragment and shared root types under `graphql/`.
+
+The project-wide artefacts an entity contributes to are written too: the schema
+documentation under `META-INF/schema-docs/` (a Mermaid diagram and a DBML model per entity,
+plus a combined pair), the database migrations under `META-INF/db/migration/` (or the
+Liquibase changelog when that provider is selected), and the static-analysis filter under
+`META-INF/spotbugs-filters/`. They accumulate across the whole compilation and are flushed
+once it finishes, exactly as on the Java front end.
+
+`@GenerateEntity` emits the persistent entity on its own, without the surrounding stack.
+When the annotated declaration is an `interface` or an abstract class it is not
+instantiable, so an implementing model class is generated alongside the entity, giving the
+mapper layer a constructor to call. The model carries every property the contract declares
+plus the identity it inherits, and orders by that id. A `data class` -- like a Java record
+-- is already instantiable and gets the entity only.
+
+[source,kotlin]
+----
+@GenerateEntity
+interface Ledger : Identifiable<UUID> {
+    val account: String
+    val amount: Double
+}
+----
+
+Whole applications are generated from Kotlin as well. `@GenerateApplication` on a Kotlin
+class generates the application class, its OpenAPI declarations, and the full stack of
+every entity nested inside it -- the same output the annotation produces on a Java class.
+`@GenerateGateway` generates the route locator that forwards each declared path prefix to
+its backend service, and `@Saga` generates the saga definition, rejecting a compensatable
+step that names no compensation exactly as the Java front end does.
+
+`@GenerateTests` works too: a Kotlin entity generates the same unit, integration, functional, and
+performance suites a Java one does — a Kotlin declaration and the equivalent Java record emit an
+identical set of generated sources. Apply the generated-tests plugin alongside the
+application bundle so the generated suites compile against the framework's test bases:
+
+[source,kotlin]
+----
+plugins {
+    alias(libs.plugins.ksp)
+    alias(libs.plugins.ultimanexus.jvm.bundle.ultima.nexus.jvm.application)
+    alias(libs.plugins.ultimanexus.jvm.bundle.generated.tests)
+}
+----
+
+A property marked `@BusinessKey` makes the entity reachable by that key as well as by id.
+A Kotlin property needs the `field:` use-site target, because the annotation applies to the
+backing field:
+
+[source,kotlin]
+----
+data class Voucher(
+    val id: UUID?,
+    @field:BusinessKey val code: String,
+    val percent: Double,
+)
+----
+
+Inheritance works the same way it does in Java. A base declaration configures the strategy
+and discriminator column, and a subclass names its parent, so the generated child entity
+extends the generated parent and maps only its own columns:
+
+[source,kotlin]
+----
+@GenerateStack(entity = EntityConfig(inheritance = InheritanceConfig(
+    strategy = InheritanceStrategy.SINGLE_TABLE, discriminatorColumn = "shipment_type")))
+data class Shipment(val id: UUID?, val tracking: String, val sentAt: Instant)
+
+@GenerateStack(entity = EntityConfig(inheritance = InheritanceConfig(
+    discriminatorValue = "AIR", parent = Shipment::class)))
+data class AirShipment(
+    val id: UUID?,
+    val tracking: String?,
+    val sentAt: Instant?,
+    val flightNumber: String?,
+)
+----
+
+A subclass redeclares the inherited properties so the Kotlin `data class` stays
+constructible; the generator maps them once, on the parent.
+
+Every trigger annotation the Java front end handles is handled on Kotlin sources too:
+`@GenerateStack` and `@GenerateApplication` for the whole stack and application,
+`@GenerateGateway` and `@Saga` for the routing and saga tiers, `@GenerateEntity` for the
+persistent entity on its own, and the five per-layer annotations (`@GenerateRepository`,
+`@GenerateOutputPort`, `@GenerateService`, `@GenerateInputAdapter`, `@GenerateController`)
+for a single hexagonal layer. Each shares the emission path with its Java counterpart, so
+the generated classes and the diagnostics are the same.
+
+The bundling annotations work too: `@CrudApi` and `@ReadOnlyApi` carry their trigger as a
+meta-annotation, and a Kotlin declaration using one generates the same stack a Java
+declaration using it does. So does a bundle the application declares in its own package
+(see xref:annotation-topology.adoc#_custom_profiles[Custom Profiles]), on both front ends.
+
+== Why Not Reflection?
+
+Traditional frameworks use runtime reflection to discover entities, generate proxies, and wire components. This has costs:
+
+[cols="1,1,1"]
+|===
+| Aspect | Reflection | Annotation Processing
+
+| **When it runs**
+| Runtime (every startup)
+| Compile time (once)
+
+| **Startup time**
+| Slower (classpath scanning)
+| Faster (pre-generated)
+
+| **GraalVM native**
+| Needs configuration
+| Works out of the box
+
+| **Debuggability**
+| Opaque proxies
+| Readable generated source
+
+| **Performance**
+| Method invocation overhead
+| Direct method calls
+|===
+
+== Generated Code Location
+
+After compilation, inspect the generated code:
+
+[source]
+----
+build/
+  generated/
+    sources/
+      annotationProcessor/
+        java/
+          main/
+            dev/daymor/ultimanexus/jvm/example/
+              CompanyEntity.java         <-- Generated JPA entity
+              CompanyRepository.java     <-- Generated Spring Data repository (entity mode)
+              CompanyOutputPort.java     <-- Generated output port (entity mode)
+              CompanyService.java        <-- Generated service (entity mode)
+              CompanyInputAdapter.java   <-- Generated input adapter (entity mode)
+              CompanyController.java     <-- Generated REST controller (entity mode)
+----
+
+When using custom base mode, the generated files have an `Impl` suffix:
+
+[source]
+----
+              CompanyServiceImpl.java    <-- Implements your CompanyService interface
+              CompanyControllerImpl.java <-- Extends your CompanyController abstract class
+----
+
+== Processor Modules
+
+[cols="2,3"]
+|===
+| Module | Purpose
+
+| `annotation-jvm`
+| Defines all 8 annotations (`@GenerateEntity`, `@GenerateRepository`, `@GenerateOutputPort`, `@GenerateService`, `@GenerateInputAdapter`, `@GenerateController`, `@GenerateStack`, `@GenerateApplication`) and the `CrudOperation` enum
+
+| `processor-java-common`
+| Shared utilities for annotation processors
+
+| `processor-java-jpa`
+| Core processor for `@GenerateEntity` -- generates the JPA entity class
+
+| `processor-java-hibernate`
+| Hibernate-specific extensions (proxy-aware `equals`/`hashCode`, Hibernate annotations)
+
+| `processor-java-spring`
+| Spring-specific processors for `@GenerateRepository`, `@GenerateOutputPort`, `@GenerateService`, `@GenerateInputAdapter`, `@GenerateController`
+
+| `processor-java-spring-stack`
+| Processor for `@GenerateStack` -- composes all per-layer processors
+
+| `processor-java-spring-application`
+| Processor for `@GenerateApplication` -- scans inner types and generates the full application
+
+| `processor-java-spring-hibernate`
+| Aggregate processor combining all of the above (this is the one you add as `annotationProcessor` in most cases)
+
+| `processor-kotlin-stack`
+| KSP symbol processor reading Kotlin declarations, driving the same generators as the `javac` path (added as `ksp`, not `annotationProcessor`)
+|===
+
+== Dependency Setup
+
+Add these to your `build.gradle.kts`:
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-backend:{release-version}")
+    compileOnly("dev.daymor.ultimanexus.jvm:annotation-jvm:{release-version}")
+    annotationProcessor("dev.daymor.ultimanexus.jvm:processor-java-spring-hibernate:{release-version}")
+}
+----
+
+NOTE: The annotations are `CLASS`-retained, so javac reads them again from the annotated classes. When nothing else brings `annotation-jvm` onto a test suite's compile classpath, add it there too (`testCompileOnly`, and the same for each other suite); a module whose profiles or annotated types another module uses declares it with `compileOnlyApi` — see xref:annotation-topology.adoc#_sharing_a_profile_between_modules[Sharing a profile between modules].
+
+Or use the `ultima-nexus-jvm-application` bundle plugin, which adds all three automatically:
+
+[source,kotlin]
+----
+plugins {
+    alias(libs.plugins.ultimanexus.jvm.bundle.ultima.nexus.jvm.application)
+}
+// No dependencies block needed.
+----
+
+== Viewing Generated Code in Your IDE
+
+**IntelliJ IDEA**: The generated sources directory is automatically added to the classpath. Navigate to the generated files via `Build > Generated Sources`.
+
+**VS Code**: Ensure the Java extension is configured to recognize `build/generated/sources/annotationProcessor/` as a source directory.

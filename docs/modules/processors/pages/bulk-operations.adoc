@@ -1,0 +1,374 @@
+= Bulk &amp; Filtered-Write Operations
+:description: Generate body-driven and predicate-driven bulk write endpoints on a @GenerateStack entity with the @Bulk annotation, and tune the safety posture per entity or globally.
+
+The `@Bulk` annotation adds bulk and filtered-write endpoints to every `@GenerateStack` (and `@GenerateApplication`) entity.
+Bulk operations come in two families:
+
+[cols="1,3"]
+|===
+| Family | Behaviour
+
+| *Body-driven* (`SAVE_ALL`, `UPDATE_ALL`, `PATCH_ALL`, `DELETE_ALL_BY_ID`, `DELETE_ALL`)
+| The client sends an array of items (or IDs); the server iterates them. Endpoints live on the `/\{collection}/bulk` sub-path. The response is a `BulkResult` carrying a per-item outcome list.
+
+| *Predicate-driven* (`UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED`)
+| The client sends a single template (or patch document) plus a filter query; the server applies the change to every matching row. Endpoints live on the collection path itself (`PUT`/`PATCH`/`DELETE /\{collection}?<filter>`). The response is a `BulkResult` carrying an aggregate affected-row count.
+|===
+
+Predicate-driven operations reuse the same typed `FilterRequest` contract the read endpoints already use, so an entity that opts into any `*_FILTERED` operation must also declare `@Queryable(filterable = true)` on the same record.
+The build fails at compile time with an actionable error otherwise.
+The body-driven operations have no such prerequisite.
+
+A reactive (`@ExposeReactiveRest`) entity serves every operation below with the same wire contract; see xref:reactive.adoc#reactive-bulk[Bulk writes on the reactive stack]. The two stacks differ only in how a predicate-driven write reaches the rows:
+
+[cols="2,1,1"]
+|===
+| Feature | Blocking (MVC) | Reactive (WebFlux)
+
+| `SAVE_ALL`, `UPDATE_ALL`, `PATCH_ALL`, `DELETE_ALL_BY_ID`
+| yes
+| yes
+
+| `DELETE_ALL`, `UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED`
+| yes
+| yes, row by row through the single-row writes (see xref:reactive.adoc#reactive-filtered-writes[Predicate-driven writes on the reactive stack])
+
+| Per-item outcomes, `207` on a partial failure, `Prefer` directives, item cap
+| yes
+| yes
+
+| Affected-row cap, `?limit=N&order=col`, `?dryRun=true`, `Prefer: missing=default`
+| yes
+| yes
+
+| Item validation with the entity's validation groups
+| yes
+| yes
+
+| Row ownership (`@OwnedBy`) per item and per matched row
+| yes
+| yes
+
+| `BEST_EFFORT` as per-item savepoints
+| yes
+| yes
+
+| `Idempotency-Key` replay
+| yes
+| yes, per caller (see xref:reactive.adoc#reactive-bulk[reactive bulk])
+
+| Bulk-specific OpenAPI customisation and typed-client method
+| yes
+| yes
+|===
+
+`DELETE_ALL` is the deliberate, unfiltered use of the filtered-delete route (`DELETE /\{collection}`): listing it generates that route on either stack (so the entity must declare `@Queryable(filterable = true)`), and the `DELETE_ALL` entry of the unfiltered-write policy then decides whether a request that names no filter is refused with `422` or allowed.
+The affected-row cap (`maxAffectedRows`) refuses, with `422` and nothing written, a filtered write that matches more rows than the cap on both stacks.
+
+== The Default Surface
+
+A bare `@Bulk` enables the safe public-API set: body-driven `SAVE_ALL` plus the three predicate-driven variants (`UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED`).
+The remaining body-driven operations (`UPDATE_ALL`, `PATCH_ALL`, `DELETE_ALL_BY_ID`, `DELETE_ALL`) are opt-in — they either require client-known IDs (rare in public APIs) or carry blast-radius risk that should be a deliberate choice.
+
+[source,java]
+----
+@GenerateStack
+@Queryable(filterable = true)
+@Bulk
+public record Company(@Nullable UUID id, String name) {}
+----
+
+== Selecting Operations
+
+[source,java]
+----
+@GenerateStack
+@Queryable(filterable = true)
+@Bulk(operations = {
+    BulkOperation.SAVE_ALL, BulkOperation.DELETE_ALL_BY_ID, BulkOperation.UPDATE_FILTERED,
+    BulkOperation.PATCH_FILTERED, BulkOperation.DELETE_FILTERED
+})
+public record Company(@Nullable UUID id, @Filter(operators = {Operator.EQ, Operator.LIKE}) String name) {}
+----
+
+[NOTE]
+====
+Body-driven `PATCH_ALL` accepts only the RFC 7396 (`application/merge-patch+json`) and RFC 6902 (`application/json-patch+json`) wire formats per item.
+The partial-DTO format (`application/json`, `MERGE_DTO`) is rejected with HTTP 415 on the bulk `PATCH /\{collection}/bulk` endpoint.
+Single-row `PATCH /\{id}` continues to accept all three formats — see xref:patch-strategies.adoc[PATCH Strategies].
+====
+
+== Safety Posture
+
+*The application owns the safety posture, not the framework.*
+Defaults are conservative: an unfiltered `DELETE_ALL` is rejected with HTTP 422 unless the policy is relaxed; `UPDATE_*` and `PATCH_*` writes emit a warning; `SAVE_ALL` never warns (a create cannot affect the wrong rows); no operation requires an `Idempotency-Key` header by default.
+Every default is overridable per entity via `@Bulk` attributes and globally via the `ultima-nexus.bulk.*` runtime properties.
+
+[cols="1,3"]
+|===
+| `@Bulk` attribute | Effect
+
+| `defaultStrategy`
+| The per-entity transaction strategy for body-driven bulk (`ALL_OR_NOTHING`, `PARTIAL`, `BEST_EFFORT`). Predicate-driven operations ignore it — they compile to a single SQL statement. Defaults to `PARTIAL`.
+
+| `maxItemsPerRequest`
+| Per-entity body-driven item-count cap. A negative value defers to the global `ultima-nexus.bulk.safety.max-items-per-request` property.
+
+| `maxAffectedRows`
+| Per-entity predicate-driven affected-row cap. A negative value defers to the global `ultima-nexus.bulk.safety.max-affected-rows` property.
+
+| `filterRequiredPolicy`
+| Per-entity policy for the unfiltered-write protection (`INHERIT`, `OFF`, `WARN`, `ENFORCE`). `INHERIT` defers to the runtime configuration. It governs the operations whose rows are chosen by a filter or are the whole collection — `DELETE_ALL` and the `*_FILTERED` operations. Body-driven operations (`SAVE_ALL`, `UPDATE_ALL`, `PATCH_ALL`, `DELETE_ALL_BY_ID`) write exactly the items they were sent and are never subject to it, so `ENFORCE` can be combined with them.
+
+| `idempotencyRequired`
+| Per-entity policy for the `Idempotency-Key` header protection (`INHERIT`, `OFF`, `WARN`, `ENFORCE`). `INHERIT` defers to the runtime configuration.
+
+| `dryRunEnabled`
+| Whether `?dryRun=true` (and `Prefer: tx=rollback`) is honoured on this entity's bulk endpoints. Defaults to `true`.
+|===
+
+[source,java]
+----
+// Public API: enforce both protections, cap affected rows at 1000
+@GenerateStack
+@Queryable(filterable = true)
+@Bulk(operations = {
+    BulkOperation.SAVE_ALL, BulkOperation.UPDATE_FILTERED, BulkOperation.PATCH_FILTERED,
+    BulkOperation.DELETE_FILTERED
+}, maxAffectedRows = 1000, filterRequiredPolicy = BulkSafety.ENFORCE, idempotencyRequired = BulkSafety.ENFORCE)
+public record Order(@Nullable UUID id, BigDecimal total) {}
+
+// Internal admin tool: also expose unfiltered DELETE_ALL, accept the risk
+@GenerateStack
+@Bulk(operations = {
+    BulkOperation.SAVE_ALL, BulkOperation.DELETE_ALL_BY_ID, BulkOperation.DELETE_ALL
+}, filterRequiredPolicy = BulkSafety.OFF)
+public record DevSeed(@Nullable UUID id, String label) {}
+----
+
+When an entity declares any per-entity cap or safety override, the generated controller layers those overrides on top of the injected application-wide runtime configuration; an entity that overrides nothing uses the runtime configuration verbatim.
+
+The example projects show both ends of the spectrum: the annotation example's `Company` keeps the conservative default posture (an unfiltered `DELETE /companies` is rejected with HTTP 422), while the customized example's `Notification` exposes the full body-driven set with `filterRequiredPolicy = OFF` as an internal admin surface.
+The customized example's `AuditLog` — a flat, scalars-only record with no relationships, no embedded value objects, no element collections, and no inheritance — illustrates the single-statement `DELETE_FILTERED` path: its generated table has no side tables, so `DELETE /audit-logs?actionEq=…` compiles to one `DELETE … WHERE …` statement (see the section below).
+
+== Runtime Properties
+
+The bulk runtime is wired automatically when the application depends on the REST API starter.
+Global defaults bind from `ultima-nexus.bulk.*`:
+
+[source,properties]
+----
+ultima-nexus.bulk.default-strategy                        = PARTIAL
+ultima-nexus.bulk.default-strict-handling                 = false
+ultima-nexus.bulk.path-segment                            = bulk
+ultima-nexus.bulk.multi-status-code                       = 207
+ultima-nexus.bulk.idempotency-ttl                         = 5m
+ultima-nexus.bulk.dry-run-enabled                         = true
+ultima-nexus.bulk.safety.max-items-per-request            = 100
+ultima-nexus.bulk.safety.max-affected-rows                = 10000
+ultima-nexus.bulk.safety.idempotency-required             = OFF
+ultima-nexus.bulk.safety.filter-required-by-op.delete-all = ENFORCE
+----
+
+The `?dryRun=true` query parameter (or `Prefer: tx=rollback`) runs the operation inside a transaction that is rolled back, returning the `BulkResult` the operation would have produced without persisting anything.
+The `Idempotency-Key` request header makes a body-driven bulk request replay-safe: a repeated request with the same key returns the cached response (TTL configurable via `ultima-nexus.bulk.idempotency-ttl`) and the response carries `Cache-Control: no-store`.
+
+What the cached response is keyed by is the caller (the authenticated principal), the HTTP method, the request path and the key. Two callers who happen to send the same key therefore never see each other's response, and the same key on another route is a different entry. The hash of the request body is stored with the response: the same key with a *different* body answers `422 Unprocessable Content` and runs nothing, as on the single-row writes. A response with a status of `400` or above is not remembered, so a refused request can be retried with the same key.
+
+The caller is read where the request is dispatched to the handler (an MVC interceptor installed next to the filter), not in the servlet filter itself, so it is the authenticated principal whether or not the application uses Spring Security and wherever it registers the security chain among the servlet filters. A request that carries no authenticated principal is never replayed and never stored: nothing separates one unauthenticated caller from another, and answering a client with another client's stored response is the cross-client leak the IETF Idempotency-Key draft warns about. Such a request simply runs, as if it carried no key, so replay protection on a bulk route needs an authenticated caller.
+
+The `IdempotencyStore` interface is unchanged. The filter hands the store a derived key - the SHA-256 of caller, method, path and key, 64 hex characters - instead of the raw header value, so a persistent store (Redis, database) needs no change and its key column limit is never exceeded. After an upgrade, entries a store holds under the bare header value are never found again: they simply miss and expire with their TTL, and the first retry of such a request runs once more.
+
+== Per-Request Directives
+
+A bulk request can override per-request behaviour with the RFC 7240 `Prefer:` header (multiple directives comma-separated) and a small set of query parameters.
+
+.`Prefer:` directives
+[cols="1,1,3"]
+|===
+| Directive | Values | Effect
+
+| `tx`
+| `default` \| `rollback`
+| `rollback` is the header equivalent of `?dryRun=true` — run the operation in a transaction that is rolled back. `default` is the no-op.
+
+| `handling`
+| `lenient` \| `strict`
+| `strict` makes a body-driven batch all-or-nothing: any per-item failure rejects the *whole* request with HTTP 400 and nothing is persisted (the strategy is forced to `ALL_OR_NOTHING` for this request, overriding `?strategy=` and `@Bulk(defaultStrategy=…)`). `lenient` (the default) skips failed items and commits the rest, returning HTTP 207. The request-body `strictHandling` field, when present, wins over this header.
+
+| `return`
+| `full` \| `minimal` \| `headers-only`
+| Shapes the response body. `full` (the default) keeps each item's payload in the `outcomes[]` list; `minimal` strips the `item` payloads but keeps the index / status / error of each outcome; `headers-only` suppresses the body entirely and projects the summary onto the `X-Bulk-Success-Count`, `X-Bulk-Failure-Count`, and `X-Bulk-Affected-Rows` response headers. Applies to both the `/bulk` verbs and the predicate-driven `*_FILTERED` verbs.
+
+| `max-affected`
+| an integer
+| Narrows the configured affected-row cap for *this* request (a predicate-driven write whose pre-flight count exceeds the effective cap is rejected). It can only narrow, never widen, the configured cap.
+
+| `missing`
+| `default`
+| On a predicate-driven `PUT` (`UPDATE_FILTERED`), attributes that are absent (`null`) in the replacement template keep the target row's *current* value instead of being overwritten with `NULL` — "set what I sent, leave the rest alone". Without it, a filtered `PUT` is a full replacement.
+
+| `count`
+| `exact`
+| Requests an exact affected-row count. The framework always populates `affectedRows` for predicate-driven writes, so this is accepted as a no-op; any other `count` value (`planned`, `estimated`) is rejected with HTTP 400.
+
+| `resolution`
+| `merge-duplicates` \| `ignore-duplicates`
+| On `SAVE_ALL`, an upsert request. Recognised but not yet supported — the framework rejects it with HTTP 422 (bulk upsert requires a business key on the entity). Omit it to create the items unconditionally.
+|===
+
+NOTE: `strategy` and `strictHandling` can also be sent as fields in the request-body envelope of a body-driven operation. When both the header (`Prefer: handling=…`) and the body field are present, the body field wins; when neither is present, the global `ultima-nexus.bulk.default-strict-handling` applies.
+
+.Query parameters
+[cols="1,1,3"]
+|===
+| Parameter | Applies to | Effect
+
+| `?dryRun=true`
+| Predicate-driven writes (`UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED`)
+| Run the write inside a transaction that is rolled back. The returned `BulkResult` carries the real would-affect count; no row actually changes. Requires `@Bulk(dryRunEnabled = true)` (the default).
+
+| `?limit=N` + `?order=<column>`
+| Predicate-driven `UPDATE_FILTERED` / `PATCH_FILTERED` / `DELETE_FILTERED`
+| Bound the write to at most `N` rows, ordered ascending by `?order=<column>` so the bound is deterministic ("the N oldest"). `?limit` *requires* `?order=<unique-column>`; `?limit` without `?order` is rejected with HTTP 400, and an `?order` naming a non-existent attribute is rejected with HTTP 400. A bounded write always loads the matching rows and modifies the first `N` — a single bulk `UPDATE`/`DELETE` statement cannot carry a `LIMIT` — so it is O(rows) regardless of the entity shape.
+
+| `?confirmEmpty=true`
+| Any predicate-driven write invoked *without* a filter predicate (`PUT`/`PATCH`/`DELETE /\{collection}` with no query)
+| The escape hatch for an intentional whole-collection write when `filterRequiredPolicy = ENFORCE`. Without it, the unfiltered write is rejected with HTTP 422.
+|===
+
+.Transaction strategy × `handling` strictness
+[cols="1,2,2"]
+|===
+| `@Bulk(defaultStrategy=…)` / `?strategy=` | `handling=lenient` (default) | `handling=strict`
+
+| `PARTIAL`
+| Each item runs in its own transaction. A failed item is reported `FAILED` and the rest commit. Response 207.
+| Strategy forced to `ALL_OR_NOTHING` — any failure rolls everything back, response 400.
+
+| `ALL_OR_NOTHING`
+| The whole batch runs in one transaction. The first failure rolls everything back; that item is reported `FAILED`, the rest `SKIPPED`. Response 207.
+| Same execution; the partial-failure result is surfaced as HTTP 400 instead of 207.
+
+| `BEST_EFFORT`
+| One outer transaction with a savepoint per item; a failed item is rolled back to its savepoint and the survivors commit. Response 207.
+| Strategy forced to `ALL_OR_NOTHING` — any failure rolls everything back, response 400.
+|===
+
+== Predicate-Driven Writes: O(1) Statement vs O(rows) Cascade-Safe Fallback
+
+A predicate-driven `PATCH_FILTERED` / `DELETE_FILTERED` on an entity with *no* cascading relationships, *not* under a row bound, compiles to a single bulk SQL statement (`UPDATE … WHERE …` / `DELETE … WHERE …`) — fast and O(1) in statement count regardless of how many rows match.
+JPA bulk statements, however, bypass cascade, orphan removal, `@PreUpdate`/`@PreRemove`/`@PostUpdate`/`@PostRemove` callbacks, and second-level-cache eviction.
+When the entity declares a relationship with cascade `REMOVE`/`ALL` (or `orphanRemoval = true` on a collection), emitting a single-statement bulk delete on the parent would leave orphaned children — or hit a foreign-key violation.
+
+So the framework uses the per-row load-then-modify path (`findAll(spec) + saveAll`/`deleteAll`/per-row patch — O(rows) in statement count, but cascade-, orphan-, and callback-correct) whenever:
+
+* the entity declares a cascading relationship (detected at *compile time*); or
+* the request is bounded (`?limit=N&order=…`) — a single bulk statement cannot carry a `LIMIT`; or
+* (for `PATCH_FILTERED`) the patch touches collections, nested objects, or a foreign-key reference, so it is not a pure scalar `SET` clause.
+* the entity declares row ownership (`@OwnedBy`) — every matched row is narrowed to the caller's writable rows and, for a patch, has its new owner decided before it is stored, which a bare `SET` clause cannot do.
+
+`UPDATE_FILTERED` always uses the load-then-modify path (the single-statement `CriteriaUpdate` optimisation for it is not implemented), which is also what makes `Prefer: missing=default` possible — the per-row merge keeps the target row's current value for attributes the template leaves `null`.
+After every single-statement write the generated fragment also issues `EntityManager.flush() + clear()` so the persistence context is not left stale.
+This is automatic; an entity does not opt into the fallback — it is chosen for it based on its mapping and the request.
+
+== Row Ownership (`@OwnedBy`)
+
+On an entity declaring `@OwnedBy`, every bulk and filtered write is narrowed exactly as the single-row writes are:
+a bulk create stamps the caller as the owner of each item, a bulk update, patch or delete may only address rows
+the caller may change, and a filtered write only matches them. Ownership is decided for every item before the
+first write, so a request naming one row the caller may not change is refused as a whole — `404` for such a row,
+`403` for an item naming an owner the caller may not store — and writes nothing, whatever the transaction
+strategy. An owned entity's bulk delete refuses an unknown id rather than skipping it, because skipping it would
+tell an unknown id apart from another subject's. See
+xref:security.adoc#_bulk_writes_every_row_decided_before_the_first_write[Security — bulk writes].
+
+== Request Shapes
+
+[cols="1,1,2"]
+|===
+| Operation | HTTP | Body / query
+
+| `SAVE_ALL`
+| `POST /\{collection}/bulk`
+| `{ "items": [ <entity>, ... ], "clientIds": [...optional], "strategy": "...optional", "strictHandling": ...optional }`
+
+| `UPDATE_ALL`
+| `PUT /\{collection}/bulk`
+| Same envelope as `SAVE_ALL`; each item carries its own `id`.
+
+| `PATCH_ALL`
+| `PATCH /\{collection}/bulk` (`application/merge-patch+json` or `application/json-patch+json`)
+| `{ "items": [ { "id": "<target>", "patch": <merge-patch-or-json-patch> }, ... ], ...optional }`
+
+| `DELETE_ALL_BY_ID`
+| `DELETE /\{collection}/bulk`
+| `{ "items": [ "<id>", ... ] }`
+
+| `UPDATE_FILTERED`
+| `PUT /\{collection}?<filter>`
+| A single entity template applied to every matching row.
+
+| `PATCH_FILTERED`
+| `PATCH /\{collection}?<filter>` (RFC 7396 / RFC 6902 / partial DTO per the entity's `@Patch` allow-list)
+| A single patch document applied to every matching row.
+
+| `DELETE_FILTERED`
+| `DELETE /\{collection}?<filter>`
+| No body; deletes every matching row.
+|===
+
+== Item Validation
+
+Every item of a `SAVE_ALL` or `UPDATE_ALL` envelope is bean-validated with the groups of the single-row create or replace it stands for before anything is written. An invalid item refuses the whole request — whatever the `strategy` — with `400 Bad Request` naming the field by position (`items[2].name`), so a missing required value never reaches the store. See xref:validation.adoc#bulk-items[Bulk items] for the groups and the error shape.
+
+`PATCH_ALL` items are patch documents rather than entity bodies, and `DELETE_ALL_BY_ID` items are identifiers, so neither is covered by this check.
+
+== JDBC Batching for Bulk Creates
+
+`SAVE_ALL` delegates to Spring Data's batch `saveAll(Iterable)`, which only issues a batched `INSERT` when JDBC batching is configured.
+The framework's JPA-batching defaults set `hibernate.jdbc.batch_size` (and `order_inserts` / `order_updates` / `batch_versioned_data`) to a useful value, so a default application is already batching.
+If you exclude that configuration — or set `ultima-nexus.bulk.jdbc-batch-size` (the wrapped `spring.jpa.properties.hibernate.jdbc.batch_size`) below `25` — the bulk auto-configuration logs a startup warning, because below that threshold batching delivers no measurable benefit.
+
+`GenerationType.IDENTITY` for an entity's `@Id` forces Hibernate to flush each `INSERT` immediately to read the generated key back, so it cannot batch inserts at all (a documented Hibernate limitation).
+On startup the bulk auto-configuration lists any managed entities using `IDENTITY` and recommends `GenerationType.SEQUENCE` for entities you bulk-create.
+
+== Behavior under each DTO mode
+
+The bulk envelope shape stays the same across DTO modes — `{"items": [ <item>, ... ], "strategy": "..."}` — but the per-item type changes with the entity's xref:dto-topology.adoc[DTO topology].
+
+[cols="1,2,2",options="header"]
+|===
+| DTO mode | `items[]` element type for body-driven write | Notes
+
+| `NONE` / `SAME`
+| The entity record itself.
+| The wire shape is the entity (id field included). `SAVE_ALL` ignores any client-supplied id; `UPDATE_ALL` reads it as the target row. Predicate-driven `UPDATE_FILTERED` / `PATCH_FILTERED` send a single entity-shaped template.
+
+| `SINGLE`
+| The framework-emitted `\{Entity}Dto` (unified request + response shape).
+| `id` is always present on the dto record. The mapping `dto → domain` runs once per item via the generated `\{Entity}DtoMapper`.
+
+| `SPLIT` (default for tier-1 records)
+| The user-or-framework-supplied request type — `\{Entity}Request` for body-driven `SAVE_ALL` / `UPDATE_ALL` / predicate-driven `UPDATE_FILTERED`; the standard patch wire types (RFC 7396 / RFC 6902) for `PATCH_ALL` / `PATCH_FILTERED`; raw id for `DELETE_ALL_BY_ID`.
+| `\{Entity}Request` typically omits `id` (the framework-generated request strips it by default; a user-supplied request can omit or include it). The mapping runs through the resolved `dtoMapper` bean (framework-generated or user-supplied via `@GenerateDto(dtoMapper = ...)`). For `UPDATE_ALL`, see the next note.
+|===
+
+The `SAVE_ALL`, predicate-driven, and `PATCH_*` flows are mode-agnostic — the only difference per mode is the per-item element type carried by the envelope.
+
+[NOTE]
+====
+*`UPDATE_ALL` requires every item to carry its own identifier* — there is no path-id on a bulk endpoint to fall back on. When the chosen request type omits `id` (most commonly: a `SPLIT`-mode request type intentionally trimmed to drop the identifier from the wire), every item in an `UPDATE_ALL` batch fails with HTTP 400 inside the result envelope ("Bulk update item at index X carries no identifier — every replacement item must specify the row it replaces").
+
+To enable `UPDATE_ALL` on such an entity, add `id` to the request type (so the bulk envelope items can address the target rows), or drop `UPDATE_ALL` from `@Bulk(operations = ...)` and use the single-row `PUT /\{collection}/\{id}` (which receives the id from the URL).
+====
+
+== See Also
+
+* xref:annotations.adoc[Annotations]
+* xref:patch-strategies.adoc[PATCH Strategies]
+* xref:dto-topology.adoc[DTO Topology]
+* xref:security.adoc[Security] — `@Secured` writeRoles + deleteRoles enforced at the HTTP layer before each bulk item is dispatched; per-item `RestrictedFieldWriteException` → 403 still applies inside the batch; `@OwnedBy` narrows every bulk and filtered write to the caller's rows.
+* xref:cache.adoc[Caching (`@Cached`)] — bulk paths emit whole-region `@CacheEvict(allEntries = true)` because per-id eviction is O(N) cache-manager round-trips on Redis; filtered-write paths additionally emit explicit `entityManager.getEntityManagerFactory().getCache().evict(EntityClass.class)` because `CriteriaUpdate` / `CriteriaDelete` document-bypass Hibernate's L2 invalidation.
+* xref:generated-code.adoc[Generated Code]
+* xref:openapi.adoc[OpenAPI 3.1 Spec] — distinct operations per generated bulk method; `207 Multi-Status` envelope schema where partial-failure mode is enabled.

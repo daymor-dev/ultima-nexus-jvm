@@ -1,0 +1,35 @@
+= Isolated Projects
+:description: Which parts of the framework build run under Gradle Isolated Projects, and what blocks the rest.
+
+The framework's own build scripts (root `build.gradle.kts`, `settings.gradle.kts`) never read or change another project, so they are ready for Gradle's https://docs.gradle.org/current/userguide/isolated_projects.html[Isolated Projects] (`-Dorg.gradle.unsafe.isolated-projects=true`, with the configuration cache, checked on Gradle 9.8).
+
+== What the scripts do instead of cross-project access
+
+* Per-example work (the `verifyMigrationLock` link into `qualityGate`, the `-Pexamples.frameworkFromSource=true` dependency substitution) is registered in `settings.gradle.kts` with `gradle.lifecycle.beforeProject` and `afterProject`, over plain data (project paths). The same pass hands the root each example's `src/main/java` directory, the only files `verifyFeatureCoverage` reads besides `gradle/annotation-pairs.txt`, so the task's inputs never overlap what an example's own tasks write (the Vaadin frontend build, the compile output).
+* Every example hands the features it declares (`extra["featuresCovered"]`) to the root as an attribute of its outgoing variant `featuresCoveredElements`. The root resolves one candidate dependency per example and reads only the resolution result, for `verifyFeatureCoverage` and the `matrixTest*` tasks. The matrix legs depend on the examples' functional tests lazily, when the task graph is built.
+
+== Running the build with the flag
+
+[source,bash]
+----
+scripts/isolated-projects.sh scoped   # help, exportQualityTools, qualityGate of a library and an example
+scripts/isolated-projects.sh guard    # the upstream defects below must still reproduce
+----
+
+Unqualified tasks configure every project, and two third-party defects stop that under the flag, so the projects they affect are left out of the structure with `-PprojectStructureExclusions`:
+
+[cols="2,3,3"]
+|===
+|Defect |Effect |Upstream
+
+|Spring Boot `BootJar` reads `Project.group` of every project; the Vaadin Gradle plugin creates the task while applying
+|Every example that applies a Vaadin frontend fails at configuration.
+|https://github.com/spring-projects/spring-boot/issues/43755[spring-boot#43755], https://github.com/gradle/gradle/issues/31973[gradle#31973]
+
+|The Kotlin Gradle plugin applies its Wasm Node.js root plugin through `rootProject` from each multiplatform project
+|The `kmp-*` modules fail at configuration.
+|https://youtrack.jetbrains.com/issue/KT-80311[KT-80311] (JS and Wasm support), https://github.com/JetBrains/kotlin/pull/9171[kotlin#9171] (KT-89478, KT-89517)
+|===
+
+`scripts/isolated-projects.sh guard` fails the day either defect stops reproducing; that is the signal to remove its exclusion from the `scoped` run and to make the whole build run with the flag.
+`exportQualityTools` and the compile tasks of a `qualityGate` share outputs, so run them as separate invocations.

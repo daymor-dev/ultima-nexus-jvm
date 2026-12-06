@@ -1,0 +1,2 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.auditing.SpringSecurityAuditorAwareAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.auditing.SpringSecurityReactiveAuditorAwareAutoConfig

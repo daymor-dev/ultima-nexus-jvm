@@ -1,0 +1,232 @@
+= Vector Search (pgvector)
+:description: Opt-in PostgreSQL pgvector store behind the vector-store ports, for blocking and reactive applications.
+:toc:
+:toclevels: 3
+
+The framework ships an opt-in vector store on PostgreSQL's `pgvector` extension. It implements the framework's
+vector-store ports, so the generated `@CallAi` adapters and the retrieval path use it without code changes, and it
+works on every data stack the framework manages: blocking applications (JPA, jOOQ or plain JDBC, through their
+`DataSource`) and reactive applications (R2DBC).
+
+Nothing is registered until you enable it. An application that does not need a database vector store keeps ranking
+in process or uses a Spring AI `VectorStore`; both stay valid.
+
+== Modules
+
+[cols="1,3"]
+|===
+| Module | Role
+
+| `pgvector-core`
+| Stack-neutral core: `PgVectorSettings`, the DDL (`PgVectorSchema`), the named-parameter statements
+(`PgVectorSql`) and the codec. Both adapters run the same SQL, so a table written by one is read by the other.
+
+| `pgvector-jdbc`
+| `JdbcPgVectorStore`, the blocking `VectorStorePort` over any `DataSource`, and its schema initializer.
+
+| `r2dbc-pgvector`
+| `R2dbcPgVectorStore`, the non-blocking `ReactiveVectorStorePort` over `DatabaseClient`, and its schema initializer.
+
+| `configuration-spring-ai-pgvector`
+| Auto-configuration, bound to `ultima-nexus.ai.pgvector.*`.
+|===
+
+== Why native adapters and not Spring AI's PgVectorStore
+
+Spring AI's `PgVectorStore` is JDBC-only. The framework is reactive-first for WebFlux, and a JDBC store on an
+R2DBC application would block the event loop or force a second connection pool. The adapters here use the data
+access the application already has, add the per-row model filter, and implement the framework's own ports. The
+Spring AI `VectorStore` path still works: if you declare a `VectorStore` bean and do not enable this store, the
+existing wiring is used.
+
+== Enabling
+
+[source,properties]
+----
+ultima-nexus.ai.pgvector.enabled=true
+ultima-nexus.ai.pgvector.dimension=768
+ultima-nexus.ai.pgvector.embedding-model=my-embedding-model
+# optional
+ultima-nexus.ai.pgvector.table=embedding_store
+ultima-nexus.ai.pgvector.metric=cosine          # cosine | euclidean | inner_product
+ultima-nexus.ai.pgvector.index=hnsw             # hnsw | ivfflat | none
+ultima-nexus.ai.pgvector.initialize-schema=true
+ultima-nexus.ai.pgvector.embedding-bean=        # optional, see "Which embedder the store uses"
+----
+
+* With a `DataSource` the application gets a `VectorStorePort`; with an R2DBC `ConnectionFactory` it gets a
+`ReactiveVectorStorePort`; with both it gets both, over the same table.
+* The store embeds through the application's `EmbeddingPort` (blocking) or `ReactiveEmbeddingPort` (reactive), so
+an embedding provider such as `starter-spring-ai` must be present; the choice is described below.
+* An application-declared `VectorStorePort` or `ReactiveVectorStorePort` bean replaces the framework's.
+
+== Which embedder the store uses
+
+The port is resolved when the first document is embedded, so bean order does not matter. The application never
+builds the store by hand:
+
+* `ultima-nexus.ai.pgvector.embedding-bean=<name>` always wins. It names an `EmbeddingPort` or a
+`ReactiveEmbeddingPort` bean; a blocking one is run on a worker thread by the reactive store.
+* The blocking store uses the context's `EmbeddingPort`. With `ultima-nexus.ai.quota.enabled=true` that bean is the
+governed one, so the store's embeddings are metered and refused like any other AI call.
+* The reactive store uses the context's `ReactiveEmbeddingPort`, except that with the quota capability on it embeds
+through the governed blocking `EmbeddingPort` (on a worker thread). An application that declares its own
+`ReactiveEmbeddingPort`, which replaces only the framework's reactive embedding client, therefore still gets governed store
+embeddings. Set `embedding-bean` to override this.
+
+A refusal raised by the embedder, `QuotaExhausted` or `AiUnavailable`, reaches the caller of `add` and `search` of
+both stores unchanged, not wrapped in an `AiClientException`, so it can be handled as the refusal it is. Database
+and dimension failures stay `AiClientException`.
+
+== Listing, counting and filtering by metadata
+
+The blocking store implements `VectorCatalogPort` and `PrecomputedVectorPort`; the reactive side offers
+`ReactiveVectorCatalogPort` (through `R2dbcPgVectorCatalog`) and `ReactivePrecomputedVectorPort` (on the store), all registered
+as beans, so an application can ask what is stored without touching the table:
+
+[source,java]
+----
+VectorCatalogPort catalog = ...;
+MetadataFilter stale = MetadataFilter.of(MetadataFilter.Condition.notEquals("textVersion", "7"));
+List<String> toRefresh = catalog.ids(stale);      // ids of the store's model, ascending
+long total = catalog.count(MetadataFilter.none());
+List<String> page = catalog.ids(MetadataFilter.none(), lastIdOfPreviousPage, 500);   // keyset page, at most 1,000
+Map<String, Map<String, Object>> stamps = catalog.metadata(null, page);               // stored metadata by id
+long acme = catalog.count(MetadataFilter.none().withTenant("acme"));                 // one tenant's documents
+----
+
+`ids(filter, after, limit)` pages by id (`id > after ORDER BY id LIMIT limit`), so a scan of a large store holds one page
+at a time and neither skips nor repeats a document; `metadata(tenant, ids)` reads the metadata of the tenant's stored ones
+among at most 1,000 ids. The xref:embedding-indexer.adoc[Embedding Indexer] reads both to tell which vectors are current.
+
+A filter is the conjunction of conditions on top-level metadata keys: `equalTo`, `notEquals` (also true when the key
+is absent), `exists` and `missing`. Values are compared as text. Keys and values are always bound parameters, never
+part of the SQL text. Only the rows of the store's model are listed or counted.
+
+== Searching inside a filter, and by a vector you already hold
+
+`VectorQuery` carries the same `MetadataFilter` (`VectorQuery.of("billing", 5).withFilter(filter)`), and the filter is
+part of the ranked selection: the `topK` hits are the nearest among the rows that meet it, for example the rows one
+owner holds. Without a filter nothing changes.
+
+`VectorSearchPort` and `ReactiveVectorSearchPort` (implemented by the JDBC and the R2DBC store) rank against a vector the
+caller already has, skipping the embedder. A caller that caches the vector of a repeated query embeds once and ranks
+many times; the xref:semantic-search.adoc[semantic-search endpoint] does exactly that.
+
+[source,java]
+----
+List<VectorDocument> hits = store.searchByVector(vector, 10, 0.0,
+    MetadataFilter.of(MetadataFilter.Condition.equalTo("owner", "alice")));
+----
+
+An approximate index (HNSW, IVFFlat) applies a `WHERE` filter after its scan, and with the default `hnsw.ef_search` of 40 a
+filter matching a tenth of the rows leaves about four. pgvector 0.8 added iterative index scans for this. A filtered search
+therefore runs `SET LOCAL hnsw.iterative_scan = strict_order` (HNSW, exact distance order) or
+`SET LOCAL ivfflat.iterative_scan = relaxed_order` (IVFFlat) in its own transaction first, so the index keeps scanning
+until `topK` rows qualify or `hnsw.max_scan_tuples` (20,000) is reached. **A filtered search needs pgvector 0.8 or later**
+(the `pgvector/pgvector:pg17` images ship 0.8); a table without an approximate index scans exactly and issues nothing. An
+unfiltered search does not change. For a filter on one key that matches few rows, a B-tree or partial index on that key is
+the next step (pgvector README, checked 2026-10-31).
+
+== Adding vectors computed elsewhere
+
+`PrecomputedVectorPort` and `ReactivePrecomputedVectorPort` store documents whose vectors already exist (a
+migration from an older table, a batch embedded elsewhere) without calling the embedder:
+
+[source,java]
+----
+store.addEmbedded("my-embedding-model", List.of(new EmbeddedDocument(VectorDocument.of("doc-1", text), vector)));
+----
+
+The caller names the model that produced the vectors; the store refuses any model other than its configured one
+and any vector of the wrong dimension with an `AiClientException`. The batch is one transaction and replaces rows
+with the same id.
+
+[#_tenants]
+== Tenants
+
+Every document belongs to one tenant or to none. A document is identified by its model, its tenant and its id, so two
+tenants may store the same id, and every statement the store runs is confined to one tenant:
+
+* `VectorDocument` carries its `tenant` (`null` for a shared document); an add, an add of precomputed vectors and an upsert
+write the document under it and replace only that tenant's document with the same id;
+* `MetadataFilter` names its tenant (`MetadataFilter.none().withTenant("acme")`); a search, a listing and a count reach only
+that tenant's documents, and a filter that names none reaches only the shared documents, never every tenant's;
+* `metadata(tenant, ids)` and `delete(tenant, ids)` read and remove only that tenant's documents with those ids.
+
+No call reads across tenants, so a filter that forgets its tenant finds nothing of any tenant rather than everything, and a
+tenant's search on an approximate index stays full because every search runs the iterative index scan described above. The
+xref:embedding-indexer.adoc#tenants[Embedding Indexer] stores the vectors of a tenant-scoped collection under their tenant,
+and the xref:semantic-search.adoc#_tenant_scoped_collections[semantic-search endpoint] searches a tenant-scoped collection
+inside the request's tenant. The Spring AI vector store adapter has no tenant: it refuses a document with a tenant, a search
+with a tenant or metadata conditions, and a delete naming a tenant, rather than ignoring them.
+
+== One model per store
+
+Vectors from different embedding models are not comparable. The configured `embedding-model` is stored with every
+row (the key is `(model, tenant, id)`) and every search is restricted to it. Changing the model therefore never mixes old
+and new vectors: the old rows simply stop matching. Set the model explicitly; it is required.
+
+== Schema and migrations
+
+With `initialize-schema=true` (the default) the application provisions, idempotently, at startup:
+
+[source,sql]
+----
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS embedding_store (
+    id text NOT NULL, model text NOT NULL, content text NOT NULL,
+    metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+    embedding vector(768) NOT NULL,
+    PRIMARY KEY (model, id));
+CREATE INDEX IF NOT EXISTS embedding_store_embedding_idx
+    ON embedding_store USING hnsw (embedding vector_cosine_ops);
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('embedding_store')
+                   AND attname = 'tenant' AND NOT attisdropped) THEN
+        ALTER TABLE embedding_store ADD COLUMN tenant text NOT NULL DEFAULT '';
+        -- the primary key (model, id) is dropped by its name
+        ALTER TABLE embedding_store ADD PRIMARY KEY (model, tenant, id);
+    END IF;
+END $$;
+----
+
+The table first shipped without the `tenant` column, so the column and the key `(model, tenant, id)` are added by a guarded
+block of their own: it does nothing on a table that has them, and a table made before them keeps every row, each becoming
+a shared one (the empty tenant).
+
+The initializer stays on by default because it makes the first start work without any setup. An application that
+wants every schema change in its own migrations, and so under its migration history and lock, sets
+`initialize-schema=false` and puts the script in a migration. The script is reachable as text: `PgVectorSchema.script(settings)` returns it as one SQL text,
+`PgVectorSchema.statements(settings)` as a list, and the block above is exactly what is run. A Java migration (for
+example Flyway's) can execute it directly; to keep SQL migration files, call `script(settings)` once from a test or
+`jshell` and commit the output.
+
+The framework generates this migration for you. Add `pgvector` to the `ultimanexus.migration.frameworkTables` processor option together with `ultimanexus.migration.pgvector.dimension` (and, when they differ from the defaults, `.table`, `.metric` and `.index`), and the script joins the generated Flyway or Liquibase chain, under its lock, as `create_embedding_store` followed by `add_embedding_store_tenant` (the tenant column, a script of its own because `create_embedding_store` had already shipped; Liquibase runs it as one statement); the migration processor then turns `initialize-schema` off by default, so the migration is the only source of the table (see xref:processors:migrations.adoc#startup-schema[Start-up creation and ordering]). An application that copied the script by hand keeps working and can delete its copy, see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]. The text is still reachable as `PgVectorSchema.script(settings)` for an application that provisions its schema some other way.
+
+`CREATE EXTENSION` needs a role allowed to create it. Where the application role is not, run the script from a
+migration under a privileged role and set `initialize-schema=false`.
+
+Startup fails with an actionable message when the database is not PostgreSQL, or when the `vector` extension is
+missing after provisioning. Use a database image that ships pgvector, for example `pgvector/pgvector:pg17`.
+
+The dimension is fixed in the column. A model that returns another size fails the add or the search with an
+`AiClientException` naming both sizes, before the database is touched.
+
+== Ranking and scores
+
+A search orders by the metric's raw distance so an index can serve it, keeps the `topK` nearest rows of the model,
+and then drops those under `similarityThreshold`. The similarity (higher is closer) is returned under the
+`score` metadata key: `1 - cosine distance`, `1 / (1 + L2 distance)`, or `(1 - negative inner product) / 2`.
+
+With an approximate index the model filter is applied by the planner around the index scan; for a table holding many
+models, prefer a single model per table (`table`) or `index=none` for small collections, where an exact scan is fast.
+
+== Limits
+
+* PostgreSQL only. Another database needs another implementation of the ports; auto-configuration backs off when
+you declare one.
+* A metadata filter needs pgvector 0.8 or later when it is used with an approximate index (see above). Hybrid ranking
+(vector similarity fused with PostgreSQL full-text rank, for example by reciprocal rank fusion) is not provided; rank by meaning here
+and fuse in the application, or use the keyword fallback of a semantic-search collection.
+* Writes join the caller's transaction when one is active, otherwise run in their own.

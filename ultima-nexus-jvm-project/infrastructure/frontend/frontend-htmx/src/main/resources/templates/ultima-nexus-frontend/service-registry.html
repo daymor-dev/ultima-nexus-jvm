@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::pageContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Service registry</h1>
+</th:block>
+<th:block th:fragment="pageContent">
+    <table class="un-service-registry" id="un-service-registry">
+        <thead>
+        <tr>
+            <th th:text="#{ultima-nexus.ui.service}">Service</th>
+            <th th:text="#{ultima-nexus.ui.status}">Status</th>
+            <th th:text="#{ultima-nexus.ui.instances}">Instances</th>
+            <th th:text="#{ultima-nexus.ui.addresses}">Addresses</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="entry : ${unServices}">
+            <td th:text="${entry.service()}">service</td>
+            <td th:text="${entry.reachable()} ? 'up' : 'unreachable'">up</td>
+            <td th:text="${entry.instanceCount()}">0</td>
+            <td th:text="${#strings.listJoin(entry.instances().![baseUrl()], ', ')}">address</td>
+        </tr>
+        </tbody>
+    </table>
+</th:block>
+</body>
+</html>

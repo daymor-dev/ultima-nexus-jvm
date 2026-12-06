@@ -1,5 +1,0 @@
-name: sakura-boot-openapi
-version: 'latest'
-title: Sakura Boot — openapi
-nav:
-  - modules/ROOT/nav.adoc

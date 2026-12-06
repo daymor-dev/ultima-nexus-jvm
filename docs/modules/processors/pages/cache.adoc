@@ -1,0 +1,612 @@
+= Full-Stack Caching (`@Cached`)
+:description: One @Cached annotation drives Hibernate's L2 entity cache, Spring's L3 method-level cache (per-entity by-id + bounded-list + count regions), HTTP Cache-Control headers on read endpoints, and an opt-in L4 two-tier hybrid (Caffeine near + Redis far + Redis pub/sub cross-node invalidation) — with vendor-neutral SPI, immutable-entity auto-pairing, and filtered-write L2 eviction.
+:toc:
+:toclevels: 3
+
+A single `@Cached` annotation on a domain entity drives caching across every tier the framework reasonably owns: Hibernate's second-level entity / collection / natural-id cache (L2), Spring Cache's method-level cache on the generated service (L3), and an opt-in two-tier hybrid that composes a Caffeine near-cache with a Redis far-cache plus Redis pub/sub cross-node invalidation (L4). The deployment chooses the runtime backend via starter classpath + properties; the annotation is reusable across dev (Caffeine) and prod (Redis or hybrid) without rebuild. Cache-aside is the only generated pattern; read-through / write-through / write-behind need vendor-specific wiring the framework deliberately does not own.
+
+== What ships
+
+Three independent application tiers plus an HTTP-layer header fire from the same annotation:
+
+* **L2 (JPA / Hibernate)** — class-level `@org.hibernate.annotations.Cache(usage, region)` on the generated entity, plus `@NaturalIdCache(region = "<prefix>##NaturalId")` when `@BusinessKey(cached = true)` is on a scalar, plus per-relationship collection cache on `@OneToMany` / `@ManyToMany` fields with region `"<prefix>.<field>"`. Concurrency strategy is resolved per the auto-pair rules: `@Persistence(immutable = true)` → `READ_ONLY`; versioned entity → `READ_WRITE`; default → `NONSTRICT_READ_WRITE`.
+* **L3 (Spring Cache)** — per-method `@Cacheable` / `@CachePut` / `@CacheEvict` on the generated `@Service` across four regions per entity: the by-id region (`<entity>`), the exists-by-id region (`<entity>-exists`), the bounded-list region (`<entity>-all`), and the count region (`<entity>-count`). Reads: `findById` → by-id `@Cacheable`; `existsById` → exists-region `@Cacheable` (kept distinct so the cached `boolean` flag never collides with the cached entity under the shared `#id` key); no-arg `findAll()` (bounded `ListReadable.findAll()` capped at 20 rows) → all-region `@Cacheable`; no-arg `count()` → count-region `@Cacheable`. Writes: `save` / `updateById` / `applyPatchById` → `@Caching` grouping a by-id `@CachePut` with `@CacheEvict(allEntries = true)` on the auxiliary regions; `deleteById` → `@Caching` grouping by-id evict with auxiliary region-wide evicts; bulk and filtered-write operations → `@Caching` evicting every active region. Parameter-bound `findAll(query)` / `countFiltered(filter)` / `aggregate(filter, agg)` are intentionally NOT cached — their key cardinality would thrash the cache. The framework auto-applies `@EnableCaching` from `CacheAutoConfig` so `@Cached` works out of the box — no application-side `@EnableCaching` needed. Never on an `@OwnedBy` or a `@TenantScoped` entity: see **`@Cached` on an `@OwnedBy` entity** and **`@Cached` on a `@TenantScoped` entity** below.
+* **HTTP Cache-Control** — generated read endpoints (the by-id `findById`, the bounded `findAll()`, the no-arg `count()`) emit `Cache-Control: max-age=<ttl>, <scope>` so upstream CDNs / reverse proxies / browsers can serve subsequent requests without reaching the origin. Scope auto-derived from the entity's security posture (un-secured and un-owned → `public`, secured or `@OwnedBy` → `private`) or explicit via `Cached.httpCacheControl`. Detailed in the **HTTP `Cache-Control`** subsection below.
+* **L4 (Hybrid two-tier)** — opt-in `TwoTierCacheManager` wrapping a Caffeine near-cache and a Redis far-cache. Reads consult near-then-far; writes invalidate near, write far, then publish on a Redis pub/sub channel so every other JVM evicts its local near-copy. Solves the cross-node consistency vs microsecond-read trade-off that single-tier Caffeine and single-tier Redis each force.
+
+The deployment chooses the L3 backend (and the L4 hybrid) by which starter it pulls in:
+
+[cols="1m,2,1m,2",options="header"]
+|===
+| Starter | Backend | Property toggle | When to use
+
+| starter-spring-cache-caffeine
+| Caffeine (in-process)
+| (none — Spring Boot's cache cascade auto-detects)
+| Single-node deployments; dev / test / CI. Production-grade in-memory cache with TTL + size cap + LRU + stats. Recommended default.
+
+| starter-spring-cache-redis
+| Redis (Lettuce)
+| (none — Spring Boot's cache cascade auto-detects)
+| Multi-node deployments where every node must see writes immediately; willing to pay the network round-trip per read.
+
+| starter-spring-cache-hybrid
+| Caffeine (near) + Redis (far)
+| `ultima-nexus.cache.hybrid.enabled=true`
+| Multi-node deployments wanting microsecond-latency reads on cache hits AND cross-node consistency on writes. The most common production shape.
+|===
+
+== Anatomy of `@Cached`
+
+The annotation has eight attributes. All have sensible defaults; an empty `@Cached` is enough to enable every tier.
+
+[cols="1m,1,3",options="header"]
+|===
+| Attribute | Default | Effect
+
+| `ttl()`
+| `Duration.ofMinutes(10)`
+| Per-entity TTL. Overridden by per-region `ultima-nexus.cache.regions.<region>.ttl` properties. Used by Caffeine, Redis, and Hibernate L2.
+
+| `regionPrefix()`
+| (lower-snake of entity simple name)
+| Overrides the auto-derived region prefix. The exists region is `<prefix>-exists`; the `findAll` region is `<prefix>-all`; the count region is `<prefix>-count`; the natural-id region is `<prefix>##NaturalId`; collection-cache regions are `<prefix>.<field>`.
+
+| `jpa()`
+| `CacheTier.ON`
+| Tier toggle for the Hibernate L2 emission. `OFF` suppresses every `@Cache` / `@NaturalIdCache` annotation on the generated entity.
+
+| `service()`
+| `CacheTier.ON`
+| Tier toggle for the Spring L3 emission. `OFF` suppresses every `@Cacheable` / `@CachePut` / `@CacheEvict` annotation on the generated service.
+
+| `operations()`
+| `@CacheOperations` (all `ON`)
+| Sub-annotation toggling each of the five per-op tiers: `findById`, `findAll`, `existsById`, `aggregate`, `count`. Set any to `OFF` to suppress that op's cache annotation.
+
+| `stampedeProtection()`
+| `true`
+| When `true`, generated `@Cacheable` carries `sync = true` so only one loader fires per key under contention. Set to `false` to omit `sync` (cheaper per-call, no stampede guarantee).
+
+| `cacheNulls()`
+| `true`
+| When `false`, generated `@Cacheable` carries `unless = "#result == null"` so "not found" sentinels are never cached. Matches Spring Cache's documented `disableCachingNullValues()` semantics without coupling to a specific backend.
+
+| `httpCacheControl()`
+| `HttpCachePolicy.AUTO`
+| Controls the HTTP `Cache-Control` header emitted by the generated read endpoints. `AUTO` (default) derives the scope from `@Secured` presence (un-secured → `public`, secured → `private`); `PUBLIC` / `PRIVATE` force the scope; `NO_STORE` suppresses upstream HTTP caching while keeping the application L3 cache. The `max-age` directive carries the resolved `ttl()` in seconds. See the **HTTP `Cache-Control`** subsection below.
+|===
+
+The deployment-time runtime configuration lives under the `ultima-nexus.cache.*` property namespace:
+
+[cols="2m,1,1m,3",options="header"]
+|===
+| Property | Type | Default | Effect
+
+| `ultima-nexus.cache.enabled`
+| boolean
+| `true`
+| Master kill-switch. When `false`, every framework cache auto-config backs off; generated `@Cacheable` annotations still exist but find no `CacheManager` to intercept them, so they degrade to direct method calls.
+
+| `ultima-nexus.cache.transaction-aware`
+| boolean
+| `true`
+| When `true` (default), every framework-managed `CacheManager` bean is wrapped in `TransactionAwareCacheManagerProxy` so cache writes / evictions performed inside a `@Transactional` method are deferred until the surrounding transaction commits. Disable only when no cache operation runs inside `@Transactional` or when supplying a pre-wrapped manager.
+
+| `ultima-nexus.cache.tenant.enabled`
+| boolean
+| `false`
+| Opt-in multi-tenant cache-key prefixing. When `true` AND a `TenantContextAccessor` bean is on the context, every cached key is prefixed with `tenant:<id>:` resolved from the accessor, so cached entries cannot cross tenants.
+
+| `ultima-nexus.cache.default-ttl`
+| Duration
+| `10m`
+| Fallback TTL applied to any region without an explicit override. Set to a zero duration to mean "no TTL".
+
+| `ultima-nexus.cache.default-max-size`
+| long
+| `10000`
+| Per-region size cap for size-bounded backends (Caffeine). Set to `0` to mean "no size cap". Ignored by Redis (server-side `maxmemory-policy` governs eviction).
+
+| `ultima-nexus.cache.regions.<region>.ttl`
+| Duration
+| (inherits)
+| Per-region TTL override.
+
+| `ultima-nexus.cache.regions.<region>.max-size`
+| long
+| (inherits)
+| Per-region size-cap override (Caffeine only).
+
+| `ultima-nexus.cache.hybrid.enabled`
+| boolean
+| `false`
+| Opt-in toggle for the L4 hybrid `TwoTierCacheManager`. Defaults to `false` because the hybrid wires a `@Primary` `CacheManager` that overrides whatever single-tier choice Spring Boot's cache cascade would have picked.
+
+| `ultima-nexus.cache.hybrid.invalidation-channel`
+| String
+| `ultima-nexus.cache.invalidate`
+| Redis pub/sub channel used for cross-node near-cache invalidation. Two JVMs that should share invalidation MUST use the same channel.
+|===
+
+== Eviction matrix
+
+The framework's L3 weave manages four regions per entity: the by-id region (default name `<entity>`), the exists-by-id region (default `<entity>-exists`), the bounded-list region (default `<entity>-all`), and the count region (default `<entity>-count`). The `regionPrefix` attribute on `@Cached` overrides the common stem. The exists region is kept separate from the by-id region so the cached `boolean` existence flag and the cached entity never share a slot under the same `#id` key. Parameter-bound `findAll(query)` / `countFiltered(filter)` / `aggregate(filter, agg)` remain uncached intentionally — their key cardinality (page + size + sort + filter) would thrash any cache without payoff.
+
+[cols="1m,2,2,2",options="header"]
+|===
+| Operation | L3 emission | JPA L2 entity cache | Notes
+
+| `findById(id)`
+| `@Cacheable(cacheNames = "<entity>", key = "#id", sync = true)`
+| read-through
+| `sync = true` prevents stampede on a cold key.
+
+| `existsById(id)`
+| `@Cacheable(cacheNames = "<entity>-exists", key = "#id", sync = true)`
+| read-through
+| Uses a dedicated exists region so the cached `boolean` flag never collides with the cached entity under the shared `#id` key. Opt out via `@CacheOperations(existsById = OFF)`.
+
+| `findAll()` (no-arg, bounded)
+| `@Cacheable(cacheNames = "<entity>-all", key = "T(...SimpleKey).EMPTY", sync = true)`
+| populates as side effect
+| The framework's bounded `ListReadable.findAll()` returns at most `DEFAULT_PAGE_CAP = 20` rows, so the cache cost is bounded. Opt out via `@CacheOperations(findAll = OFF)`.
+
+| `count()` (no-arg)
+| `@Cacheable(cacheNames = "<entity>-count", key = "T(...SimpleKey).EMPTY", sync = true)`
+| populates as side effect
+| Cached only when the count surface is exposed on the generated service. Opt out via `@CacheOperations(count = OFF)`.
+
+| `findAll(query)`, `countFiltered(filter)`, `aggregate(filter, agg)`
+| (not cached)
+| populates as side effect
+| Parameter-bound shapes — the `pageNumber + pageSize + sort + filter` key space is too high-cardinality to cache without thrash. Documented anti-pattern.
+
+| `save(entity)`
+| `@Caching(put = @CachePut(cacheNames = "<entity>", key = "#result.id"), evict = { @CacheEvict(cacheNames = "<entity>-exists", allEntries = true), @CacheEvict(cacheNames = "<entity>-all", allEntries = true), @CacheEvict(cacheNames = "<entity>-count", allEntries = true) })`
+| Hibernate updates region
+| New entry lands in by-id immediately; the exists / list / count regions are wiped because a new row changes the existence flag, the bounded list, and the count.
+
+| `saveVersioned(entity)`
+| Same as `save`, keyed by `#result.body.id`
+| Hibernate updates region
+| The versioned form returns the saved entity paired with its freshness snapshot, so the cache key walks one level deeper into the result's `body`. An entity with `versioned = true` only ever calls this form — it needs its own override to be cached at all.
+
+| `updateById(id, entity)` / `updateByIdVersioned(id, entity, precondition)` / `applyPatchById(id, patch)`
+| `@Caching(put = @CachePut(cacheNames = "<entity>", key = "#id"), evict = { @CacheEvict(cacheNames = "<entity>-exists", allEntries = true), @CacheEvict(cacheNames = "<entity>-all", allEntries = true), @CacheEvict(cacheNames = "<entity>-count", allEntries = true) })`
+| Hibernate updates region
+| Cache reflects the canonical post-update entity; every active auxiliary region is wiped so no stale list / count / existence entry survives the mutation. The key is the inbound `#id`, so the versioned form shares it.
+
+| `deleteById(id)`
+| `@Caching(evict = { @CacheEvict(cacheNames = "<entity>", key = "#id"), @CacheEvict(cacheNames = "<entity>-exists", allEntries = true), @CacheEvict(cacheNames = "<entity>-all", allEntries = true), @CacheEvict(cacheNames = "<entity>-count", allEntries = true) })`
+| Hibernate evicts entry
+| Single-entry by-id eviction plus region-wide eviction on all auxiliary regions — the deleted id's existence flag is wiped alongside the list and count.
+
+| `saveAll` / `updateAll` / `patchAll` / `deleteAllById`
+| `@Caching(evict = { @CacheEvict(cacheNames = "<entity>", allEntries = true), @CacheEvict(cacheNames = "<entity>-exists", allEntries = true), @CacheEvict(cacheNames = "<entity>-all", allEntries = true), @CacheEvict(cacheNames = "<entity>-count", allEntries = true) })`
+| Hibernate updates / evicts region
+| Bulk paths use whole-region eviction — per-id loop is O(N) cache-manager round-trips on Redis, whole-region is O(1).
+
+| `updateAllFiltered` / `patchAllFiltered` / `deleteAllFiltered`
+| same as bulk + explicit `entityManager.getEntityManagerFactory().getCache().evict(EntityClass.class)`
+| **Explicit L2 evict required**
+| `CriteriaUpdate` / `CriteriaDelete` document-bypass Hibernate's automatic L2 invalidation. The framework emits a generated fragment after the JPA call that explicitly clears the L2 region; the L3 `@CacheEvict` chain clears every active region in Spring's `CacheManager`. Without both, the caller sees stale data in either tier.
+|===
+
+NOTE: When `@CacheOperations(findAll = OFF)` (or `existsById = OFF` / `count = OFF`) is set, the corresponding `@Cacheable` emission is suppressed AND that region is dropped from the write-side eviction list — keeps the eviction graph proportional to what is actually cached.
+
+== Parametrised reads are not cached
+
+The framework deliberately does NOT emit `@Cacheable` on the parametrised read shapes — `findAll(FindAllQuery)`, `countFiltered(FilterRequest)`, and `aggregate(FilterRequest, AggregateRequest)`. This is a positive design choice, not an oversight. Three independent reasons drive it:
+
+. **Cardinality explosion.** A cache key for `findAll(query)` would be a composite of `{pageNumber, pageSize, sort, filter, fetchPlan}`. Every distinct combination is a distinct entry. Browsing a 1000-page table once produces 1000 single-use entries before the TTL window closes; the cache hit rate trends to zero, and the per-call cost of SpEL evaluation + key hashing + the inevitable miss is layered on top of the database round-trip that would have happened anyway. The same reasoning applies to `count(filter)` and even more strongly to `aggregate(filter, agg)` (which multiplies filter cardinality by aggregator selection).
+
+. **Eviction-graph blowup.** A single `save()` must invalidate every cached page, count, and aggregate that *might* contain the new row. Without re-running the predicate on the write side, the only sound option is `@CacheEvict(allEntries = true)` on the entire region for every write — which defeats caching for any workload with a non-trivial write rate. Versioned region keys (`<entity>-list:v\{counter}`) shift the cost onto a per-read counter lookup and still grow without bound between TTL expiries.
+
+. **Hibernate already caches the expensive part one layer down.** The query plan cache (`hibernate.query.plan_cache_max_size`, default `2048`) caches SQL strings and parameter shapes — the part of parametrised query execution that is actually expensive. The database's own buffer pool caches the rows. A framework-level result cache on top duplicates the database cache and adds an invalidation problem neither layer has.
+
+=== Opting in per endpoint
+
+If a specific endpoint genuinely benefits from result caching — for example, a `findAll` against a small reference-data table that almost never changes — add Spring's `@Cacheable` directly to a custom service method you control. You keep full control over the key shape, the region name, the TTL, and the eviction discipline, and you only pay the cost on the one path where it is provably positive.
+
+[source,java]
+----
+@Service
+public class CountryServiceCustom {
+
+    private final CountryService delegate;
+
+    public CountryServiceCustom(final CountryService delegate) {
+
+        this.delegate = delegate;
+    }
+
+    @Cacheable(cacheNames = "country-list-all", sync = true)
+    public List<Country> findAllCountries() {
+
+        return delegate.findAll(FindAllQuery.unbounded()).content();
+    }
+
+    @CacheEvict(cacheNames = "country-list-all", allEntries = true)
+    public void invalidateAll() {
+
+        // Called from your write paths after the upstream save / delete.
+    }
+}
+----
+
+The framework's `@Cached` weave on the by-id surface stays in effect — your custom `@Cacheable` is additive, and only runs when the application calls `findAllCountries()` directly. Define the region's TTL / size via the existing `ultima-nexus.cache.<region>.ttl` properties, or via Spring's own cache configuration for that region.
+
+== Backend selection
+
+Spring Boot's cache cascade picks the first provider it finds on the classpath in the order: Generic → JCache → Hazelcast → Infinispan → Couchbase → Redis → Caffeine → Cache2k → Simple. With a single cache starter (Caffeine, Redis, or Hybrid) the classpath constrains the cascade to one provider; mixing more than one provider on the classpath without an explicit `ultima-nexus.cache.type=...` (or `spring.cache.type=...`) override surfaces the cascade-order surprise.
+
+For most deployments, one starter is enough:
+
+* **Caffeine** — single-node, in-process, microsecond reads. The framework's recommended default for dev / test / single-node prod. No external dependency, no network round-trips, sane production defaults (TTL + size + LRU eviction + stats).
+* **Redis** — multi-node, distributed, network round-trip per read. The right choice when every node must see writes immediately and the per-read latency budget allows ~1–10 ms.
+* **Hybrid** — composes both. Reads hit Caffeine first (microseconds); on miss, fall through to Redis (milliseconds). Writes invalidate the local Caffeine, write to Redis, then publish on Redis pub/sub so every other JVM's listener evicts its local Caffeine for that key. Solves the consistency vs latency trade-off without forcing every cache hit to take the network round-trip.
+
+[NOTE]
+====
+The simple `ConcurrentMapCacheManager` Spring Boot falls back to when no real cache library is on the classpath is in-memory like Caffeine but has **no TTL**, **no size cap**, and **no eviction policy**. It is fine for tests but a memory leak in production. The framework's Caffeine starter is the recommended in-memory default for exactly this reason.
+====
+
+== HTTP `Cache-Control` on read endpoints
+
+When the entity carries `@Cached`, the generated read endpoints (the by-id `findById`, the bounded no-arg `findAll()`, the no-arg `count()`) also emit an HTTP `Cache-Control` header so upstream caches (CDNs, reverse proxies, browsers) can serve subsequent requests without reaching the origin. The behaviour is controlled by the `httpCacheControl` attribute on `@Cached`, defaulting to `HttpCachePolicy.AUTO`:
+
+[cols="1m,2,3",options="header"]
+|===
+| Policy | Header emitted | When to use
+
+| AUTO (default)
+| `public, max-age=<ttl>` when none of `@Secured`, `@OwnedBy` and `@TenantScoped` is present; `private, max-age=<ttl>` when one is
+| Sensible default. The security posture of the entity drives the scope automatically — un-secured reads are CDN-cacheable, secured reads and the reads of rows that belong to a caller or a tenant are browser-only. `PUBLIC` on an `@OwnedBy` or a `@TenantScoped` entity is a compile-time error: the rows differ by caller or by tenant, and a shared cache would serve one caller's or tenant's rows to the next.
+
+| PUBLIC
+| `public, max-age=<ttl>`
+| Force CDN/proxy caching even on a secured entity. Use when the per-principal authorization is at the URL layer but the response body is identical for every caller.
+
+| PRIVATE
+| `private, max-age=<ttl>`
+| Force browser-only caching. Use when the response varies by principal/tenant/locale the URL does not uniquely identify.
+
+| NO_STORE
+| `no-store`
+| Suppress upstream HTTP caching entirely while keeping the application's L3 cache. Use when even one stale reply at an intermediate hop is unacceptable (financial balances, regulatory disclosures).
+|===
+
+The `max-age` directive carries the resolved `Cached.ttl()` in seconds, parsed at codegen time from the Spring `Duration` format (`10m`, `30s`, `1h`, `PT2H30M`, bare digits = seconds). When `Cached.ttl()` is empty the codegen bakes in the framework default of 600 seconds (10 minutes), matching `ultima-nexus.cache.default-ttl`. Note that the HTTP `max-age` is fixed at codegen time — changing the runtime `ultima-nexus.cache.default-ttl` does NOT change the HTTP header; set `Cached.ttl()` explicitly when the HTTP horizon must differ from the framework default.
+
+Every positively-cacheable read response also carries `Vary: Accept`. The cached representation is content-negotiated on the request's `Accept` header (plain `application/json` vs a vendor media type vs a HAL hypermedia body), so RFC 9110 §12.5.5 requires shared caches to key on `Accept` — without it a client asking for `application/json` could be served a cached `application/vnd.api+json` body. The header is emitted automatically alongside `max-age`; no configuration is required.
+
+Write endpoints (`save`, `updateById`, `applyPatchById`, `deleteById`, every bulk + filtered write) continue to emit `Cache-Control: no-store` unconditionally — RFC 9111 §5.2 forbids caching state-mutating responses regardless of any read-side policy. The cooperation with the conditional-request infrastructure (`ETag` / `If-None-Match`) is automatic on versioned/auditable entities: the controller emits both the freshness validator AND the positive `max-age`, so caches both expire by TTL AND can revalidate via `If-None-Match`/`If-Modified-Since` without a body re-download.
+
+[source,java]
+----
+// AUTO + framework default TTL → "Cache-Control: max-age=600, public"
+@GenerateStack
+@Cached
+public record Tag(@Nullable UUID id, String label) {}
+
+// Explicit policy + custom TTL → "Cache-Control: max-age=1800, public"
+@GenerateStack
+@Cached(ttl = "30m", httpCacheControl = HttpCachePolicy.PUBLIC)
+public record Tag(@Nullable UUID id, String label) {}
+
+// L3 caches but HTTP-layer suppressed → "Cache-Control: no-store"
+@GenerateStack
+@Cached(httpCacheControl = HttpCachePolicy.NO_STORE)
+public record Balance(@Nullable UUID id, BigDecimal amount) {}
+----
+
+== Transactional consistency
+
+Spring Cache's `@CachePut` and `@CacheEvict` interceptors fire immediately when the intercepted method returns — *before* the surrounding `@Transactional` boundary commits. Without further wiring, a transaction that populates the cache via `@CachePut` and then rolls back leaves the cache holding an entity the database does not, surfacing as a stale read on the next `findById` until the entry's TTL expires.
+
+The framework wires `TransactionAwareCacheManagerProxy` around every `CacheManager` bean by default — Caffeine, Redis, and the hybrid `TwoTierCacheManager`. The proxy registers a `TransactionSynchronization` that defers cache writes / evictions to the post-commit phase, so a rollback leaves the cache untouched. When no transaction is active (a non-`@Transactional` method, a background thread) the proxy is a no-op and mutations apply immediately.
+
+The wrap is idempotent — a `CacheManager` the application supplied already wrapped is detected via `instanceof TransactionAwareCacheManagerProxy` and returned unchanged. Set `ultima-nexus.cache.transaction-aware=false` to disable the wrap when you have proven it is unnecessary (every cache operation runs outside `@Transactional`) or when you want to manage transactional consistency yourself.
+
+[#reactive]
+== `@Cached` on the reactive stack: the HTTP header only
+
+Spring's cache abstraction stores whatever the intercepted method returns. A reactive service returns a publisher — an unsubscribed recipe for a value, not the value itself — so caching one stores the recipe and replays it: every "hit" re-runs the query it was supposed to avoid, and a publisher that can only be subscribed once yields an error on the second hit instead. The service tier (L3) and the Hibernate tier (L2) therefore do not exist on an entity whose stack is reactive (`@ExposeReactiveRest` + `@PersistR2dbc`).
+
+The HTTP `Cache-Control` half is a response header, not a stored value, and it is supported there with the same semantics as on the blocking stack. Declare the service tier off and keep the policy:
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveRest
+@PersistR2dbc
+@Cached(service = CacheTier.OFF, ttl = "5m", httpCacheControl = HttpCachePolicy.AUTO)
+public record Folio(@Nullable UUID id, String title) {}
+----
+
+`@Cached` with the service tier left on (the default) is still a compile-time error on a reactive entity, and its message names `service = CacheTier.OFF`; the annotation is never accepted and silently half-applied. The JPA tier does not exist on R2DBC and its default is not an error.
+
+What the reactive controller emits, and where it differs from the blocking one:
+
+* The single-row read (`GET /\{id}`), the page (`GET /`) and the filtered `GET /count` answer `Cache-Control: max-age=<ttl>, public|private` with `Vary: Accept`, or `no-store`, exactly as the table above resolves. The streaming (`text/event-stream`) read carries no policy.
+* **The scope is private whenever the reply depends on the caller.** `AUTO` resolves to `private` for an entity that is `@Secured` *or* `@OwnedBy` (on both stacks: an owned entity that was not also `@Secured` used to resolve to `public`, which let a shared cache hand one caller's rows to the next). An explicit `httpCacheControl = PUBLIC` on an `@OwnedBy` entity is a compile-time error on both stacks, because the rows of an owned entity differ by caller by definition.
+* The validators travel with the directive. A versioned entity answers its `ETag`, an auditable one its `Last-Modified`, and WebFlux evaluates the conditional headers of the `GET` itself: `If-None-Match` decides alone when `If-Modified-Since` is also sent (RFC 9110 sections 13.1.3 and 13.2.2), and a `304 Not Modified` still carries the `Cache-Control` and the validators. See xref:etags.adoc[Conditional requests].
+* Every write reply (`POST`, `PUT`, `PATCH`, `DELETE`, restore) carries `Cache-Control: no-store`, as on the blocking stack.
+* The max-age is fixed at build time from `ttl`, like on the blocking stack. The reactive stack does not read `ultima-nexus.cache.default-ttl` because it has no cache to size.
+
+`example-spring-reactive` shows it on `Folio` (versioned, audited, unsecured so `public`); `FolioHttpCacheFT` proves the header on the row and on the page, the `304` that keeps the policy, the `If-None-Match` precedence over `If-Modified-Since` and the `no-store` on every write, and the generated `FolioFT` runs the same `Cache-Control` suite the blocking examples run.
+
+== `@Cached` on an `@OwnedBy` or `@TenantScoped` entity
+
+The rows of an `@OwnedBy` entity are narrowed to the caller by its persistence adapter (JPA, Spring Data JDBC and jOOQ alike), and the rows of a `@TenantScoped` entity are confined to the current tenant by the persistence layer (Hibernate's `@TenantId` filter, the tenant's schema, or the tenant column the JDBC and jOOQ adapters add to every statement), both below the generated service. A service-tier entry keyed by the id alone cannot tell callers or tenants apart: a row loaded for one would be served from the cache to every other caller asking for the same id, without the scope being asked again. A key that also carried the caller or the tenant would not be enough either: what decides whether a caller may read a row also depends on facts that change elsewhere (a read grant revoked, a row withdrawn from publication, an owner erased or transferred, a tenant switched inside an open transaction), and none of those evicts a per-caller or per-tenant entry. So the generated service never lets the cache decide who may read a row.
+
+What is generated and guaranteed:
+
+* **The by-id read decides access live, then serves the payload from the cache.** The generated `findById` first asks the persistence layer, through the entity's existence check, whether the caller may read the row. That check applies the owner scope and the tenant confinement and never reads the cache, so a revoked grant, a transferred or withdrawn row, an erased owner or another tenant's id answers `404` on the very next read, exactly as without `@Cached`. Only then is the row's payload read from the cache and, on a miss, loaded through the entity's own by-id read and stored. The payload is the same for every caller who may read the row, so one entry per row serves them all. This follows OWASP API1:2023 (Broken Object Level Authorization: the object-level check runs on every access) and the OWASP Web Cache Security Cheat Sheet ("Do not let a cache hit bypass object-level or tenant-level authorization").
+* **The list, the count, the existence check and the aggregate of such an entity are never cached by the service**: what they answer differs by caller or tenant, and no key follows every change of what decides it. They go to the persistence layer on every call.
+* **Writes keep the payload current.** A create or an update puts the stored row under its id, and a delete, a restore, a bulk write and a filtered write evict the entries they change, exactly as for any other cached entity; the guarded read adds no eviction rule of its own because it never trusts an entry to decide access, only to avoid reloading the row.
+* **The entity needs the existence check.** The guarded read exists when the entity serves the by-id read and also its existence check, an update, a patch or a delete (any of which brings the persistence port that decides access); an entity serving the by-id read alone is read live, uncached by the service, and `@Cached` then keeps the JPA L2 tier and the `Cache-Control` header. The generated service takes the application's `CacheManager`; an application without a cache for the entity's region reads live.
+* **The `Cache-Control` header on the read replies is always `private`** (`AUTO` resolves to it): a shared cache keys a reply by its URL, which carries neither the caller nor the tenant, and keeps serving it until it expires, whatever the row's owner, grants or tenant become in the meantime. `httpCacheControl = PUBLIC` is therefore a compile-time error on both kinds of entity: no shared-cache setting can be made safe. A tenant-scoped entity's replies also vary on the tenant header: the tenant filter names each request header the tenant resolver reads (`X-Tenant-Id` by default) in a `Vary` header, whether the request carried it or not, so a browser cache never answers a request for one tenant with a reply it kept for another.
+* **Reactive entities have no service tier at all** (see xref:reactive.adoc[Reactive]): their `@Cached` is the `Cache-Control` header, `private` for these rows.
+
+[source,java]
+----
+// Owned rows: every read asks the owner scope first; only the payload comes from the cache.
+// The replies carry "Cache-Control: max-age=600, private".
+@GenerateStack
+@Secured(readRoles = "USER", writeRoles = "USER")
+@OwnedBy(value = "owner", publishedProperty = "published")
+@Cached
+public record Bookmark(@Nullable UUID id, String title, @Nullable String owner, @Nullable Boolean published) {}
+
+// Tenant rows: the same, and the replies also carry "Vary: X-Tenant-Id".
+@GenerateStack
+@TenantScoped
+@Cached
+public class Ticket implements Identifiable<UUID> { ... }
+----
+
+`example-spring-owned-by` shows it on `Bookmark` (Spring Data JDBC); its `shouldKeepWarmReadsToTheirOwnerAndOutOfSharedCaches` case reads the bookmark twice as its owner, so the payload is cached, and then asks for the same id as another subject and gets `404`. `example-spring-tenancy` shows it on `Ticket`; `TicketTenantFT` does the same across two tenants and asserts the `private` policy and the `Vary` header on every read. Hibernate keys its second-level cache entries by tenant (Hibernate ORM user guide, Multitenancy), so the JPA L2 tier stays.
+
+== Multi-tenancy
+
+`TenantAwareCacheKeyGenerator` scopes the keys built through the framework's `CacheKeyGenerator`, which is what code using the `EntityCache` port directly (a warm-up task, a hand-written cache-aside lookup) relies on. It never reaches the caches the generated services declare for `@Cached`: those are keyed by Spring's own key expressions, and a `@TenantScoped` entity's service never reads the cache before the persistence layer has confined the row to the tenant (see **`@Cached` on an `@OwnedBy` or `@TenantScoped` entity** above).
+
+When the application opts in via `ultima-nexus.cache.tenant.enabled=true` AND a `TenantContextAccessor` bean is on the context, the framework's default `CacheKeyGenerator` is wrapped in `TenantAwareCacheKeyGenerator` so every key it builds gets a `tenant:<id>:` prefix resolved from the accessor on the current thread, and entries cached through `EntityCache` under one tenant are never read under another.
+
+The tenancy runtime (`ultima-nexus.tenancy.enabled=true`) publishes that accessor, backed by the request's tenant. Without it, supply your own bean:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.application.contract.cache.TenantContextAccessor;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.stereotype.Component;
+import org.springframework.web.context.annotation.RequestScope;
+
+import java.util.Optional;
+
+@Component
+@RequestScope
+class HeaderTenantContextAccessor implements TenantContextAccessor {
+
+    private final HttpServletRequest request;
+
+    HeaderTenantContextAccessor(HttpServletRequest request) {
+
+        this.request = request;
+    }
+
+    @Override
+    public Optional<Object> currentTenant() {
+
+        return Optional.ofNullable(request.getHeader("X-Tenant-Id"));
+    }
+}
+----
+
+When the accessor returns an empty Optional (a background scheduled job, a test without context) the key falls through to the un-prefixed default — single-tenant operations continue to work unchanged inside an otherwise multi-tenant application.
+
+The decorator is gated on **three** signals — the framework cache layer enabled (`ultima-nexus.cache.enabled=true`, default), the tenant-aware path enabled (`ultima-nexus.cache.tenant.enabled=true`, default `false`), and a `TenantContextAccessor` bean on the context. When any is absent, the framework's no-tenant `EntityCacheKeyGenerator` remains in place and the cache behaves exactly as a single-tenant deployment.
+
+== Hybrid (L4) opt-in
+
+[source,kotlin,subs="attributes+"]
+----
+// build.gradle.kts — pull in the hybrid starter
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-cache-hybrid:{release-version}")
+----
+
+[source,properties]
+----
+# application.properties — opt in + configure the Redis backend
+ultima-nexus.cache.hybrid.enabled = true
+spring.data.redis.host           = redis.internal
+spring.data.redis.port           = 6379
+----
+
+That is the whole opt-in. The hybrid wires its own Caffeine near-cache + Redis far-cache + Redis pub/sub listener + `TwoTierCacheManager` as the `@Primary CacheManager`, leaving any other `CacheManager` beans untouched.
+
+Cross-node invalidation semantics are **at-most-once**: a JVM partitioned from Redis at the moment of a write will keep serving stale near-cache values until the entry's TTL expires or the partition heals. Applications that cannot tolerate this should drop the near tier and run single-tier Redis only.
+
+== Observability
+
+Micrometer's `CacheMetricsRegistrar` is auto-wired by Spring Boot's `CacheMetricsAutoConfiguration` (in `spring-boot-cache`) when a `MeterRegistry` is on the classpath. Every `CacheManager` bean — Caffeine, Redis, hybrid — gets bound automatically without framework configuration; `cache.gets`, `cache.puts`, `cache.evictions`, and `cache.size` metrics appear in the registry per region. Caffeine additionally publishes hit-ratio and load-time gauges. The framework's existing observation infrastructure carries cache events through the single `LoggingObservationHandler` from the structured-logging wave, so cache hits / misses also appear as `framework.entry` / `framework.exit` records on the canonical per-class logger.
+
+=== Hybrid per-tier metrics
+
+Spring Boot's standard cache binder sees only the composite `TwoTierCacheManager` façade and cannot distinguish a near-cache hit (microsecond local lookup) from a far-cache hit (millisecond Redis round-trip). When the hybrid backend is opted in (`ultima-nexus.cache.hybrid.enabled=true`) AND a `MeterRegistry` bean is on the context, the framework additionally publishes four per-tier counters that split the picture:
+
+[cols="2m,3,2",options="header"]
+|===
+| Meter | Description | Tags
+
+| ultima_nexus_cache_hybrid_hits
+| Cache hit served from the named tier (near = local Caffeine, far = Redis).
+| `tier={near\|far}`, `region=<name>`
+
+| ultima_nexus_cache_hybrid_misses
+| Lookup missed in the named tier (near miss falls through to far; far miss surfaces to the caller).
+| `tier={near\|far}`, `region=<name>`
+
+| ultima_nexus_cache_hybrid_invalidations_published
+| This JVM wrote to `region` and notified every peer to drop its local near copy.
+| `region=<name>`
+
+| ultima_nexus_cache_hybrid_invalidations_received
+| A peer JVM wrote to `region` and this JVM dropped its local near copy in response. Self-published messages are filtered out.
+| `region=<name>`
+|===
+
+Per-tier visibility lets operators tune Caffeine size / TTL against the right signal — a low near-hit rate means the near tier is undersized for the working set; a low far-hit rate with a high near-miss rate means Redis itself is missing too often (TTL too short, or write churn evicting). The counters back off to zero-overhead no-ops when `MeterRegistry` is absent, so applications that do not run Micrometer pay nothing.
+
+The single-tier Caffeine and Redis backends rely on Spring Boot's standard binder — no framework-specific meter ships for them because the upstream binder already exposes per-region hit / miss / eviction without ambiguity.
+
+xref:observability.adoc[] covers the full observation surface.
+
+=== CacheStatistics actuator endpoint
+
+When Spring Boot Actuator is on the classpath, the framework registers a dedicated `/actuator/cachestats` endpoint that exposes a single point-in-time snapshot of every backend the cache layer knows about — useful for ops dashboards that want one HTTP call rather than scraping Micrometer.
+
+The body shape is:
+
+[source,json]
+----
+{
+  "backends": {
+    "caffeine": {
+      "company":     { "hits": 42, "misses": 7, "evictions": 0, "size": 5,  "hitRatio": 0.857 },
+      "company-all": { "hits": 12, "misses": 1, "evictions": 0, "size": 1,  "hitRatio": 0.923 }
+    }
+  }
+}
+----
+
+Per-backend sections appear once each — when the hybrid backend is opted in, the response carries three sections (`caffeine`, `redis`, `hybrid`) so an operator can see per-tier counters alongside the combined view in the same call. The `hybrid` section sums hits / misses / evictions across both tiers; `size` reports the near tier when known, and `-1` (unknown) when the underlying provider cannot cheaply expose it (Redis size requires a full `SCAN`, so it is deliberately not computed).
+
+`GET /actuator/cachestats/{backend}` narrows the response to a single backend's regions:
+
+[source,json]
+----
+GET /actuator/cachestats/caffeine
+
+{
+  "company":     { "hits": 42, "misses": 7, "evictions": 0, "size": 5, "hitRatio": 0.857 },
+  "company-all": { "hits": 12, "misses": 1, "evictions": 0, "size": 1, "hitRatio": 0.923 }
+}
+----
+
+Expose the endpoint via Spring Boot's standard `management.endpoints.web.exposure.include` property — for example `include=health,cachestats`. The endpoint is read-only; cache invalidation is a separate concern that belongs to the application's own admin endpoints.
+
+The endpoint is registered through the SPI `CacheStatisticsProvider` in `application-contract-cache`. Each backend module (`spring-cache-caffeine`, `spring-cache-redis`, `spring-cache-hybrid`) ships its own provider implementation; non-Spring runtimes (a future jOOQ / Micronaut stack) can implement the same SPI and surface their backends through the same actuator response without dragging Spring types onto the application classpath.
+
+== Cross-cutting interactions
+
+[cols="1m,3",options="header"]
+|===
+| Combines with | Behaviour
+
+| `@Persistence(immutable = true)`
+| Auto-pairs with `READ_ONLY` L2 concurrency strategy AND skips emission of every `@CacheEvict` on the generated service. Best ROI in the whole feature — immutable entities can't change, so cache invalidation is dead code.
+
+| `@BusinessKey(cached = true)`
+| Hibernate emits `@NaturalIdCache(region = "<prefix>##NaturalId")` in addition to the entity-region `@Cache`. Lookups by natural key hit the natural-id region first.
+
+| `@Secured(writeRoles = ...)` (HTTP-layer)
+| Safe. URL-layer authorisation runs before the controller method, so the `@Cacheable` interceptor never sees an unauthorised principal. Cache contents are role-agnostic (every authorised role sees the same response).
+
+| `@Secured(fieldAccess = true)` + `@RestrictedField`
+| Safe. Field-restriction check fires at serialisation, not at cache resolution. The cache stores the canonical entity object; masking happens at write-out per-request per-principal.
+
+| `@Secured(authorize = "isCurrentUser(#id)")` (per-method `@PreAuth` SpEL referencing principal)
+| **Compile error**. The `CachePrincipalLeakValidator` in `processor-java-spring-stack` rejects any `@PreAuth` SpEL that references `authentication`, `principal`, `#root.authentication`, or `@security` when `@Cached` is also on the entity — the cache is principal-agnostic and a value loaded for one principal would be served unchecked to every other principal. Drop `@Cached`, switch to role-only `readRoles` / `writeRoles`, or declare `@Cached(service = CacheTier.OFF)` so no value is cached in front of the check (a per-tenant key would not help: two principals of one tenant still differ).
+
+| `@OwnedBy`
+| The by-id read asks the owner scope on every call and serves only the row's payload from the service tier (L3); the list, the count and the existence check are never cached, the `Cache-Control` header is `private`, and `httpCacheControl = PUBLIC` is a compile-time error. See **`@Cached` on an `@OwnedBy` or `@TenantScoped` entity** above.
+
+| `@TenantScoped`
+| The by-id read goes through the tenant confinement on every call and serves only the row's payload from the service tier (L3); the list, the count and the existence check are never cached, the JPA L2 tier is keyed by tenant by Hibernate, the `Cache-Control` header is `private` and varies on the tenant header, and `httpCacheControl = PUBLIC` is a compile-time error. See **`@Cached` on an `@OwnedBy` or `@TenantScoped` entity** above.
+
+| `@Observed` + `@Logged`
+| No interaction — cache hits / misses are observation events, already subscribed by the single `LoggingObservationHandler`. Cache observations appear as `framework.entry` / `framework.exit` records automatically.
+
+| `@Transactional` (Spring)
+| The framework wraps every `CacheManager` in `TransactionAwareCacheManagerProxy` by default — see "Transactional consistency" above. `@CachePut` / `@CacheEvict` writes are deferred to post-commit, so a rollback leaves the cache untouched. No user action needed.
+|===
+
+== Native image (GraalVM)
+
+Status of each shipped backend under GraalVM native-image as of 2026:
+
+* **Caffeine** — works out of the box; Caffeine ships its own `reachability-metadata.json`.
+* **Lettuce + Spring Data Redis** — works with the Spring AOT plugin. The framework's `RedisCacheRuntimeHintsRegistrar` (registered via `META-INF/spring/aot.factories`) adds reflection hints for `RedisCacheManager`, `RedisCacheConfiguration`, `RedisCache`, `JdkSerializationRedisSerializer`, plus the framework's own `RedisCacheCustomizer` / `RedisRegionSpec` so the AOT-generated bean wiring can reach them at runtime.
+* **Hybrid** — composes Caffeine + Lettuce; inherits both's native-image status. The framework's `HybridCacheRuntimeHintsRegistrar` covers `TwoTierCacheManager`, `HybridCache`, `InvalidationMessage`, the pub/sub `NearCacheInvalidationPublisher` / `Listener`, and Spring Data Redis' `RedisMessageListenerContainer`. `InvalidationMessage` is wire-format-encoded as a string (`<origin>\|<region>\|<key\|*>`) rather than Java-serialised, so no serialisation hints are required.
+* **Simple `ConcurrentMapCacheManager`** — works (no reflection, no metadata required).
+
+JCache (`hibernate-jcache`) + Caffeine-JCache provider for the Hibernate L2 tier also work under native image when the entity JPA classes are reachable through Spring AOT's JPA metadata processing.
+
+The `/actuator/cachestats` endpoint works under native image — Spring Boot's actuator AOT processing handles `@Endpoint` / `@ReadOperation` reflection registration automatically. No additional hints required.
+
+== Anti-patterns the framework prevents
+
+[cols="1,3",options="header"]
+|===
+| Anti-pattern | Framework's response
+
+| Cache + per-principal authorisation
+| Compile error. `CachePrincipalLeakValidator` rejects `@Cached` composed with any `@PreAuth` SpEL slot referencing `authentication`, `principal`, `#root.authentication`, or `@security`. Drop `@Cached`, switch to role-only `readRoles` / `writeRoles`, or declare `@Cached(service = CacheTier.OFF)` so no value is cached in front of the check (a per-tenant key would not help: two principals of one tenant still differ).
+
+| Cache above the owner scope
+| The service tier of an `@OwnedBy` entity caches the payload only: every by-id read first asks the persistence layer, which applies the owner scope, whether the caller may read the row, and serves the cached payload only on a yes, so one caller's row is never served to another. What no cache can make safe is `@Cached(httpCacheControl = PUBLIC)`, a shared cache keys a reply by its URL alone: it is a compile error, `CachePrincipalLeakValidator` rejects it, and the default (`AUTO`) resolves to `private`.
+
+| Stale cache after filtered write
+| Generated fragment after every `*Filtered` op explicitly calls `entityManager.getEntityManagerFactory().getCache().evict(EntityClass.class)` because `CriteriaUpdate` / `CriteriaDelete` document-bypass Hibernate's L2 invalidation. Documented per-row in the eviction matrix.
+
+| Cache holds rolled-back data
+| `@CachePut` / `@CacheEvict` fire before the surrounding `@Transactional` commits. The framework wraps every `CacheManager` in `TransactionAwareCacheManagerProxy` by default (`ultima-nexus.cache.transaction-aware=true`) so mutations are deferred to post-commit; a rollback leaves the cache untouched. The user does not need to do anything.
+
+| Cross-tenant cache leak
+| The service tier of a `@TenantScoped` entity caches the payload only: every by-id read first asks the persistence layer, which confines the rows to the current tenant, whether the row is visible, and serves the cached payload only on a yes, so tenant Y never reads the row tenant X loaded. `@Cached(httpCacheControl = PUBLIC)` on a `@TenantScoped` entity is a compile error (`CachePrincipalLeakValidator`), since a shared cache keys a reply by its URL alone; the default (`AUTO`) resolves to `private`. Code that caches through the `EntityCache` port gets tenant-prefixed keys from `TenantAwareCacheKeyGenerator` (see **Multi-tenancy**).
+
+| Caching paginated `Page<T>`
+| `Pageable`-bound `findAll` is never emitted with `@Cacheable`. The cache key would have to encode `pageNumber + pageSize + sort + filter` which produces high-cardinality keys that thrash the cache.
+
+| Caching request-header-dependent responses
+| The framework caches entities, not response representations. The serializer (Jackson / DSL-JSON) sees the entity per-request and rebuilds the response each time, so `Accept-Language`-aware serialization sees an uncached fresh entity.
+
+| Region-wide eviction when per-entry would do
+| Every `@CacheEvict(allEntries = true)` is a deliberate trade-off documented in the eviction matrix. The framework accepts the hit-ratio cost on `findAll` to keep `save()` O(1) — alternative per-entry invalidation requires intercepting the result list and evicting each.
+
+| `NONSTRICT_READ_WRITE` on a write-heavy entity
+| Hibernate evicts the L2 entry on commit, not transactionally — concurrent readers can see the pre-update value for a window. Acceptable for read-mostly entities; surprising for write-heavy ones. Documented; no compile-time block.
+
+| Unbounded simple `ConcurrentMapCacheManager` in production
+| Spring Boot's last-resort fallback has no TTL and no size cap. Documented; the framework's Caffeine starter is the recommended in-memory default to avoid it.
+|===
+
+== Hard-won knowledge
+
+These are the carry-forward landmines real-world Spring + Hibernate cache deployments hit; documenting them here is the cheapest insurance.
+
+. **Query cache + entity cache MUST both be enabled together** — query cache stores `{query_signature → list_of_entity_ids}`, and dereferencing the IDs hits the entity cache. Without entity cache, every query-cache hit is N DB round-trips. The framework does not emit query-cache hints in v1; if you add them by hand, enable the entity cache too.
+
+. **Hibernate's L2 region naming convention** is `<entity>.<collection-field>` for collections and `<entity>##NaturalId` for natural IDs. The framework's codegen follows these conventions exactly — overriding `regionPrefix` shifts both the entity region and the collection / natural-id regions consistently.
+
+. **Bulk per-id `@CacheEvict` inside a loop is O(N) cache-manager round-trips on Redis**. Whole-region eviction is O(1). The framework chose whole-region eviction for bulk and filtered-write paths — documented trade-off.
+
+. **Redis pub/sub for hybrid invalidation has at-most-once semantics**. A JVM partitioned from Redis at the moment of an invalidation keeps serving stale Caffeine values until the next near-TTL expires. The hybrid module documents this explicitly; if at-most-once is unacceptable, drop the near tier.
+
+. **Lettuce-only Redis driver**. Spring's 2026 recommendation, the only reactive-API-supporting driver. The framework does not test or ship a Jedis variant.
+
+. **Spring Boot 4 renamed `RedisAutoConfiguration` to `DataRedisAutoConfiguration`** (in `org.springframework.boot.data.redis.autoconfigure`). Anything importing the Spring auto-config class directly must use the new name.
+
+. **`spring-boot-cache` is a separate Maven module in Spring Boot 4** (previously a subpackage of `spring-boot-autoconfigure`). `CacheManagerCustomizer` lives at `org.springframework.boot.cache.autoconfigure.CacheManagerCustomizer`; `RedisCacheManagerBuilderCustomizer` lives at the same package.
+
+== Cross-references
+
+* xref:annotations.adoc[`@Cached` reference] — the annotation's component-level documentation.
+* xref:bulk-operations.adoc[Bulk operations] — the bulk and filtered-write paths whose eviction semantics this page documents.
+* xref:observability.adoc[Observability] — cache observations propagate through the same observation surface.
+* xref:logging.adoc[Structured logging] — cache observations surface as `framework.entry` / `framework.exit` records automatically.
+* xref:security.adoc[Security] — the `@Cached` + `@Secured` composition matrix.
+* xref:openapi.adoc[OpenAPI 3.1 Spec] — `@Cached`-derived `Cache-Control: max-age=<ttl>, <scope>` surfaces as the `Cache-Control` response header on the read-endpoint spec entries.

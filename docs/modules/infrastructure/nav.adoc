@@ -1,0 +1,12 @@
+.Infrastructure Layer
+* xref:index.adoc[Overview]
+* xref:spring-data.adoc[Spring Data]
+* xref:spring-services.adoc[Spring Services]
+* xref:spring-web-mvc.adoc[Spring Web MVC]
+* xref:error-responses.adoc[Error Responses (RFC 9457)]
+* xref:dsljson.adoc[DSL-JSON]
+* xref:jackson.adoc[Jackson]
+* xref:pgvector.adoc[Vector Search (pgvector)]
+* xref:semantic-search.adoc[Semantic Search Endpoint]
+* xref:ai-enrichment.adoc[Background AI Enrichment]
+* xref:embedding-indexer.adoc[Embedding Indexer]

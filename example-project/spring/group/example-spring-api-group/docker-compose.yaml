@@ -1,0 +1,10 @@
+services:
+  database:
+    image: 'postgres:alpine'
+    container_name: example-spring-api-group-postgres
+    ports:
+      - '5432'
+    environment:
+      - 'POSTGRES_USER=sa'
+      - 'POSTGRES_DB=database'
+      - 'POSTGRES_PASSWORD=password'

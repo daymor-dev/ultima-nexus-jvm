@@ -1,8 +1,0 @@
-= Sakura Boot — hypermedia — test
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot — hypermedia test module — main page documentation
-
-[discrete]
-=== Testing the hypermedia features
-
-The documentation will be updated soon.

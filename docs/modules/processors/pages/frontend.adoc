@@ -1,0 +1,691 @@
+= Generated Frontend (`@GenerateFrontend`)
+:description: @GenerateFrontend generates ready-to-run UI views for an entity from the same internal model that emits its stack. One annotation produces a Vaadin list-and-form view pair and an htmx server-rendered controller over a shared, backend-neutral UI model, so an application gets a working CRUD screen with no hand-written UI code.
+:toc:
+:toclevels: 3
+
+`@GenerateFrontend` turns an entity into a ready-to-run set of UI views. The framework already knows the entity's fields, which are editable, and how to reach its data — that is how it emits the CRUD stack. `@GenerateFrontend` reuses that same internal model to emit the views, so an application shows and edits the entity in a browser without hand-writing a controller, a form, or a template, and a change to the entity regenerates the views in lock-step.
+
+The generation is JVM-only end to end: there is no JavaScript framework and no Node-first tooling in your sources. Two rendering backends are produced from one neutral UI model — a full-page Vaadin view pair and a server-rendered htmx controller — so you pick the one that fits without the model or your entity changing.
+
+== When to use it
+
+Use `@GenerateFrontend` when the application should present an entity in a browser: an internal admin screen, a back-office CRUD page, or the starting point of a richer UI you extend by hand. The generated views cover list, create, edit, and delete; anything beyond that you add as ordinary Vaadin or MVC code alongside the generated glue.
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend
+public record Note(@Nullable UUID id, @NotBlank String title, @NotBlank String body) {}
+----
+
+Generating `Note` now emits, alongside the full CRUD stack, a `NoteListView` / `NoteFormView` Vaadin pair, a `NoteHtmxController`, and a shared `NoteFrontendDataAccessor`, all in the `note.frontend` sub-package.
+
+== The two layers
+
+The feature separates *what* a screen shows from *how* it is rendered:
+
+* The *frontend-logic layer* is a neutral, backend-independent UI model — the ordered fields, which are editable, the list columns, and the data-access binding. It is derived once from the entity.
+* The *UI/UX layer* is the rendering backend — Vaadin or htmx — that turns that neutral model into a running screen.
+
+Because the model is neutral, the same fields render identically on both backends, and a new backend renders the same entity without touching the entity or the model.
+
+== What is generated
+
+[cols="1m,3",options="header"]
+|===
+| Class | Role
+
+| \{Entity}FrontendDataAccessor
+| A `@Component` bridging the neutral read-and-delete seam to the generated `\{Entity}Service`. Shared by both backends.
+
+| \{Entity}ListView
+| A Vaadin `@Route` view showing a grid of the entity's fields with create and per-row edit / delete actions.
+
+| \{Entity}FormView
+| A Vaadin `@Route` view rendering a labelled input per editable field and persisting the typed entity on save. It serves both create and edit: reached with no parameter it opens an empty form; reached with a row identifier it loads that entity and updates it on save.
+
+| \{Entity}HtmxController
+| A Spring MVC `@Controller` serving a server-rendered HTML table and form over shared Thymeleaf fragments, with the full create, edit, update, and delete surface.
+|===
+
+The Vaadin views mount at the site root (for example `notes`, with the landing page at `/`) and the htmx controller under a `/ui/` prefix (for example `/ui/notes`), while the JSON REST API mounts under its own prefix (`/api` by default). Because the frontend and the API live on separate URL spaces, a browser and an API client never collide on a path — `/api/notes` is the JSON resource, `/notes` is the Vaadin view, `/ui/notes` is the htmx view. The API prefix is configurable through `ultima-nexus.web.api-prefix`; see xref:ROOT:configuration.adoc#api-prefix[the API path configuration].
+
+== The scalar CRUD surface
+
+Both backends render the same scalar CRUD surface from the one neutral model, so create, edit, update, and delete behave identically whichever backend serves the screen:
+
+* *List* shows a grid (Vaadin) or table (htmx) of every entity, with a `New` control and per-row `Edit` and `Delete` controls.
+* *Create* opens an empty form; on save the typed request is assembled and inserted through the entity's create port.
+* *Edit* opens the same form loaded with the selected row — Vaadin reaches it at the form route with the row identifier as a URL parameter, htmx at `.../form/\{id}` — and on save updates that entity through the entity's update port. Insert and update stay distinct operations, matching the framework's split write ports rather than an upsert.
+* *Delete* removes the row and re-renders the list.
+
+The htmx form submits as a plain server-rendered `POST` that redirects back to the list, so the create and edit flows work whether or not htmx is active on the page.
+
+== Navigation and landing page
+
+A multi-entity app is navigable out of the box — every generated view links to every other, and the root path shows a landing page listing them, with no hand-written menu.
+
+* On Vaadin, each generated list view carries a `@Menu` entry, so it appears automatically in the app's side-navigation drawer. The framework also registers a default landing view at the root path that lists every generated view; because it is registered only when the application declares no root route of its own, a hand-written `@Route("")` landing page transparently replaces it.
+* On htmx, the generated controllers register their views in a shared navigation registry at startup, which the shared layout renders as a top navigation bar on every page. A default index at `/ui` lists the same views as a landing page.
+
+The navigation label is the title-cased list route (for example `blog-posts` becomes `Blog Posts`), derived once in the neutral model so both backends show the same name.
+
+== Fields
+
+The neutral model derives one display column and one form input per scalar property, in declaration order — or in the order `@ListView` and `@DetailView` declare, when the entity shapes its views (see <<Shaping the views>>). The identifier is shown but never editable, and a read-only property (a `@DtoField(readOnly = true)` field) is dropped from the form. On submit, each value is coerced from its string form back into the property's declared type — text, numbers (`Long`, `Integer`, `Double`, `BigDecimal`, `BigInteger`), booleans, `UUID`, and enums (parsed by constant name) — before the typed entity is assembled, so the same form serves every field type. A to-one relationship is a field too, and every renderer's form picks it from a list of the related rows (see <<Choosing a to-one relationship>>). Collection and embeddable properties are surfaced through their own sub-resource endpoints rather than inline inputs.
+
+The generated view renders an entity's *scalar CRUD surface* plus its lifecycle transitions, no-argument business actions, relationship links, and — for a restorable entity — a soft-delete trash-and-restore grid as controls. One capability is intentionally not rendered:
+
+* *Named projections* (`?fields=` / named projection endpoints) are a read-shape optimization — fewer fields over the wire — not a user action; the grid already shows the fields the model declares, so there is no projection control to render.
+
+Related-entity *navigation* beyond link/unlink (browsing a relationship's target list inline) is reached through the target entity's own generated view; a richer relational UI is added by hand alongside the generated views (see <<Customizing>>).
+
+== Shaping the views
+
+By default every displayable field appears in every view, in declaration order. `@ListView` and `@DetailView` state which fields matter instead, and each renderer derives its own view from the same declaration:
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend
+@ListView(columns = {"title", "status"}, sortable = "title")
+@DetailView(fields = {"title", "body", "status"})
+public record BlogPost(@Nullable UUID id, String title, String body, Status status) {}
+----
+
+[cols="1m,3",options="header"]
+|===
+| Member | Effect
+
+| ListView.columns
+| The fields the list shows, in the order given. Empty shows every displayable field.
+
+| ListView.sortable
+| The fields the list can be sorted by. Empty offers no sorting.
+
+| ListView.filterable
+| The fields the list can be filtered by — enum fields and relationships, each offered as a choice of values. Empty offers no filtering. See <<Filtering the list>>.
+
+| ListView.pageSize
+| Rows per page. `0` leaves the renderer's own default in place.
+
+| ListView.layout
+| The shape the list is drawn in — `TABLE` (the default, one row per record) or `CARDS` (one card per record, fields stacked and labelled). Structure only: colour, typography and spacing stay with the theme, so a brand change never rewrites a layout.
+
+| DetailView.fields
+| The fields the detail view shows, in the order given. Empty shows every displayable field.
+|===
+
+Narrowing a view never narrows the form: a field left out of `columns` is still an editable input, because what a list shows and what a record holds are different questions.
+
+Naming a field the entity does not declare is a compile error listing the fields that were available, rather than a silently missing column.
+
+They are separate annotations rather than members of `@GenerateFrontend` because they answer a different question — that one selects renderers and binding, these two shape what the views contain.
+
+== Filtering the list
+
+`@ListView(filterable = ...)` names the fields a person narrows the list by. Each one is a filter offering a choice of values: an enum's constants, or the rows a relationship points at.
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend
+@Queryable(filterable = true)
+@ListView(filterable = {"severity", "team", "tags"})
+public record Ticket(
+    @Nullable UUID id,
+    String title,
+    @Nullable Severity severity,
+    @UiField(optionLabel = "name") @Filter @Relationship(type = RelationshipType.MANY_TO_ONE) @Nullable Team team,
+    @UiField(optionLabel = "name") @Filter(traversable = true)
+    @Relationship(type = RelationshipType.MANY_TO_MANY) Set<Tag> tags) {}
+----
+
+Every renderer draws the same control:
+
+* a *Filters* button counting the chosen values — the one thing left on screen once the choices are closed, so a list narrowed to three rows never reads as a list of three rows;
+* the chosen values as removable chips above the rows, with *Clear all*;
+* the choices themselves — a bottom sheet on Compose, a dialog on Vaadin, a panel on htmx — which state how values combine, add a search box once a filter offers more than eight values, and name how many rows the selection leaves.
+
+A row is shown when it matches *any* of the values chosen in a filter, and *every* filter at once. Each filter travels as an `IN` parameter of the entity's own filter request — `severityIn`, `teamIdIn`, `tagsIdIn` — so the list is narrowed by the server through the same endpoint every other caller uses, never by filtering the page the screen already holds.
+
+A filter is only as real as the parameter behind it, so a declared filter the entity does not serve is a compile error naming the fix:
+
+[cols="1,3",options="header"]
+|===
+| Field | Needs
+
+| An enum
+| `@Filter` on it, or `@Queryable(filterable = true)` on the entity.
+
+| A to-one relationship
+| `@Filter` on it, which exposes the relationship's identifier — the foreign key the row holds — as `<name>IdIn`.
+
+| A to-many relationship
+| `@Filter(traversable = true)` on it. Only `@PersistJpa` filters a collection: the relational stores filter on the columns of the table they read.
+|===
+
+A relationship's values are listed with the related entity's property named by `@UiField(optionLabel)`, and with the row's identifier when none is named. On Compose the choices come from the same `<field>OptionsSource` the form's picker uses.
+
+An *offline* Compose list reads the rows the device holds, so it narrows those rows instead of asking the server — which is why it filters only by values a row carries: an enum, or a to-one relationship. A to-many filter on an offline list is a compile error.
+
+=== On Vaadin and htmx
+
+The web lists read their filters through a generated `<Entity>FrontendFilterAccessor`, the `FrontendFilterAccessor` seam of the UI contract: it sends the selection as the `IN` criteria of the entity's filter request — through the service in process, or as the typed filter record its client sends under `dataAccess = CLIENT` — and lists a relationship's choices through the related entity's own service or client. So the related entity needs `@GenerateStack` (or `@GenerateClient` under the client binding), and a named `optionLabel` must be one of its properties; both are checked at compile time.
+
+The htmx list keeps the selection in the query string — `/ui/bulletins?urgency=FLASH&topics=…` — so every filtered list is a link that can be shared and reloaded, and each chip is a plain link to the same list without its value. Ticking a value re-renders the page through htmx with the panel held open; the search box of a long filter narrows its values on the server as you type, because the default content security policy allows no inline script. The Vaadin list applies every change at once and redraws the chips and the count.
+
+A to-one filter reads the relationship's identifier, which works on every renderer.
+
+`example-spring-frontend-filters` filters bulletins by urgency and by topic on both web renderers; `example-spring-multiplatform` filters tickets by severity and team on Compose.
+
+== Choosing a to-one relationship
+
+An editable to-one relationship is a drop-down over the related rows on every renderer, each row shown by the related entity's property that `@UiField(optionLabel)` names, or by its identifier when none is named:
+
+[source,java]
+----
+@UiField(optionLabel = "title") @Relationship(type = RelationshipType.MANY_TO_ONE) @Nullable Notebook notebook
+----
+
+On Vaadin the field is a searchable combo box with a clear button; on htmx it is a `<select>` whose first choice is empty, so a relationship can be cleared. The form submits the identifier of the chosen row, and an edited record starts on the row it already has — one the viewer can no longer read stays what it was instead of being dropped by saving.
+
+The choices are read when the form is opened, through a generated `<Entity>FrontendPickerAccessor`: the related entity's own service in process, or its typed client under `dataAccess = CLIENT`. That is the same read every other screen makes, so the form offers exactly the rows the viewer may read — a row someone else owns, or one the viewer's role cannot see, is not in the list. The submitted identifier is looked up among those same rows when the form is saved; an identifier the viewer was never offered is refused as invalid input and nothing is written, so a crafted request cannot attach a row the viewer cannot read.
+
+The related entity therefore needs `@GenerateStack` (or `@GenerateClient` under the client binding), and a named `optionLabel` must be one of its properties; both are checked at compile time, and the message names the fix. Under the client binding the related type is sent with its identifier alone, so it must offer a static `builder()` with `id(...)` and `build()`, as a Lombok `@Builder` does. A related type that offers neither a Lombok `@Builder` nor a public static `builder()` is a compile error naming the fix.
+
+A relationship the row cannot be stored without (not `@Nullable`) is chosen the same way and the form marks it required: the htmx drop-down carries `required`, so the browser asks for a choice before it submits, and the Vaadin combo box shows the required indicator and reports the missing choice on the field instead of submitting. The store still refuses a submission that names none, so a crafted request is no way round it. The generated frontend suite is left out for such an entity, because it has no parent row to submit.
+
+`example-spring-frontend-owned` files a memo in an owned notebook on both web renderers; `example-spring-multiplatform` does the same on Compose.
+
+=== Searching the rows by typing
+
+A drop-down lists the related entity's rows through its service's plain read, which answers one bounded page (`ListReadable.DEFAULT_PAGE_CAP`, 20 rows): past that, a row is not offered. When the related entity can filter by the property its rows are labelled with — the `optionLabel` property is among its `@Queryable(filterable = true)` text filters, and the type declares its identifier through `Identifiable` — the generated picker searches instead of listing:
+
+[source,java]
+----
+@Queryable(filterable = true)
+public class Notebook implements Identifiable<UUID> { /* ... */ String title; }
+----
+
+* On htmx a search box sits above the `<select>`. Typing asks the server (`GET <base>/form/picker/<field>?un-q=...`, triggered by `hx-trigger` with a 300 ms delay, no inline script) for the rows whose label contains the text, ignoring case, and the answer replaces the choices. The search box belongs to no form, so it is never submitted and pressing Enter in it does not save.
+* On Vaadin the combo box loads its items lazily with the same search, one page at a time.
+* Both ask the related entity's own service (or typed client under `dataAccess = CLIENT`, through its typed filter) for one bounded page, so the viewer is offered only rows they may read.
+* The row the record already has is read on its own by identifier, so it stays chosen, and shown by its label, whatever is typed. When the viewer can no longer read it, it stays under its identifier.
+* A submitted identifier is read back through the related entity's own `findById` instead of being looked up in a listed page, so a row past the first page can be chosen. A malformed identifier, or one that names a row the viewer may not read, is refused as invalid input and nothing is written.
+
+When the label is not filterable — the related entity has no `@Queryable(filterable = true)`, the `optionLabel` property is excluded from its filter fields, or it declares no identifier type — the picker keeps the drop-down over the rows the service reads, so no row is hidden by a filter that the related entity does not serve.
+
+[[editing-ordered-children]]
+== Editing the ordered children in place
+
+A parent that owns an ordered list -- the items of a checklist, the steps of a reminder, the legs of a trip -- is edited with its children in front of it, not through a screen per child. `RelationshipFeature.CHILDREN_EDITOR`, declared on the parent's `@OneToMany` collection next to the `orderBy` that names the child's position property (see xref:ROOT:annotation-processors.adoc#create-with-children[the ordering contract]), shows the collection as a list of editable rows on the parent's form:
+
+[source,java]
+----
+@GenerateStack
+@GenerateDto
+@GenerateFrontend
+public record Checklist(
+    @Nullable UUID id, @NotBlank String title,
+    @Relationship(type = RelationshipType.ONE_TO_MANY, mappedBy = "checklist", orderBy = "position",
+        generate = {RelationshipFeature.FIND, RelationshipFeature.CHILDREN_EDITOR})
+    @Nullable Set<ChecklistItem> items) {}
+
+@GenerateStack
+@GenerateDto
+@Queryable(filterable = true)
+public record ChecklistItem(
+    @Nullable UUID id, @NotBlank String text, @Nullable Integer quantity, @Nullable Integer position,
+    @Relationship(type = RelationshipType.MANY_TO_ONE, generate = RelationshipFeature.FIND) @Nullable Checklist checklist) {}
+----
+
+The editor appears below the form of a stored parent, on the Vaadin form, on the htmx edit page and on the generated Compose form; the form that creates a parent shows none, because a child belongs to a parent that has an identifier. Each row has one input for every scalar property of the child the form can write as text -- strings, numbers, booleans, identifiers and enums -- except the identifier, the property ordering the children and the property pointing at the parent. A row can be edited, moved up or down, or removed, and *Add* appends an empty row; an added row left empty is ignored.
+
+* *Nothing is stored until Save.* Adding, editing, moving and removing change the list on the screen only. *Save* stores the whole list in one transaction and shows the list as stored, so what is on screen after a save is what the database holds.
+* *The order is the list's.* The child stored in the Nth row gets `N - 1` in its ordering property, whatever was there. The children are listed by that property everywhere else (`GET /parents/\{id}/children`, the editor itself).
+* *Through the child's own service.* The children named by an identifier are updated -- only when something changed -- the rows without one are created with the parent being edited as their parent, and the children left out are deleted. Each goes through the same use case a single write does, so `@OwnedThrough` and `@OwnedBy` scopes, write guards and the child's constraints apply to every row, and one refused row refuses the whole list and stores nothing. A property of the child that the row does not offer keeps the value it was read with.
+* *The parent's access rules apply.* The editor's address names the parent, and the accessor never trusts that identifier: before it shows or stores a single child it reads the parent through the parent's own generated service, the call the parent's edit page makes. A parent the caller may not read -- another owner's under `@OwnedBy`, another tenant's under `@TenantScoped` -- or one that does not exist is answered with the same not-found as the edit page, on the editor's page and on its save, and nothing is shown or stored. Saving also asks the parent's service whether the caller may change the parent: the ownership rule and the write guards the parent's own update goes through. A shared row the caller can read but not write, or a write guard that refuses, refuses the save with the answer the parent's update gives. Because the check is in the accessor, the htmx controller, the Vaadin editor and the REST endpoints the Compose editor calls are covered alike, and the children are stored with the loaded parent as their parent, never one built from the identifier.
+* *The child's own rules apply as well.* The parent's rules decide whether the caller may edit the parent; the pages of the editor are the child's, so its rules are asked next, by the same accessor, on every transport. The child's read roles guard the read, and its write roles guard the replace. The child's `@PreAuth(save = ...)` expression is split at generation time at its top-level `and` / `&&`: the part that reads the caller alone (`hasRole('EDITOR')`, `!hasRole('SUSPENDED')`, `authentication.name != ...`) is decided once for the whole list, together with the write roles, so a refusal comes before anything is written; the part that names a variable or a bean (`!#body.text.startsWith('Sealed')`) is decided for every row the save creates, changes or removes, with `#body` the child as the service stores it, inside the same transaction, so the first refusal rolls the whole list back -- a row is never silently dropped. An expression with a top-level `or`, or without a top-level `and`, is one unit and is decided per row when it names a variable. The rules are Spring method security on the generated `<Parent><Collection>ChildrenAuthorizer` bean, so the expressions are the child's own, evaluated as on the child's REST endpoints; a child with no `@Secured` has none. The order of the answers is fixed: a parent the caller may not read is `404`, whatever the child's roles; a visible parent the caller may not change is refused as the parent's update refuses; a visible parent whose child rules the caller does not meet is `403` (REST, htmx) or an `AccessDeniedException` raised to the application's error handler (Vaadin). Reads show the children the child's own listing shows, because the accessor reads them through the child's filtered read, never by loading a list and filtering it afterwards.
+* *The browser is not trusted.* A row naming an identifier that is not among the parent's current children -- another parent's child, one removed meanwhile, the same child twice -- refuses the whole list as invalid input and stores nothing. Text that is not a valid number, or an empty required property, is refused the same way, naming the property.
+* *On htmx there is no script and no session.* The edit page loads the editor as a partial (`hx-get` on `<base>/\{id}/children/<collection>`, `hx-trigger="load"`). Every button posts the whole working list -- each row as `row[<index>].<property>` -- with the one action pressed (`un-action`: `add`, `save`, `up:<index>`, `down:<index>`, `remove:<index>`); the server applies the action and renders the partial again. Only `save` stores.
+* *On Vaadin* the rows are text fields (`un-children-<collection>-<row>-<property>`) with *Move up*, *Move down* and *Remove* buttons and *Add* and *Save* below; a refused save surfaces through the application's error handler like any failed action.
+* *On Compose* the form of a stored parent shows the same rows as cards of text fields with *Move up*, *Move down* and *Remove*, and *Add* and *Save* below (`ChildrenEditorSection` in `kmp-frontend`). The working list lives in the generated `<Parent>ScreenState` (`<collection>Editor`, a `ChildrenEditorModel`) and changes only on the device until *Save*, which sends the whole list at once and then shows what the server kept. A failed save keeps the rows as typed so *Save* can be pressed again; the failure is shown in the reader's language, never the server's words. The state holder reaches the server through two functions on the generated client, `read<Collection>Editor(id)` and `replace<Collection>Editor(id, rows)`, which call the REST endpoints described next. The editor is offered when the parent is updatable (its form is then given the record being edited), on an offline form too, because the local store holds rows of the parent and not the children; the children always go through the server.
+* *The REST endpoints.* A client with no page of its own edits the children through `GET <parent path>/\{id}/<collection-in-kebab-case>-editor`, which answers the whole editor (`name`, `label`, `fields` and the `rows` in order, each row `{"id": ..., "values": {...}}`), and `PUT` on the same path, whose body is the list of rows and whose answer is the editor as stored. They are generated beside the accessor, in the child's package (`<Parent><Collection>ChildrenEditorController`), and call it, so everything above holds: a parent the caller may not read answers `404` on the read and on the replace, a parent the caller may read but not change refuses the replace, and a row naming a child the parent does not have answers `400` and stores nothing. The endpoints sit under the parent's path, so the parent's role matrix applies to them in the filter chain, and the child's rules are applied by the accessor behind them (the controller carries no authorization of its own), so a caller needs both. The child needs a blocking REST input; without one no endpoint is generated and the Compose editor has nothing to call.
+
+The child's stack generates the accessor the forms use, `<Parent><Collection>FrontendChildrenAccessor` (for example `ChecklistItemsFrontendChildrenAccessor`), so the editor needs:
+
+* a blocking, service-bound frontend on the parent (`dataAccess = SERVICE`); a client-bound or reactive form shows no editor;
+* the collection to declare `FIND` as well as `CHILDREN_EDITOR`, which is how the children of one parent are read, and `orderBy` naming an integer property of the child (`int`, `Integer`, `long` or `Long`, primitive or `@Nullable`);
+* the child to generate save, update by id and delete by id, and to hold its parent as the parent's domain type -- the parent needs `@GenerateDto`, as for xref:ROOT:annotation-processors.adoc#create-with-children[creation with children].
+
+A declaration the child's stack cannot serve generates nothing and is reported as a compiler note on the child naming what is missing; a `CHILDREN_EDITOR` on anything but a `@OneToMany` collection with a `mappedBy` and an `orderBy` is reported on the parent. Child properties of other types (dates, embeddables, other relationships) are not offered as inputs and keep their stored value. Both typed clients have methods for the editor's endpoints: the Kotlin multiplatform client (`read<Collection>Editor`, `replace<Collection>Editor`) and the Java client (see xref:processors:typed-client.adoc#children-editor[Editing the ordered children]).
+
+The row labels and buttons are translated like the rest of the chrome: the buttons through `ultima-nexus.ui.add`, `ultima-nexus.ui.remove`, `ultima-nexus.ui.save`, `ultima-nexus.ui.move.up`, `ultima-nexus.ui.move.down` and `ultima-nexus.ui.children.saved`, and the heading through `ultima-nexus.field.<parent>.<collection>`.
+
+`example-spring-frontend-children` edits the items of a checklist on both web renderers and the entries of a journal through the REST endpoints; its functional tests play the htmx editor and the endpoints against the running application, and `kmp-frontend` runs the generated Compose state holder against a stand-in client.
+
+== Fields that depend on a relationship
+
+Some fields mean something only within a relationship: a track's number is a position within its album, and asked for before an album is chosen it is a number with no referent. `@UiField(shownWith = ...)` shows such a field only once that relationship is chosen:
+
+[source,java]
+----
+@UiField(shownWith = "album", label = "Position in {0}") @Nullable Integer trackNumber
+----
+
+The form hides the field until the relationship has a value and clears it when the relationship is cleared, so a value typed under one album is never sent without it. `\{0}` in the label names the chosen row — "Position in Kind of Blue" — on Compose. That label heads the Compose form's input alone; a list column or a detail row, which has no single chosen row to name, keeps the label derived from the property name, and so do the Vaadin and htmx forms. The context label is translated under its own key, `ultima-nexus.field.<entity>.<field>.context`.
+
+`shownWith` names an editable to-one relationship of the same entity, and the field is not required — it is empty until the relationship is chosen. Anything else is a compile error.
+
+The conditional field behaves the same on every form renderer:
+
+* On Vaadin a value-change listener on the relationship's combo box shows or hides the field; hiding empties it, and a hidden field submits `null`.
+* On htmx there is no inline script (the default content security policy allows none), so the relationship's `<select>` asks the server when it changes (`hx-get` on `<base>/form/shown-with/<relationship>`, `hx-trigger="change"`). The answer carries every field shown with that relationship as an out-of-band replacement of the field's own wrapper (`id="un-field-<field>"`, `hx-swap-oob`): the input when the relationship has a value, an empty wrapper when it does not, so a hidden field has no input and submits nothing. The form is not reordered, and what the viewer had typed in the field travels with the request (`hx-include`) so choosing another row keeps it.
+* The server half does not trust the browser: whatever the request carries for the field is assembled as `null` while the relationship is empty.
+
+`example-spring-frontend-owned` shows a memo's `section` with its notebook on both web renderers.
+
+== Splitting the form into steps
+
+A form with many fields is a wall of inputs. `@Wizard` groups them into the steps a user moves through, and every renderer derives its own multi-step form from the same declaration:
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend
+@Wizard(steps = {
+    @Step(title = "Basics", fields = {"title", "body"}),
+    @Step(title = "Publishing", fields = {"status", "publishAt"}),
+})
+public record BlogPost(@Nullable UUID id, String title, String body, Status status, Instant publishAt) {}
+----
+
+The record is still saved once, at the end — the steps shape how fields are *presented*, not how many requests reach the backend. Save is offered only on the last step, because a form split into steps reads as "finish these in order" and a save button beside step one invites a half-filled record the backend then rejects.
+
+An editable field left out of every step still appears, in a final step of its own, so adding a field to an entity that already declares a wizard can never make it unreachable. A step naming a field the entity does not declare is a compile error, listing the fields that were available.
+
+== Shaping a business action's control
+
+An `@Action` method already becomes a control on the generated views, labelled from its method name. `@UiAction` states the presentation instead of deriving it:
+
+[source,java]
+----
+@Action(method = "POST")
+@UiAction(label = "Archive this post", confirm = true)
+public void archive() {
+
+    this.archived = true;
+}
+----
+
+[cols="1m,3",options="header"]
+|===
+| Member | Effect
+
+| label
+| The wording the control shows. Empty derives one from the method name (`archivePost` becomes `Archive Post`).
+
+| confirm
+| Whether the control asks for confirmation before it runs.
+
+| featureFlag
+| The flag the control is shown behind. A control whose flag is off is not rendered at all rather than rendered disabled — the backend answers `404` for it, so a greyed-out control would advertise a capability this caller does not have.
+
+| rendered
+| Whether the frontend offers the action at all. `false` keeps the endpoint and the input port, and removes only the generated control.
+|===
+
+An action with no `@UiAction` still renders, so adding one is always a refinement rather than a prerequisite. It is a separate annotation from `@Action` because that one says what the action does and how it is reached over the wire, while this one says only how it looks.
+
+== Selecting backends
+
+By default both backends are generated. Name the ones you want to restrict generation:
+
+[source,java]
+----
+@GenerateFrontend(backends = {"htmx"})          // htmx only
+@GenerateFrontend(backends = {"vaadin"})         // Vaadin only
+@GenerateFrontend                                // both (default)
+----
+
+The route the views mount at is derived from the entity name; override it with `route`:
+
+[source,java]
+----
+@GenerateFrontend(route = "admin/notes")
+----
+
+== Data access: service or client
+
+The `dataAccess` member chooses how the views reach the data:
+
+[cols="1m,3",options="header"]
+|===
+| Value | Binding
+
+| SERVICE (default)
+| The generated views call the in-process `\{Entity}Service` directly. This is the monorepo case: the UI and the backend run in one application.
+
+| CLIENT
+| The generated views call the entity's generated typed client over HTTP. This is the multi-repo case: the UI is a separate deployable that talks to a remote backend. Requires `@GenerateClient` on the entity — see xref:typed-client.adoc[Typed Client].
+|===
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend(dataAccess = FrontendDataAccess.CLIENT)
+@GenerateClient(service = "notes")
+public record Note(@Nullable UUID id, @NotBlank String title, @NotBlank String body) {}
+----
+
+The client-bound data accessor is a `@Component` that wraps the neutral `ClientTransport`, so the application must have a transport on the classpath (the `configuration-spring-client` auto-configuration provides one over `RestClient`) and configure the target backend's base URL:
+
+[source,properties]
+----
+ultima-nexus.client.services.notes.base-url = https://backend.internal
+----
+
+The list view reads the entity's response type and the form assembles its request type, exactly as the typed client exposes them.
+
+== Repo topologies: monorepo and frontend-only
+
+The frontend is an independent piece of the app: it can be generated *with* a backend (one deployable) or *without* one (a standalone frontend that talks to a remote backend).
+
+[cols="1m,3",options="header"]
+|===
+| Topology | How
+
+| Monorepo (default)
+| The entity carries `@GenerateStack` **and** `@GenerateFrontend`. The backend and the UI are generated into one application; a `SERVICE`-bound frontend calls the in-process service, a `CLIENT`-bound one calls the typed client. One build, one deployable.
+
+| Frontend-only (multi-repo)
+| The entity carries `@GenerateClient` and `@GenerateFrontend(dataAccess = CLIENT)` but **no `@GenerateStack`**. The framework generates only the wire DTO records, the typed client, and the views — **no backend, and nothing that references one**. The result is a standalone frontend deployable that reaches a remote backend over the client.
+|===
+
+A frontend-only entity is the puzzle principle made concrete: the frontend needs nothing from a backend to be generated.
+
+[source,java]
+----
+@GenerateClient(service = "product")
+@GenerateFrontend(dataAccess = FrontendDataAccess.CLIENT)
+public class Product implements Identifiable<UUID> {
+
+    @Nullable
+    private UUID id;
+
+    @NotBlank
+    private String name;
+    // getId(), compareTo(), equals(), hashCode()
+}
+----
+
+The generated output is backend-free: `ProductResponse` / `ProductRequest` (the wire records), `ProductClient`, and the Vaadin and htmx views — no entity, service, repository, output port, or mapper. Attachments work as on a full stack: the screens upload through the client's file methods, and a declared picture (`@ImageRenditions`) is served to the browser by a generated `ProductRenditionProxy` on the frontend's own origin, which reads each rendition from the backend through the client (see xref:file-storage.adoc[File Storage]). Point the client at the remote backend and run the app on its own:
+
+[source,properties]
+----
+ultima-nexus.client.services.product.base-url = https://api.example.com
+----
+
+Because a frontend-only deployable has no datasource, an app built from the standard application starter switches off the persistence auto-configuration it does not use:
+
+[source,properties]
+----
+spring.autoconfigure.exclude=\
+  org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration,\
+  org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
+----
+
+Two rules keep the output backend-free, reported as build errors otherwise:
+
+* The frontend must be `dataAccess = CLIENT` — a `SERVICE`-bound frontend needs the in-process backend, which a frontend-only app does not generate.
+* The entity needs a dedicated wire DTO — add `@GenerateDto(SPLIT)` or `@GenerateDto(SINGLE)` if the default does not already apply. The unified (NONE-mode) shape is the backend entity itself, which a frontend-only app has no reason to reference. Relationship fields are rejected in this mode, because a to-one relationship's wire component would reference the related backend type; model a frontend-only entity with scalar, embeddable, enum, and value-object fields.
+
+== Lifecycle transitions
+
+When the entity carries a xref:statemachine.adoc[state machine] (`@StateMachine`) and its frontend binds to the typed client (`dataAccess = CLIENT`) on the Vaadin backend, the generated list view adds a *Transitions* column. Each row shows a button per lifecycle event that is legal from that row's current state, and clicking it fires the transition and reloads the row — the same state-conditional affordance the REST surface exposes as hypermedia links, rendered as controls.
+
+[source,java]
+----
+@GenerateStack
+@GenerateClient(service = "order")
+@GenerateFrontend(dataAccess = FrontendDataAccess.CLIENT, backends = "vaadin")
+@StateMachine(field = "status")
+public record Order(@Nullable UUID id, OrderStatus status, ...) { ... }
+----
+
+The buttons reflect *structural* legality — the events the state graph permits from the current state. A transition may still carry a server-side guard (for example, an order can be shipped only once paid); when a guard rejects the transition the backend answers `409 Conflict`, so the control is offered but the guarded transition is enforced server-side, never bypassed on the client.
+
+The list view drives transitions through a neutral `FrontendTransitionAccessor` seam, so it names no client type: the generated `\{Entity}FrontendTransitionAccessor` maps `availableTransitions` and each event onto the typed client's matching methods.
+
+== Business actions
+
+When the entity declares `@Action` business actions and its frontend binds to the typed client (`dataAccess = CLIENT`) on the Vaadin backend, the generated list view adds an *Actions* column with a button per renderable action. Clicking a button invokes the action on that row and reloads it — the same operation the REST surface exposes as `POST /\{entity}/\{id}/\{action}`, rendered as a control.
+
+[source,java]
+----
+@GenerateStack
+@GenerateClient(service = "order")
+@GenerateFrontend(dataAccess = FrontendDataAccess.CLIENT, backends = "vaadin")
+public record Order(@Nullable UUID id, ...) {
+
+    @Action
+    public Order markPaid() {
+        return new Order(id, reference, status, true);
+    }
+}
+----
+
+Only a *no-argument action that operates on a single target row* is surfaced as a button, because a button carries no input and applies to one row. The following actions are reached through their REST endpoints rather than the generated view:
+
+* a *parameterised* action (it needs input the button cannot supply),
+* a *bulk* action (it applies across a filtered set, not one row),
+* a *static* action (it is not tied to a row), and
+* a *state-machine transition* — a `@Transition`-backed method is driven through the transitions column instead, so it is never duplicated as an action button.
+
+The list view drives actions through a neutral `FrontendActionAccessor` seam, so it names no client type: the generated `\{Entity}FrontendActionAccessor` maps `availableActions` and each action onto the typed client's matching methods. Role-restricted actions (`@Action(roles = ...)`) keep their server-side authorization — the button is offered, but the backend enforces the role and answers `403` when the caller lacks it.
+
+== Owned entities
+
+On an `@OwnedBy` entity the Vaadin and htmx views follow the same rule the server applies to every write, so they never offer an action whose only outcome is `404` and never ask for an owner the server would overrule. Both SERVICE-bound and CLIENT-bound views do this; the multiplatform screens apply the identical rule.
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend
+@Secured(readRoles = "USER", writeRoles = "USER")
+@OwnedBy(value = "owner", sharedRoles = "ADMIN")
+public class Memo implements Identifiable<UUID> { ... }
+----
+
+* *Rows.* Each row offers Edit and Delete only when the viewer may write it: a row they own, or a shared row (no owner) when they hold a `sharedRoles` role. Anyone else's row is listed when the viewer may read it, with no write action.
+* *The form.* The owner is never an input. A viewer holding a `sharedRoles` role gets a *Just me / Everyone* choice instead — *Just me* for a new row, and where the row already is for an existing one. Everyone else gets no control: their new rows are stored as their own by the server.
+* *Saving.* The owner is still written, decided rather than typed. A shared-role holder's choice becomes their own subject or no owner; anyone else's update carries the owner the row already has. Dropping the owner would be wrong, because an update carries the whole row and an absent owner means "shared" to a shared-role holder — saving their own row would publish it. The htmx controller decides the owner on the server from the posted choice and the stored row; nothing the browser sends can name an owner.
+
+The words come from the shared bundle — `ultima-nexus.ui.sharing`, `ultima-nexus.ui.sharing.private`, `ultima-nexus.ui.sharing.everyone` — so one translation covers Vaadin, htmx and the multiplatform screens.
+
+=== Who is looking — `UiViewerSource`
+
+The generated views learn the viewer through a `UiViewerSource` bean, injected by constructor. The default reads the framework's `SecurityContextAccessor` — the principal whose name the server stamps as a row's owner — and answers an anonymous viewer when no accessor is configured or nobody is signed in. An anonymous viewer is offered no write action on an owned row, which is also what the server allows it. A Vaadin view resolves the viewer while it is built, on the navigating request, and keeps it, so a live refresh pushed from a background thread gates rows the same way. Declare your own `UiViewerSource` bean when the frontend signs its viewers in some other way — for instance a CLIENT-bound frontend whose session is not the backend's principal.
+
+[source,java]
+----
+@Bean
+UiViewerSource viewers(final SessionUser session) {
+    return () -> UiViewer.signedIn(session.name(), session.roles());
+}
+----
+
+These are usability controls, not security: every write is still authorised by the server.
+
+What is not covered:
+
+* An owner that is a relationship, or is reached through one, is not a form field on these views, so their writes carry no owner and a shared-role holder's update stores the row as shared. Edit such an entity through its API or a hand-written view.
+* Per-row transition, business-action and relationship controls are not gated on the owner; the server still refuses them on a row outside the viewer's write scope.
+
+== Fields only some roles may write
+
+A field carrying `@RestrictedField` (on an entity with `@Secured(fieldAccess = true)`) that applies on write is shown on the Vaadin form and the htmx form only to a viewer holding one of its roles; the viewer comes from the same `UiViewerSource` the owned views use.
+
+* *Required on create.* When every new record needs the field — it declares a presence constraint, or it is a non-null value — its input is marked required while the form creates a record.
+* *A create the viewer can never complete.* A viewer lacking the role for such a field cannot create the entity at all: the server would refuse the field if it were supplied and report it missing if it were not. The form therefore shows why — `ultima-nexus.ui.create.restricted` followed by the fields' labels — and offers no save. Editing an existing record stays available, because a field an update leaves out keeps its stored value.
+* *Every write is checked on the server.* A SERVICE-bound view writes in-process, so no serializer guard stands between the browser and the service. The generated Vaadin form checks each submission against the entity's restricted fields before it writes and shows the refusal naming the field; the htmx controller does the same before it saves and answers a field supplied without the role with `403`, and a create leaving a required one blank with `400`. A CLIENT-bound view is checked the same way and then again by the REST guard.
+
+* *A field the viewer reads masked.* A field masked on read (`onWrite = false`) is offered on a create, where nothing is displayed to echo, but not on an edit of a stored row by a viewer lacking its roles: it is neither rendered nor submitted, so saving another field keeps the stored value instead of writing the mask back. A submission that carries the mask anyway is refused with `400` (see xref:security.adoc#masked-value-never-written-back[A masked value is never written back]).
+
+Hiding an input is a courtesy to the viewer, never the defence: the check on the write is what refuses the field.
+
+== Relationship links
+
+When the entity declares a linkable relationship (a `@Relationship` with `RelationshipFeature.LINK`) and its frontend binds to the typed client (`dataAccess = CLIENT`) on the Vaadin backend, the generated list view adds a *Relationships* column. Each row shows, per linkable relationship, an input for the related entity's id plus a link and an unlink control — the same operation the REST surface exposes as `PUT`/`DELETE \{id}/<relation>/\{targetId}`, rendered as controls.
+
+[source,java]
+----
+@GenerateStack
+@GenerateClient(service = "order")
+@GenerateFrontend(dataAccess = FrontendDataAccess.CLIENT, backends = "vaadin")
+public record Order(
+    @Nullable UUID id, ...,
+    @Relationship(type = RelationshipType.MANY_TO_MANY, generate = {RelationshipFeature.LINK})
+    @Nullable Set<Tag> tags) { ... }
+----
+
+Entering a related id and pressing *Link* attaches it; *Unlink* detaches it; both reload the row. The submitted id is coerced to the owner's id type before the call. Only relationships marked linkable are surfaced; a relationship without `LINK` is reached through its own sub-resource endpoints.
+
+The list view drives links through a neutral `FrontendRelationshipAccessor` seam, so it names no client type: the generated `\{Entity}FrontendRelationshipAccessor` maps `linkableRelations`, `link`, and `unlink` onto the typed client's `link<Relation>` / `unlink<Relation>` methods.
+
+A generated DTO (`@GenerateDto` in `SINGLE` or `SPLIT` mode) omits collection-valued relationships (`@OneToMany` / `@ManyToMany`) from its wire shape: a to-many association is reached through its own sub-resource, HATEOAS link, and `?expand=` projection, never inlined into the owning resource's body. To-one references (`@ManyToOne` / `@OneToOne`) stay in the body. This keeps the response free of lazy collections and mirrors the generated entity, whose lazy collection getters carry `@JsonIgnore` and whose lazy to-one relationships travel as an id reference, so the relationship link/unlink surface works end-to-end regardless of DTO mode.
+
+== Soft-delete restore
+
+When the entity is restorable (`@GenerateStack(entity = @EntityConfig(softDelete = true))` paired with `@Persistence(restorable = true)`) and its frontend renders on the Vaadin backend, the generated list view adds a second *recently deleted* grid below the live grid. It lists the soft-deleted rows — the same value columns as the live grid — each with a *Restore* button that clears the soft-delete marker and returns the row to the live grid.
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(versioned = true, softDelete = true))
+@Persistence(restorable = true)
+@GenerateFrontend(dataAccess = FrontendDataAccess.SERVICE, backends = "vaadin")
+public record Ticket(@Nullable UUID id, String subject) { ... }
+----
+
+The restorable strategy maps an explicit `deleted` column, so the deleted rows can be listed. The generated stack exposes them as `GET \{base}/deleted`, backed all the way down through a native soft-delete-bypassing repository query; the typed client and the in-process service both expose `findAllDeleted()`, and `restoreById(id)` performs the restore. The list view drives the trash grid through a neutral `FrontendRestoreAccessor` seam, so it renders the same over the monorepo service binding and the multi-repo client binding; the generated `\{Entity}FrontendRestoreAccessor` maps `findAllDeleted` and `restore` onto that delegate. A non-restorable soft-delete entity (Hibernate's unmapped `@SoftDelete`) gets no trash grid — its deleted rows cannot be listed.
+
+== A record's picture
+
+When one of the entity's `@StoreFile` attachments declares `image = @ImageRenditions(...)`, every row of the generated list leads with the record's picture, on both backends and both data bindings:
+
+[source,java]
+----
+@GenerateStack
+@GenerateFrontend
+@StoreFile(name = "photo", contentTypes = {"image/png", "image/jpeg", "image/webp"}, maxSize = "10MB", single = true)
+@StoreFile(name = "photoThumbnail", derivedFrom = "photo", image = @ImageRenditions(aspect = "4:3", sizes = {96, 192}))
+public class Depot implements Identifiable<UUID> { ... }
+----
+
+The generated list view and htmx controller hold the rendition set as a `THUMBNAIL` constant (a neutral `UiImageRendition` naming the variants and their widths from the declaration). The Vaadin grid draws each row's picture with `enableThumbnails(...)`, the htmx list table with `HtmxThumbnail.withThumbnails(...)`: an image whose `srcset` offers every rendition with its width and whose `sizes` hint names the thumbnail's width, loaded lazily, in a box keeping the declared shape, described by the row's first column. The addresses resolve under the API prefix, where the generated rendition read is mounted; the view takes the prefix from `ultima-nexus.web.api-prefix`, as the download controls do.
+
+Neither backend crops in the browser — see xref:file-storage.adoc#image-renditions-frontends[the image renditions page] for why and for what the Compose screens add. Both offer an upload for every attachment clients upload to on the edit screen of an existing record — see xref:file-storage.adoc#screen-uploads[Uploads on the generated screens]. The Vaadin grid's thumbnail is a `VaadinThumbnail`, and the htmx one carries the `un-thumbnail` class, so a theme restyles either without touching the generated code.
+
+== Runtime dependencies
+
+The generated glue is thin — it extends framework base views and delegates to shared support classes. The application declares the rendering infrastructure it uses:
+
+* `frontend-vaadin` and the Vaadin Spring Boot starter for the Vaadin backend.
+* `frontend-htmx`, Spring Boot Thymeleaf, and the htmx Spring Boot integration for the htmx backend.
+* `configuration-spring-frontend` for the shared theme.
+
+Vaadin builds a frontend bundle as part of the application build; enable production mode so the bundle is produced (`vaadin { productionMode = true }` in Gradle, or `-Pvaadin.productionMode=true`).
+
+== Theming
+
+The generated views render with a neutral design-token theme, resolved by `configuration-spring-frontend` from `ultima-nexus.frontend.*` over the framework default palette:
+
+[source,properties]
+----
+ultima-nexus.frontend.theme.name = corporate
+ultima-nexus.frontend.theme.tokens.color.primary = #0057b8
+ultima-nexus.frontend.base-theme = aura
+ultima-nexus.frontend.color-scheme = dark
+----
+
+Zero configuration already yields a styled app: the framework ships a populated default palette, so an entity annotated with nothing more than `@GenerateFrontend` renders a themed, navigable frontend with no properties set at all.
+
+The resolved theme reaches the running app at runtime, so a configuration change restyles the *server-rendered* frontends with no regeneration and no static theme file:
+
+* On Vaadin, a service-init listener injects the resolved tokens as the active base theme's custom properties and the color scheme into every served page before first paint, and links the base-theme stylesheet.
+* On htmx, the framework serves the resolved tokens as a cacheable stylesheet at `/ultima-nexus-frontend/theme.css` (with an entity tag that changes with the theme), which the shared layout links once for the whole app. The structural stylesheet also carries the default token values as CSS fallbacks, so a page is never unstyled even before the theme stylesheet loads.
+
+The multiplatform renderer is themed differently, because it is not server-rendered: its screens run on a device where no property source exists, so the generator scaffolds an `AppTheme.kt` from the same neutral token vocabulary and the app wraps its content in it. That file is written once and never regenerated, so a brand change there is an ordinary source edit rather than a configuration change. See xref:ROOT:multiplatform-frontend.adoc#_theming[Theming] on the multiplatform page.
+
+`base-theme` selects the Vaadin base design system the tokens layer onto — `aura` (the default, matching Vaadin's own out-of-the-box design system), `lumo`, or `none` — and is switched purely from configuration, with no code change. Because Lumo and Aura expose different, non-interchangeable custom-property vocabularies (`--lumo-*` versus `--aura-*`), the framework emits each token in the active base theme's variables, so the same neutral token restyles whichever base theme is selected; a token with no clean equivalent in the active vocabulary falls through to that base theme's own scale. `color-scheme` selects `light`, `dark`, or an operating-system-following scheme (`light_dark` / `dark_light`, the default following the OS and defaulting to the named side). A single token override restyles both backends; an application that declares its own `UiTheme` bean takes over the tokens wholesale.
+
+== Testing
+
+When the entity also carries `@GenerateTests`, the frontend is tested from the same neutral model that produced it, in three tiers that mirror the feature's logic-and-presentation split:
+
+[cols="1m,3",options="header"]
+|===
+| Tier | What it proves
+
+| \{Entity}FrontendLogicTest
+| A no-context unit test asserting the presentation-independent facts: the data accessor is a component implementing the framework contract, each selected backend's view carries its derived route, and the unselected backend produced no class.
+
+| \{Entity}FrontendRenderFT
+| A Vaadin browserless UI-unit test that navigates to the generated list view and asserts it renders its entity grid — the real server-side view code, in the same JVM, without a browser. Emitted only when the Vaadin backend is selected over the default in-process binding.
+
+| \{Entity}FrontendFT
+| A full-stack functional test driving the generated htmx controller end-to-end against a running application over a real database: a form create renders the persisted row in the server-side list. For an entity with image renditions it also asserts the created row leads with its picture, offered as a `srcset`.
+|===
+
+Each tier is independently selectable — `@GenerateTests(frontendRender = false)` keeps the logic and full-stack tiers and drops the browserless render test, for example. The render and full-stack tiers are skipped for a client-bound frontend, whose data path reaches a remote backend the in-process test cannot stand up; its route and binding are still proven by the logic test, and the client round-trip is covered by a hand-written test.
+
+The Vaadin render tier needs the browserless test dependency (`com.vaadin:browserless-test-spring`) on the test classpath. The full-stack tier starts the real Vaadin servlet against the production bundle the `vaadinBuildFrontend` task builds; set `vaadin.productionMode=true` in the functional-test profile so the servlet runs in production mode against that bundle.
+
+== Customizing
+
+The generated frontend is customized at three levels, from lightest to heaviest, none of which touches generated code.
+
+=== Slots
+
+The Vaadin list and form base views expose overridable slot methods returning a component: `createHeader()`, `createToolbar(Button createButton)`, and `createEmptyState()` on the list view, and `createHeader()` on the form view. The base returns nothing by default; a subclass overrides a slot to insert a title, a filter bar beside the create button, or an empty-state call-to-action, and the base wires it into the view. The empty-state component's visibility follows whether the grid has rows.
+
+[source,java]
+----
+public final class TicketListView extends AbstractEntityListView<TicketResponse, UUID> {
+
+    @Override
+    protected Component createHeader() {
+
+        return new H2("Support tickets");
+    }
+}
+----
+
+=== Overriding an htmx template
+
+The framework ships its htmx views under `templates/ultima-nexus-frontend/` and composes them from a shared `layout.html` with named slots (title, header, content). An application overrides any one of them — the list, the form, or the shared layout — by placing a template at the same path in its own `src/main/resources`; a high-priority template resolver makes the application's copy win and falls through to the shipped default for the rest.
+
+=== Hand-written pages (escape hatch)
+
+The generated Vaadin views declare `@Route(registerAtStartup = false)`, and a generated per-entity registrar registers each route only when no other view has claimed that path. So a hand-written `@Route("tickets")` view transparently replaces the generated list view for that one entity while every other generated view still registers — no change to any generated code.
+
+[source,java]
+----
+@Route("tickets")
+public final class CustomTicketsView extends VerticalLayout {
+    // your own view wins over the generated one
+}
+----
+
+Overriding a list route also adjusts what is generated around it: the browserless render test for that entity drops its list-view assertion, because the generated list view is no longer registered and so is not part of the running application. The entity's form view is untouched, and every other entity keeps both assertions.
+
+Beyond overrides, the generated views are ordinary classes: extend them, or add new ones by hand alongside them. The neutral model handles the per-entity CRUD surface; pages that are not derived from one entity — landing pages, content pages, and multi-entity dashboards — are declared with xref:page.adoc[`@GeneratePage`] and rendered on the same backends.
+
+The generated list view loads its data when it is attached rather than when it is constructed, so a view can be created before its backend is reachable and the data appears when the screen is shown.
+
+== See also
+
+* xref:page.adoc[Declared Pages (`@GeneratePage`)] — landing pages, content pages, and multi-entity dashboards on the same neutral model.
+* xref:typed-client.adoc[Typed Client (`@GenerateClient`)] — the transport the `CLIENT` data-access binding renders against.
+* xref:transports.adoc[Transports & Persistence] — the CRUD stack the views present.

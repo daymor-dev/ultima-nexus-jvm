@@ -1,8 +1,0 @@
-= Sakura Boot — mapper — test
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot — mapper test module — main page documentation
-
-[discrete]
-=== Testing the mapper features
-
-The documentation will be updated soon.

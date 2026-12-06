@@ -1,0 +1,238 @@
+= Semantic Search Endpoint
+:description: Opt-in GET /\{collection}/semantic-search over the pgvector store, with a query-vector cache, owner scope, input limits and typed fallbacks, on Spring MVC and WebFlux.
+:toc:
+:toclevels: 3
+
+`configuration-spring-ai-semantic-search` adds one endpoint for every collection an application declares:
+
+----
+GET /api/notes/semantic-search?q=sad songs&limit=10
+----
+
+The query text is embedded, its vector is kept in a bounded cache, the stored documents are ranked by similarity inside the
+caller's scope, and the ranked items are loaded through the application's own scoped lookup. An unavailable AI, a spent quota
+and an index with nothing in the caller's scope are typed answers, not stack traces. Nothing is registered until you enable it.
+
+This is base capability: the framework ranks, caches, limits and answers; what a collection is, who may see which row, and
+what the answer items look like stay yours.
+
+== Which stacks
+
+[cols="1,3"]
+|===
+| Stack | Support
+
+| WebFlux + R2DBC
+| Native: `R2dbcPgVectorStore` is reactive end to end.
+
+| Spring MVC + JDBC (JPA, jOOQ, plain JDBC)
+| Supported: the blocking `JdbcPgVectorStore` is bridged to the reactive core on the bounded-elastic scheduler, and the handler
+returns a `Mono` that Spring MVC completes asynchronously, so no servlet thread waits on the database or the provider.
+
+| Anything else
+| Not supported. The endpoint ranks through pgvector, which is PostgreSQL only.
+|===
+
+== Enabling
+
+[source,properties]
+----
+ultima-nexus.ai.pgvector.enabled=true
+ultima-nexus.ai.pgvector.dimension=768
+ultima-nexus.ai.pgvector.embedding-model=my-embedding-model
+
+ultima-nexus.ai.semantic-search.enabled=true
+# optional, the defaults:
+ultima-nexus.ai.semantic-search.limits.max-query-length=300
+ultima-nexus.ai.semantic-search.limits.default-limit=20
+ultima-nexus.ai.semantic-search.limits.max-limit=100
+ultima-nexus.ai.semantic-search.similarity-threshold=0.0
+ultima-nexus.ai.semantic-search.require-authentication=true
+ultima-nexus.ai.semantic-search.cache.max-size=1000
+ultima-nexus.ai.semantic-search.cache.ttl=1h
+----
+
+Add the module (`dev.daymor.ultimanexus.jvm:configuration-spring-ai-semantic-search`) and an embedding provider such as
+`starter-spring-ai`. The pgvector store must be enabled: it owns the table, the model and the embedder. Like every
+application controller, the route mounts under the API prefix (`ultima-nexus.web.api-prefix`, `/api` by default).
+
+== Declaring a collection
+
+One `SemanticCollection<T>` bean per searchable collection. `name()` is the route segment (lower-case letters, digits and
+hyphens; a bad or duplicated name fails startup).
+
+[source,java]
+----
+@Component
+class NoteSearch implements SemanticCollection<NoteView> {
+
+    public String name() { return "notes"; }
+
+    // 1. the ranking: the nearest among THIS caller's rows
+    public Mono<MetadataFilter> scope(Principal caller) {
+        return Mono.justOrEmpty(caller)
+            .map(who -> MetadataFilter.of(Condition.equalTo("owner", who.getName())));
+    }
+
+    // 2. the items: loaded through the owner-scoped service, so authorisation never rests on the vector metadata alone
+    public Mono<Map<String, NoteView>> visible(List<String> ids, Principal caller) {
+        // the generated service's findById(id) without a scope is closed and finds nothing: name the caller's scope
+        return notes.getOwnershipScopeResolver().scopeFor(notes.getOwnershipPolicy())
+            .flatMapMany(scope -> Flux.fromIterable(ids)
+                .concatMap(id -> ReactorFlow.toMono(notes.findById(scope, UUID.fromString(id)))))
+            .collectMap(n -> n.getId().toString(), NoteView::of);
+    }
+}
+----
+
+`scope` returning an empty publisher means the caller may not search the collection (`403`). `enabled()` (default `true`) is
+read on every request, so an administrator can switch semantic search off at run time. `keyword(query, limit, caller)` is the
+collection's own keyword search, used as the fallback below; the default has none.
+
+The endpoint embeds nothing but the query: the documents are put into the store under the item's identifier, with the
+scope in the metadata. The xref:embedding-indexer.adoc[Embedding Indexer] does that for a collection and keeps it current
+(an `EmbeddingSource` whose `metadata` returns the `owner`); an application may also call
+`ReactiveVectorStorePort.add(new VectorDocument(id, text, Map.of("owner", owner)))` itself.
+
+== How a search runs
+
+. *Validate.* A query longer than `max-query-length` is refused before it is normalised or sent anywhere; a blank one too. The
+`limit` is clamped to `[1, max-limit]`.
+. *Authorise.* An anonymous caller gets `401` (unless `require-authentication=false`, which only makes sense for a public
+collection: every search spends embedding quota). `scope` may refuse with `403`.
+. *Bind the tenant.* For a tenant-scoped collection the search runs inside the tenant the request is bound to (see
+<<_tenant_scoped_collections>>); a request bound to none is refused with `400 tenant_required` before anything is embedded.
+. *Embed, cached.* The query is normalised (Unicode compatibility form, trimmed, white space collapsed, lower case) and looked
+up by `model + tenant + text`. On a miss it is embedded through the *same embedding port the pgvector store uses*, so the quota
+governor counts a search once (see xref:pgvector.adoc#_which_embedder_the_store_uses[Which embedder the store uses]); concurrent requests for
+the same new query share one embedding call; a failed embedding is not cached. The cache is bounded by `max-size` and
+`ttl`.
+. *Rank in scope.* `searchByVector` over the rows of the request's tenant (or the shared rows) that meet `scope`, with
+iterative index scans so the scope cannot starve the
+result (see xref:pgvector.adoc#_searching_inside_a_filter_and_by_a_vector_you_already_hold[Searching inside a filter]).
+. *Load.* `visible` returns the items the caller may see; a ranked row it does not return is dropped. The answer keeps the
+ranking order.
+
+=== Why the cache cannot leak between callers
+
+The cached value is the vector of the *text*: it depends on nothing but the text and the model and is the same for every
+caller. The key holds the model name, the tenant the request is bound to and the normalised query, no caller identity. The
+caller enters the search afterwards, in `scope`, which is applied to every request whether the vector came from the cache or
+from the provider. A hit therefore returns the same vector to every caller of a tenant and the ranking still returns each
+caller their own rows. Tenants never share an entry, so whether a query is answered from the cache, and so how fast, never
+tells one tenant what another asked. The query text is held in memory as the cache key for at most `ttl` and is never logged
+by the endpoint.
+
+[#_tenant_scoped_collections]
+== Tenant-scoped collections
+
+The pgvector store keeps each tenant's documents apart (see xref:pgvector.adoc#_tenants[Tenants]), and a collection whose
+documents each belong to a tenant, one indexed from an embedding source declared with `withTenantScope()`
+(see xref:embedding-indexer.adoc#tenants[Tenant-scoped collections]), says so:
+
+[source,java]
+----
+@Override
+public boolean tenantScoped() {
+
+    return true;
+}
+----
+
+The endpoint then:
+
+* ranks and counts inside the tenant the request is bound to only: the tenant of the reactive pipeline (the WebFlux tenant
+filter puts it there), else the tenant bound to the request thread (a servlet request). The tenant named by `scope` does not
+matter: the endpoint sets the bound one;
+* never shows another tenant's hit, score or count: a tenant with nothing embedded answers `nothing_embedded`, whatever other
+tenants hold;
+* refuses a request bound to no tenant with `400` and the code `tenant_required`, before anything is embedded or ranked;
+* caches the query vector per tenant.
+
+A collection that is not tenant-scoped (the default) ranks and counts the shared documents only, the ones stored without a
+tenant, so a collection that forgets to declare itself tenant-scoped finds nothing of any tenant rather than everyone's. Keep
+`visible` tenant-aware as well (a tenant-scoped service, or SQL naming the tenant), so the items are confined twice. The
+reactive example's team memos are such a collection (`MemoSearch`, proven by `MemoTenantSearchFT`).
+
+== The answer
+
+`200` with a `SemanticSearchResult`:
+
+[source,json]
+----
+{
+  "mode": "semantic",
+  "reason": null,
+  "resumeAt": null,
+  "results": [ { "id": "6a1f...", "score": 0.93, "item": { "id": "6a1f...", "text": "umbrella and rain tonight" } } ]
+}
+----
+
+[cols="2,2,3,3"]
+|===
+| `mode` | `reason` | HTTP status | Meaning
+
+| `semantic` | none | 200 | Ranked by meaning. `results` may be empty when nothing in scope is similar enough.
+
+| `keyword-fallback` | one of the reasons below | 200 | The collection's `keyword` search answered because the semantic ranking could not.
+
+| `unavailable` | `ai_unavailable` | 503 | No embedding model is configured, and the collection has no fallback.
+
+| `unavailable` | `ai_quota_exhausted` | 429 | The quota is spent. `Retry-After` holds the seconds until it refills; `resumeAt` the instant.
+
+| `unavailable` | `ai_provider_unavailable` | 503 | The embedding provider is overloaded or down. With a `keyword` fallback the mode is `keyword-fallback` and the status 200.
+
+| `unavailable` | `ai_rate_limited` | 429 | The provider limits requests. `Retry-After` holds the provider's wait when it gave one.
+
+| `unavailable` | `ai_upstream_error` | 502 | The provider answered any other error. The body never carries the provider's words.
+
+| `unavailable` | `switched_off` | 503 | `enabled()` returned `false`.
+
+| `unavailable` | `nothing_embedded` | 200 | Nothing in the caller's scope is in the store yet; `results` is empty.
+|===
+
+A client switches on `mode` and `reason`, never on a message. With a `keyword` fallback every one of those cases answers `200`
+with `mode: keyword-fallback` and the same `reason`.
+
+Refusals before any search are RFC 9457 problem documents (`application/problem+json`) with a stable `code`:
+
+[cols="1,2,3"]
+|===
+| Status | `code` | When
+
+| 400 | `query_blank` | `q` missing or white space.
+| 400 | `query_too_long` | longer than `max-query-length`; the problem also carries `maxLength`. Nothing was embedded.
+| 401 | `unauthenticated` | anonymous caller.
+| 403 | `forbidden` | `scope` refused the caller.
+| 404 | `unknown_collection` | no such collection bean.
+|===
+
+A `limit` that is not a number is Spring's own `400`. Failures of the database or a provider other than a refusal (`AiClientException`)
+propagate to the application's error handling like any other 5xx; the endpoint adds no detail to them.
+
+== Security notes
+
+* *Tenants are separate.* A tenant-scoped collection is ranked, counted and cached inside the request's tenant only, which
+comes from the verified request, never from the query or the collection's scope; without one the search is refused (the
+fail-closed rule of the OWASP Multi-Tenant Security Cheat Sheet).
+* *Authorisation is two layers.* The ranking is restricted by `scope`, and the items are loaded by `visible` through your own
+scoped lookup. A forged or stale vector row can at worst waste a ranking slot; it cannot reveal an item `visible` does not return.
+* *Input limits.* Query length is bounded and checked first; the result size is capped; the cache is bounded; metadata keys
+and values reach SQL as bound parameters only.
+* *Cost.* Each distinct query is one metered provider call. Put the xref:processors:rate-limiting.adoc[rate limit] of your stack
+in front of the route, and keep `require-authentication` on.
+* *No secrets.* The endpoint holds no credentials; the provider's belong to the embedding port.
+
+== Practice checked
+
+pgvector 0.8.x (README, 2026-10-31): approximate indexes filter after the scan, so a filtered query can return fewer than `LIMIT`
+rows; iterative index scans (`hnsw.iterative_scan`, `ivfflat.iterative_scan`) fix it and need 0.8.0 or later; the operator
+and operator-class pairs for cosine, L2 and inner product are the ones the store uses; hybrid search with full-text rank is
+a documented technique the framework leaves to the application. OWASP Multi-Tenant Security Cheat Sheet (2026-11-14): the
+tenant comes from the verified identity, a request without one fails closed rather than running unscoped, and a cache whose
+behaviour varies by tenant is keyed by tenant.
+
+== Adopting from a hand-written endpoint
+
+Replace the controller, the query-vector cache and the search service with one `SemanticCollection` bean and the
+properties above. The wire shape is the `SemanticSearchResult` of this page; the route is `/\{prefix}/\{collection}/semantic-search`.

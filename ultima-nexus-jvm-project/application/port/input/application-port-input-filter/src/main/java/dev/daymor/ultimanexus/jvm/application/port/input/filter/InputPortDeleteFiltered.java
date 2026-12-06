@@ -1,0 +1,80 @@
+/*
+ * Copyright (C) 2025 daymor.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package dev.daymor.ultimanexus.jvm.application.port.input.filter;
+
+import java.io.Serializable;
+
+import dev.daymor.ultimanexus.jvm.application.contract.bulk.BulkDeletableFiltered;
+import dev.daymor.ultimanexus.jvm.application.contract.bulk.BulkLimits;
+import dev.daymor.ultimanexus.jvm.application.contract.bulk.BulkResult;
+import dev.daymor.ultimanexus.jvm.application.contract.filter.FilterRequest;
+import dev.daymor.ultimanexus.jvm.application.port.output.filter.OutputPortDeleteFiltered;
+
+/**
+ * Ready-to-use input port for the predicate-driven bulk delete.
+ *
+ * <p>
+ * {@code InputPortDeleteFiltered} provides a default
+ * implementation of the {@link BulkDeletableFiltered} capability
+ * that delegates to an {@link OutputPortDeleteFiltered}. The
+ * unfiltered {@link BulkDeletableFiltered#deleteAll} convenience
+ * verb is answered automatically by the inherited default that
+ * supplies {@link FilterRequest#empty()}, so an implementing
+ * service only needs to supply the output port. The {@code DELETE
+ * .../bulk-all} (unfiltered, the {@code confirmEmpty}-gated case)
+ * and {@code DELETE ...?...filter...} (filtered) controller paths
+ * therefore both resolve to one adapter.
+ * </p>
+ *
+ * {@snippet :
+ * @Service
+ * @RequiredArgsConstructor
+ * public class CompanyService implements InputPortDeleteFiltered<UUID> {
+ *
+ *     private final CompanyRepository repository;
+ *
+ *     @Override
+ *     public OutputPortDeleteFiltered<UUID> getOutputPortDeleteFiltered() {
+ *
+ *         return repository;
+ *     }
+ * }
+ * }
+ *
+ * @param  <I> The ID of type Comparable and Serializable; the
+ *             element type of the result envelope's outcomes.
+ * @author     Malcolm Rozé
+ * @see        BulkDeletableFiltered
+ * @see        OutputPortDeleteFiltered
+ * @since      0.9.0
+ */
+public interface InputPortDeleteFiltered<I extends Comparable<? super I> & Serializable>
+    extends BulkDeletableFiltered<I> {
+
+    /**
+     * Returns the output port used to apply the filtered delete.
+     *
+     * @return The output port.
+     */
+    OutputPortDeleteFiltered<I> getOutputPortDeleteFiltered();
+
+    @Override
+    default BulkResult<I> deleteAllFiltered(final FilterRequest filter, final BulkLimits limits) {
+
+        return getOutputPortDeleteFiltered().deleteAllFiltered(filter, limits);
+    }
+}

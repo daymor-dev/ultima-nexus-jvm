@@ -1,0 +1,2066 @@
+= Security — `@Secured` and `@RestrictedField`
+:description: Role-based authorization on generated CRUD controllers with role-based authorization, per-operation SpEL, CSRF mode, per-entity CORS, and per-field authorization with masking.
+
+`@Secured` is the opt-in security annotation for a `@GenerateStack` entity. Adding `@Secured` to the spec record (or class) wires every generated operation handler with `@PreAuthorize` and enables the framework's security runtime; omitting it leaves the controller unsecured (the zero-annotation baseline matches the framework's principle of no surprise behaviour).
+
+NOTE: `@Secured` is active end-to-end on the controller — the codegen weave emits `@PreAuthorize` on every generated controller class (class-level for uniform role matrices and bare `@Secured`, per-method delegating overrides whenever per-operation precision is needed — HATEOAS or otherwise); `@Cors` weaves Spring's `@CrossOrigin` onto the generated controller on both web stacks; a token-authenticated principal carries the token's validated claims on `Principal.claims()` on both web stacks; a default-on `SecurityFilterChain` with hardened defaults (stateless session, HSTS, `X-Frame-Options: DENY`, CSP, CSRF off) ships in the `configuration-spring-security-filter-chain` module; `@RestrictedField` enforces read masking + write guards at the serializer boundary on both Jackson and DSL-JSON via per-entity contribution beans registered with a vendor-neutral `RestrictedFieldRegistry` SPI. See the "Runtime coverage" matrix below for the precise scope.
+
+== From zero to secured in five minutes
+
+The minimum viable secured CRUD endpoint requires three changes: a dependency, two property lines, and one annotation on the entity.
+
+. **Pull in an archetype** (each one aggregates the framework's CRUD stack plus the security SPI substrate and the `SecurityFilterChain` module):
++
+[source,kotlin,subs="attributes+"]
+----
+// build.gradle.kts
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-backend:{release-version}")
+    implementation("org.springframework.boot:spring-boot-starter-oauth2-resource-server")
+}
+----
++
+NOTE: The lighter `starter-spring-base` aggregator does not include the security modules — use it together with explicit `implementation(projects.configurationSpringSecurity)` (+ optional `implementation(projects.configurationSpringSecurityFilterChain)`) declarations when you want fine-grained control over the dependency surface.
+
+. **Wire your identity provider** — JWT issuer-uri is the only mandatory line. The rest of the IdP setup (JWK rotation, audience validation, custom claim converters) is Spring Boot's standard `spring.security.oauth2.resource-server.jwt.*` family:
++
+[source,yaml]
+----
+spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://auth.example.com/realms/main   # <1>
+
+ultima-nexus:
+  security:
+    filter-chain:
+      enabled: true                     # <2>
+----
+<1> Generic IdP — works against any standards-compliant OAuth2 / OIDC issuer (Keycloak, Auth0, Okta, Azure AD, Cognito, ...). The framework does not bind to a specific vendor.
+<2> Install the framework's hardened `SecurityFilterChain` (stateless session, HSTS, X-Frame DENY, CSP `default-src 'self'`, CSRF off). Required for HTTP-layer URL authorisation to fire. Omit if you supply your own chain — see "Back-off behaviour" below. The SPI substrate (`SecurityContextAccessor`, `FieldAuthorizer`, `MaskApplier`) and the ownership and restricted-field beans are always auto-wired when the security module is on the classpath; to run without HTTP enforcement set `ultima-nexus.security.filter-chain.mode: permit-all` (see "Per-concern switches" below).
+
+NOTE: When OAuth2 resource-server support is on the classpath and a `JwtDecoder` bean is present, the framework's filter chain wires JWT validation for you — it calls `oauth2ResourceServer().jwt()` and installs a default `JwtAuthenticationConverter` that maps a `roles` claim to `ROLE_*` authorities (the form the `hasAnyRole(...)` rules expect). You do not need to declare your own `SecurityFilterChain` for the common bearer-token case. Change the claim name with `ultima-nexus.security.filter-chain.jwt.roles-claim`, or replace the mapping entirely by declaring your own `JwtAuthenticationConverter` bean. For a custom authentication mechanism beyond JWT, contribute an `HttpSecurityCustomizer` bean — the chain applies every such bean *before* its own `anyRequest().authenticated()` rule, so a customizer can both add filters and open specific paths. To open a path — what a sign-in endpoint needs, since it cannot require the token it issues — prefer a `PublicEndpointContribution` bean, which says only which routes are public and leaves the DSL to the framework; see "Public endpoints" below. If the application signs its own tokens, setting `ultima-nexus.security.filter-chain.jwt.signing-secret` registers a matched `JwtEncoder` / `JwtDecoder` pair, so no JOSE wiring is needed either.
+
+. **Annotate the entity**. Bare `@Secured` requires authentication on every operation; add `readRoles` / `writeRoles` / `deleteRoles` for role-based authorization:
++
+[source,java]
+----
+@GenerateStack
+@Secured(readRoles = "USER", writeRoles = "ADMIN")
+public record Invoice(@Nullable UUID id, String number, BigDecimal amount) {}
+----
+
+That's it. The framework now:
+
+* installs a `requestMatchers(GET, "/invoices/**").hasAnyRole("USER")` rule + `(POST|PUT|PATCH, "/invoices/**").hasAnyRole("ADMIN")` rule + `(DELETE, "/invoices/**").hasAnyRole("ADMIN")` rule (delete falls back to `writeRoles`);
+* serves `401` for unauthenticated requests and `403` for authenticated principals lacking the required role — both as RFC 9457 `ProblemDetail` JSON;
+* populates `@CreatedBy` / `@LastModifiedBy` columns from `Authentication.getName()` automatically when the entity is `@EntityConfig(auditable = true)`.
+
+No SecurityFilterChain hand-written, no `@PreAuthorize` annotations sprinkled on controllers, no per-method authorization rules. The full URL authorisation surface is generated from the single `@Secured` annotation on the entity spec.
+
+== Runtime coverage
+
+[cols="1,1,3"]
+|===
+| Surface | Status | Notes
+
+| HTTP-layer URL authorisation (`EntitySecurityContribution`)
+| ✅ shipped
+| The annotation processor emits one `@Component`-annotated `EntitySecurityContribution` bean per `@Secured` entity carrying the entity's base path + resolved role matrix. `SecurityFilterChainAutoConfig` collects every contribution at startup and installs one `requestMatchers(verb, basePath/**)` rule per (entity, HTTP verb) pair via `EntitySecurityRulesApplier` — `GET`/`HEAD`/`OPTIONS` → `readRoles`, `POST`/`PUT`/`PATCH` → `writeRoles`, `DELETE` → `deleteRoles`. The rule runs in the security filter chain BEFORE Spring MVC's `HandlerAdapter`, so unauthorised callers receive `403` before body parsing, validation, or precondition checks. Applications supplying their own `SecurityFilterChain` can call `EntitySecurityRulesApplier.apply(...)` directly to compose the framework's rules into their chain.
+
+| Per-operation custom SpEL (`@PreAuth`)
+| ✅ shipped
+| When `@PreAuth(save = "...", updateById = "...", ...)` carries a non-empty slot, the corresponding handler receives a method-level `@PreAuthorize` annotation woven via `SecurityControllerSupport`. `configuration-spring-security` enables Spring Security's method security so the annotation is evaluated — `MethodSecurityAutoConfig` (`@EnableMethodSecurity`) on a blocking application, `ReactiveMethodSecurityAutoConfig` (`@EnableReactiveMethodSecurity`) on WebFlux — see <<method-security>>. Runs at method-invocation time, AFTER the URL-rule check + argument binding — the right tier for runtime-argument-aware decisions (`#body.tenantId == authentication.principal.tenantId`). On REST the role-matrix decision never reaches `@PreAuthorize` — that flows entirely through the URL layer; GraphQL, whose one endpoint no URL rule can split by field, carries the role matrix as `@PreAuthorize` on each generated resolver method instead (see xref:graphql.adoc#graphql-security[GraphQL security]).
+
+| gRPC per-procedure authorisation (`ProcedureSecurityContribution`)
+| ✅ shipped
+| A `@Secured` entity's generated gRPC service declares one rule per procedure it publishes, carrying the role list its operation reads from the matrix — `Get*`/`List*` → `readRoles`, `Create*`/`Update*`/`Import*` → `writeRoles`, `Delete*` → `deleteRoles` (or `writeRoles` when none is named). `configuration-spring-grpc-security` installs them on Spring gRPC's `AuthenticationProcessInterceptor` ahead of an authenticated catch-all, authenticating calls with the same `JwtDecoder` and roles-claim mapping the HTTP chain uses. Refusals surface as `UNAUTHENTICATED` / `PERMISSION_DENIED`, the gRPC peers of 401 / 403. See xref:grpc.adoc#grpc-security[gRPC security].
+
+| 401 / 403 RFC 9457 ProblemDetail mapping
+| ✅ shipped
+| `SecurityExceptionHandler` (auto-registered by `configuration-spring-security`) converts Spring Security's `AuthenticationException` → 401 and `AccessDeniedException` → 403. Generic detail strings — the inner Spring Security message is suppressed to avoid username-enumeration leakage.
+
+| `RestrictedFieldWriteException` → 403
+| ✅ shipped
+| Thrown manually by application code (or by the future field-mask codegen); already mapped in `WebAdapterException`.
+
+| Vendor-neutral SPI substrate (`SecurityContextAccessor`, `FieldAuthorizer`)
+| ✅ shipped
+| Default Spring Security adapters registered as beans, always on; replace by declaring your own bean. HTTP enforcement is switched separately (`filter-chain.mode`, `method-security.enabled`).
+
+| Per-entity CORS emission (`@Cors`)
+| ✅ shipped
+| `SecurityCorsControllerSupport` emits Spring's `@CrossOrigin` on the generated controller — servlet and reactive alike, since WebFlux honours the same annotation — when `@Secured(cors = @Cors(...))` overrides the inherit default. The compile-time `credentials + wildcard` invariant check is enforced by `SecurityConfigResolver`. Empty list attributes are omitted from the emitted annotation so the runtime `CorsConfigurationSource` keeps applying.
+
+| Default-on `SecurityFilterChain` (CSRF / HSTS / X-Frame-Options / CSP)
+| ✅ shipped (on by default)
+| `configuration-spring-security-filter-chain` ships a `SecurityFilterChainAutoConfig` that registers a hardened `SecurityFilterChain` bean with stateless session policy, HSTS (one-year max-age, include-subdomains, no preload), `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'self'`, and CSRF disabled (matching the stateless bearer-token default). The chain installs itself whenever the module is on the classpath; set `ultima-nexus.security.filter-chain.enabled=false` to switch it off. Every value is overridable through `ultima-nexus.security.filter-chain.*`. The catch-all requires authentication whether or not any entity is `@Secured`, so switching the chain on never leaves an application open until its first entity is annotated; a deliberately public surface sets `ultima-nexus.security.filter-chain.permit-unmatched-exchanges=true`. Backs off via `@ConditionalOnMissingBean(SecurityFilterChain.class)` so an application can supply its own chain. The framework does not register authentication providers — that decision stays with the application.
+
+| JWT claim hydration on `Principal.claims()`
+| ✅ shipped (on by default)
+| The framework's `SecurityContextAccessor` on both web stacks fills `Principal.claims()` with the validated claims of the token the caller authenticated with — a resource server's JWT or introspected opaque token, or an OpenID Connect login (any Spring Security principal implementing `ClaimAccessor`), in the token's order. A principal without a token has no claims. The claim `SystemActor.CLAIM` is never taken from a token: a token carrying it loses it, so no identity provider can hand a caller a system actor's scope. The `spring-security-jwt` module's `SpringJwtSecurityContextAccessor` adds one thing on top: a token whose authentication has no name is named after its `sub` claim.
+
+| Field-level read masking + write guards (`@RestrictedField`)
+| ✅ shipped (Jackson + DSL-JSON)
+| Enforcement happens at the serializer boundary. The framework registers a Jackson `ValueSerializerModifier` (`RestrictedFieldSerializerModifier` in `jackson-serializer`) that wraps every `@RestrictedField` property with a principal-conditional decorator — on every write the decorator consults `SecurityContextAccessor` and either delegates to the underlying writer (authorised) or applies the configured `MaskStrategy` (unauthorised). A sibling `ValueDeserializerModifier` wraps every restricted property with a guard that throws `RestrictedFieldWriteException` (mapped to HTTP 403) when an unauthorised principal supplies a value. The write-guard covers both bean and record DTO shapes uniformly: a `RestrictedFieldValueDeserializer` wraps each restricted property's value-deserialiser, so the guard fires on Jackson's `PropertyBasedCreator` path used by records as well as on the bean-property path. Spring MVC's exception handler unwraps the resulting `HttpMessageNotReadableException` cause chain and surfaces the original 403 problem detail. The per-entity registry that drives both hooks is generated as a `@Component`-annotated `RestrictedFieldRegistryContribution` bean alongside the DTO records — one bean per `@Secured(fieldAccess = true)` entity, registered with `RestrictedFieldRegistry` (a vendor-neutral SPI in `application-contract-security`). DSL-JSON applications get the same coverage through `RestrictedFieldDslJsonCustomizer` (in `dsljson-security`): at startup the customizer walks every restricted DTO via the optional `EnumerableRestrictedFieldRegistry` SPI, captures the runtime per-class writer / reader through `DslJson.tryFindWriter` / `tryFindReader`, and registers `JsonWriter.WriteObject` / `JsonReader.ReadObject` wrappers that perform the mask or write-guard via a map round-trip before delegating. Both serializer adapters auto-register via their respective auto-config when the registry and a `SecurityContextAccessor` are on the context.
+|===
+
+== Runtime substrate (already wired)
+
+The framework defines a vendor-neutral security SPI that the generator will target — and that an application can target *today* by hand:
+
+[cols="1,3"]
+|===
+| SPI | Purpose
+
+| `dev.daymor.ultimanexus.jvm.application.contract.security.Principal`
+| Immutable record carrying `id`, `name`, `roles` (insertion-order `Set<String>`), and `claims` (insertion-order `Map<String, Object>`). Defensive copies on construction; `hasRole(String)` convenience.
+
+| `SecurityContextAccessor`
+| Adapter onto the active principal: `currentPrincipal()`, `hasRole(role)`, `currentRoles()`. Vendor-neutral — no `Authentication` types leak through.
+
+| `FieldAuthorizer<M>`
+| Model-aware authorization: `canRead(model, fieldName, roles)`, `canWrite(model, fieldName, roles)`. Generic so on a per-entity basis a custom policy can short-circuit role-based defaults.
+|===
+
+The default implementations live in `infrastructure-spring-security` and bridge to Spring Security's `SecurityContextHolder`. The `ROLE_` authority prefix is stripped — applications work in terms of `"USER"` / `"ADMIN"` regardless of Spring's internal naming convention.
+
+The `MaskApplier` helper (in the `annotation-jvm` module, alongside `MaskStrategy` and the `MaskFunction` SPI) dispatches every `MaskStrategy` variant — `EXCLUDE`, `FULL`, `LAST_FOUR`, `DOMAIN_ONLY`, `LENGTH_ONLY` — and any user-supplied `MaskFunction`. It is the single masking entry point shared by `@RestrictedField` serialization and the xref:tostring.adoc[safe `toString` generation] driven by `@Masked`.
+
+=== Auto-configuration
+
+`configuration-spring-security` registers the two SPI beans automatically when Spring Security is on the classpath:
+
+[cols="1,3"]
+|===
+| Bean | Default
+
+| `ultimaNexusSecurityContextAccessor`
+| `SpringSecurityContextAccessor` — bridges to `SecurityContextHolder`. Returns `Optional.empty()` for the anonymous-authentication token.
+
+| `ultimaNexusFieldAuthorizer`
+| `SpringSecurityFieldAuthorizer<Object>` — delegates to `accessor.hasRole(role)` for each required role. Model-agnostic, so a single bean serves every `FieldAuthorizer<M>` injection point.
+|===
+
+Both beans back off via `@ConditionalOnMissingBean`. Supplying a custom `SecurityContextAccessor` or `FieldAuthorizer` of any model type wins.
+
+[[per-concern-switches]]
+==== Per-concern switches
+
+There is no master switch. The beans above, together with `OwnershipRegistry`, `OwnedDataErasure`, `OwnershipResolver` and `RestrictedFieldRegistry`, are data-layer security: generated code and the serializers use them whether or not HTTP requests are enforced, so they are registered whenever Spring Security is on the classpath and back off only to a bean of your own. What an application can switch is the HTTP behaviour:
+
+[cols="1,1,3"]
+|===
+| Property | Default | Behaviour
+
+| `ultima-nexus.security.filter-chain.mode`
+| `enforce`
+| `permit-all` serves every request without authentication (CSRF and header policies still apply). Refused at startup under a `prod` or `production` profile.
+
+| `ultima-nexus.security.filter-chain.enabled`
+| `true`
+| `false` removes the framework chain.
+
+| `ultima-nexus.security.system-actors.<name>.roles`
+| _(none declared)_
+| Declares a system actor job handlers can run generated services as, holding exactly these roles. See xref:security.adoc#background-jobs-and-ownership[Background jobs — acting as a system actor].
+
+| `ultima-nexus.security.method-security.enabled`
+| `true`
+| `false` leaves method security out. With `permit-all` and method security on, anonymous calls to guarded methods are refused.
+
+| `ultima-nexus.security.enabled`
+| `true`
+| Deprecated alias: `false` means `filter-chain.mode=permit-all` plus `method-security.enabled=false`. It removes no bean and excludes no Spring auto-configuration.
+|===
+
+[source,properties]
+----
+# application-dev.properties
+ultima-nexus.security.filter-chain.mode=permit-all
+ultima-nexus.security.method-security.enabled=false
+----
+
+Tests of the secured surface should use `@WebMvcTest` with `spring-security-test` (`@WithMockUser`, `csrf()`) rather than a switch; development and functional-test applications use a profile with `mode=permit-all`.
+
+CAUTION: See the "Runtime coverage" matrix above for the precise scope of what is auto-wired vs what still requires hand-rolled configuration. JWT resource-server wiring (authentication providers, JWK source) remains the application's responsibility — the `SecurityFilterChain` configures authorisation and security headers but not how a principal is established.
+
+[[method-security]]
+==== Method security
+
+The `@PreAuthorize` annotations the processor emits — for every `@PreAuth` slot and every `@Action(roles = ...)`
+allow-list — are only as good as the infrastructure that evaluates them, and Spring Boot does not enable method
+security on its own. The module therefore enables it:
+
+[cols="1,1,3"]
+|===
+| Auto-configuration | Applies to | Equivalent to
+
+| `MethodSecurityAutoConfig`
+| Blocking applications (servlet, or no web server)
+| `@EnableMethodSecurity` — pre/post annotations, `AuthorizationManager`-based interceptors reading `SecurityContextHolder`.
+
+| `ReactiveMethodSecurityAutoConfig`
+| WebFlux applications
+| `@EnableReactiveMethodSecurity` — the reactive interceptors, evaluating each expression against the reactive
+security context when the handler's returned publisher is subscribed.
+|===
+
+Both are registered whether or not any entity declares an expression: the cost is one advisor applied only to beans
+whose methods carry a method-security annotation, and inferring "unused" would leave the first `@PreAuth` added to an
+application silently unenforced. Both back off when the application enables method security itself — its own
+`@EnableMethodSecurity` or `@EnableReactiveMethodSecurity` registers the `preAuthorizeAuthorizationMethodInterceptor`
+bean first, with whatever attributes it chose (for example `securedEnabled = true`) — and under
+`ultima-nexus.security.method-security.enabled=false`. Method security is independent of the filter chain, so it keeps working when
+an application supplies its own `SecurityFilterChain` or switches the framework's off (`mode=permit-all` included).
+
+== The default `SecurityFilterChain`
+
+`configuration-spring-security-filter-chain` ships a `SecurityFilterChainAutoConfig` that registers a hardened `SecurityFilterChain` bean. Pulling the module in is all that is needed — the chain installs itself. To switch it off:
+
+[source,properties]
+----
+ultima-nexus.security.filter-chain.enabled = false
+----
+
+The chain configures `anyRequest().authenticated()` with stateless session management and the following hardening defaults (all overridable):
+
+[cols="2,1,3"]
+|===
+| Property | Default | Notes
+
+| `ultima-nexus.security.filter-chain.csrf`
+| `AUTO`
+| Requires the anti-forgery token on state-changing requests whenever the chain keeps a session, and never of a request presenting an `Authorization` header. `ENABLED` protects even a chain that keeps no session of its own; `DISABLED` switches the protection off.
+
+| `ultima-nexus.security.filter-chain.frame-options`
+| `DENY`
+| `DENY` blocks all iframing — click-jacking defence. Other values: `SAMEORIGIN`, `DISABLED`.
+
+| `ultima-nexus.security.filter-chain.content-security-policy`
+| `default-src 'self'`
+| Empty disables the header. Override with a project-specific policy.
+
+| `ultima-nexus.security.filter-chain.hsts.enabled`
+| `true`
+| Emit `Strict-Transport-Security`.
+
+| `ultima-nexus.security.filter-chain.hsts.max-age-seconds`
+| `31536000`
+| One year — `hstspreload.org` minimum.
+
+| `ultima-nexus.security.filter-chain.hsts.include-subdomains`
+| `true`
+| Emit `includeSubDomains`.
+
+| `ultima-nexus.security.filter-chain.hsts.preload`
+| `false`
+| Preload list submission is an explicit operational decision — keep off until ready.
+
+| `ultima-nexus.security.filter-chain.jwt.bearer-token-cookie`
+| _(unset)_
+| Name of a cookie accepted as a bearer-token source in addition to the `Authorization` header. See "Accepting a bearer token from a cookie" below.
+
+| `ultima-nexus.security.filter-chain.permit-health`
+| `true`
+| Keeps the actuator health endpoint reachable without a credential. See "The actuator health endpoint" below.
+|===
+
+[#actuator-health]
+=== The actuator health endpoint
+
+The framework's chain replaces the one Spring Boot would install, and Boot's chain is the one that
+leaves health open. So when the actuator is on the classpath, the framework opens the health endpoint
+itself, on both the servlet and the reactive chain. That covers its groups (`/actuator/health/liveness`,
+`/actuator/health/readiness`) and the additional probe paths (`/livez`, `/readyz`) when
+`management.endpoint.health.probes.add-additional-paths` is on. A Kubernetes liveness or readiness probe
+needs no credential.
+
+The paths come from the actuator's own endpoint mapping, so a changed
+`management.endpoints.web.base-path` or a renamed health path is followed. Only health is opened; every
+other actuator endpoint (`/actuator/env`, `/actuator/metrics`, …) still needs a credential. Health shows
+only the overall status unless `management.endpoint.health.show-details` says otherwise, which is
+Spring Boot's own default.
+
+To require a credential for health too:
+
+[source,properties]
+----
+ultima-nexus.security.filter-chain.permit-health = false
+----
+
+[#bearer-token-cookie]
+=== Accepting a bearer token from a cookie
+
+A browser media element (`<audio>`, `<video>`) and a plain download navigation issue their own
+requests and offer no place to put a header. An endpoint secured by a bearer token alone is therefore
+unreachable from them, however correct the client is — which is what a browser client combining a
+generated download endpoint with `@Secured` runs into.
+
+Naming a cookie makes the resource server accept it as a second source:
+
+[source,properties]
+----
+ultima-nexus.security.filter-chain.jwt.bearer-token-cookie = access_token
+----
+
+The `Authorization` header keeps working unchanged and is always tried first, so a client that can
+send a header is unaffected by the presence of a cookie. The cookie is read on safe methods only
+(`GET`, `HEAD`, `OPTIONS`, `TRACE`): the requests it exists for are all safe, and a credential the
+browser attaches unprompted must never authenticate a change — that is what a forged request rides on.
+A state-changing request sends the header. It applies to both stacks — a
+`BearerTokenResolver` on the servlet chain, a `ServerAuthenticationConverter` on the reactive one.
+
+Unset by default, because a cookie is only sound when one origin serves both the client and the API:
+the browser attaches it to requests the application never issued itself. The application issues the
+cookie, and must issue it `HttpOnly` so no script can read it, `Secure` so it never crosses a
+plaintext hop, and `SameSite=Strict` so the browser withholds it from cross-site requests — defence
+in depth on top of the safe-method rule, not a substitute for it.
+
+NOTE: A credential in a query string is deliberately not offered as a third source. It is recorded in
+browser history and in access logs at every hop, which transport encryption does not prevent and a
+short lifetime does not excuse.
+
+The auto-config backs off via `@ConditionalOnMissingBean(SecurityFilterChain.class)`, so an application can supply its own chain (for finer URL authorisation, additional filters, etc.) without flipping the toggle off. The framework deliberately does not configure authentication — JWT resource-server wiring, JWK sources, and form-login flows are explicit application decisions.
+
+== `@Secured` — opt-in authorization
+
+[source,java]
+----
+// Bare: authentication required, no role check.
+@GenerateStack
+@Secured
+public record Public(@Nullable UUID id, String body) {}
+
+// Role mapping per operation category.
+@GenerateStack
+@Secured(readRoles = "USER", writeRoles = "ADMIN", deleteRoles = "OPS")
+public record Order(@Nullable UUID id, BigDecimal total) {}
+
+// Per-operation SpEL override with tenant-aware save.
+@GenerateStack
+@Secured(
+    readRoles = "USER",
+    preAuthorize = @PreAuth(
+        save = "hasRole('ADMIN') and #body.tenantId == authentication.principal.tenantId"))
+public record Document(@Nullable UUID id, UUID tenantId, String name) {}
+----
+
+[cols="1,1,3"]
+|===
+| Attribute | Default | Behaviour
+
+| `readRoles`
+| `{}`
+| Roles allowed to perform read operations (`GET`/`HEAD`/`OPTIONS` on the controller's base path). Enforced at the HTTP-layer security filter chain via an emitted `EntitySecurityContribution` bean; empty falls back to "any authenticated principal".
+
+| `writeRoles`
+| `{}`
+| Roles allowed to perform write operations (`POST`/`PUT`/`PATCH` on the controller's base path, including all bulk and filter-write endpoints). Enforced at the HTTP-layer security filter chain; empty falls back to "any authenticated principal".
+
+| `deleteRoles`
+| `{}`
+| Roles allowed to perform `DELETE` on the controller's base path (including bulk delete). Empty inherits from `writeRoles`. Enforced at the HTTP-layer security filter chain.
+
+| `preAuthorize`
+| `@PreAuth` (all slots empty)
+| Per-operation custom SpEL overrides nested in `@PreAuth`. Emitted as a method-level `@PreAuthorize` on the corresponding handler — runs at method-invocation time, *after* the role matrix has already been enforced at the filter chain. Use for runtime-argument-aware decisions (`#body.tenantId == authentication.principal.tenantId`) that cannot be expressed as URL rules.
+
+| `fieldAccess`
+| `false`
+| Required to be `true` for `@RestrictedField` annotations on the entity's fields to take effect.
+
+| `csrf`
+| `CsrfMode.DISABLED`
+| CSRF protection mode. `DISABLED` is correct for stateless JWT APIs; `COOKIE` or `HEADER` for session-bearing front-ends.
+
+| `cors`
+| `@Cors` (all attributes default)
+| Per-entity CORS opt-in nested in `@Cors`. Leave at default to inherit the application-wide CORS configuration from runtime properties.
+|===
+
+== Operation categories
+
+The `readRoles` / `writeRoles` / `deleteRoles` mapping groups every generated operation handler into one of three categories.
+
+[cols="1,3"]
+|===
+| Category | Operations
+
+| `read`
+| `findById`, `findAll`, `findAllFiltered`, `existsById`, `count`, `countFiltered`, `aggregateFiltered`, `findAllProjected`, `findByIdProjected`, on-the-fly `?fields=` handlers, sub-resource reads.
+
+| `write`
+| `save`, `updateById`, `patchById`, `saveAll`, `updateAll`, `patchAll`, `updateFiltered`, `patchFiltered`, `link`, `unlink`, sub-resource writes.
+
+| `delete`
+| `deleteById`, `deleteAllById`, `deleteFiltered`.
+|===
+
+== Per-operation SpEL — `@PreAuth`
+
+`@PreAuth` is a nested annotation carrying six SpEL slots — one per single-row CRUD operation. Bulk variants inherit the matching single-row slot (`save` covers `saveAll`; `deleteById` covers `deleteAllById` + `deleteFiltered`). The model is "one policy per business intent", not "one policy per HTTP method".
+
+[cols="1,3"]
+|===
+| Slot | Covers
+
+| `findById`
+| `findById`, `findByIdProjected`, sub-resource finders by id.
+
+| `findAll`
+| `findAll`, `findAllFiltered`, `findAllProjected`, on-the-fly `?fields=`.
+
+| `save`
+| `save`, `saveAll`.
+
+| `updateById`
+| `updateById`, `updateAll`, `updateFiltered`.
+
+| `patchById`
+| `patchById`, `patchAll`, `patchFiltered`.
+
+| `deleteById`
+| `deleteById`, `deleteAllById`, `deleteFiltered`.
+|===
+
+SpEL expressions are emitted as written, apart from the `#request` rewrite below. Standard Spring Security context references are available: `authentication`, `principal`, `hasRole('X')`, `hasAnyRole(...)`, `#body` (the controller method's request body), `#id` (the path identifier). Both names are the parameter names of every generated single-resource write handler (`save`, `updateById`, `patchById`, `deleteById`, including the HATEOAS and async variants), so they are the same everywhere; `#body` is canonical. `#request` is the deprecated spelling of earlier documentation: the generator rewrites it to `#body` (outside string literals), so existing expressions keep working. On `patchById` the body is the raw JSON patch document, not a typed request. The framework does not extend the SpEL evaluator — every expression that compiles against Spring Security 7's `MethodSecurityExpressionRoot` compiles against the framework's emission.
+
+== CSRF — `CsrfMode`
+
+[cols="1,3"]
+|===
+| Mode | Use
+
+| `DISABLED` (default)
+| Stateless JWT resource server. The `Authorization` bearer header is the authentication vector and no cookie session is carried, so CSRF is structurally impossible.
+
+| `COOKIE`
+| Same-origin browser front-end that reads an `XSRF-TOKEN` cookie via JavaScript and echoes it back as `X-XSRF-TOKEN`.
+
+| `HEADER`
+| Hybrid mobile / desktop client that retrieves the token via a dedicated `GET /csrf` endpoint and submits it on subsequent mutating requests.
+|===
+
+CSRF mode is a per-entity codegen decision, not a runtime override — flipping the policy at runtime would silently change the contract the client expects.
+
+== CORS — `@Cors`
+
+Per-entity CORS overlay nested inside `@Secured`. CORS is layered: the application-wide policy (driven by `ultima-nexus.cors.*` runtime properties) handles every route by default; `@Cors` opts a single entity out of that default and locks the per-controller routes to an explicit origin / methods / headers / credentials matrix.
+
+The global policy is enforced by a servlet-level `CorsFilter` ordered ahead of Spring Security, so it applies uniformly whether or not the framework's `SecurityFilterChain` is enabled — a credential-less pre-flight `OPTIONS` is answered before the authentication rules run, and the response headers are never emitted twice. The auto-configuration is opt-in: set `ultima-nexus.cors.enabled = true` to register it. A `CorsConfigurationSource` bean carrying the resolved policy is also exposed for components that want it by type.
+
+[source,java]
+----
+@GenerateStack
+@Secured(writeRoles = "ADMIN",
+         cors = @Cors(
+             origins = "https://admin.example.com",
+             methods = { "GET", "POST", "PUT" },
+             allowCredentials = true))
+public record Notification(@Nullable UUID id, String body) {}
+----
+
+The codegen emits a class-level `@CrossOrigin` on the generated `\{Entity}Controller` only when at least one `@Cors` attribute differs from the inherit default (empty array / `allowCredentials = false`). Empty attributes stay absent on the annotation — Spring's `@CrossOrigin` treats an absent attribute as "inherit", which preserves the runtime configuration for that dimension instead of forcing a closed-list stance.
+
+[cols="1,1,2", options="header"]
+|===
+| Configuration shape | Wins for this controller's routes | Notes
+
+| Only `ultima-nexus.cors.*`
+| Runtime CORS source
+| Default — the global `CorsConfigurationSource` bean drives every route uniformly.
+
+| `@Cors(origins = "...")` only
+| Per-entity annotation
+| `methods`, `headers`, `allowCredentials` stay at the runtime defaults; the only overlay is the origin allow-list.
+
+| `@Cors(origins = "...", methods = {...}, allowCredentials = true)`
+| Per-entity annotation
+| Spring's CORS handling (Spring MVC or WebFlux) honours `@CrossOrigin` for this controller before consulting the global source.
+
+| Runtime config sets `allowed-origins = *` AND `@Cors(allowCredentials = true)`
+| Compile-time ERROR
+| The wildcard + credentials pair is rejected by Spring 7 at runtime; the framework surfaces it at compile time rather than at first pre-flight.
+|===
+
+[CAUTION]
+====
+`allowCredentials = true` paired with `origins = {"*"}` is a Spring 7 runtime error (the CORS specification forbids wildcard origins with credentials). The framework surfaces this at compile time on the annotation itself.
+====
+
+[TIP]
+====
+Use the per-entity override sparingly: a separate `@CrossOrigin` per entity means a separate CORS policy per resource — auditable but harder for ops to reason about. The recommended default is one application-wide policy via `ultima-nexus.cors.*`, with `@Cors` reserved for the entities (admin consoles, partner-facing surfaces) that need a different origin allow-list than the rest of the API.
+====
+
+=== Per-environment CORS
+
+The allow-list usually differs by environment — a permissive `http://localhost:5173` in development, a locked-down `https://app.example.com` in production. There is no per-environment bean variant to wire: keep the shared defaults in `application.properties` and override only the dimensions that change in a profile-specific source, letting Spring's relaxed binding merge them.
+
+[source,properties]
+----
+# application.properties — shared defaults
+ultima-nexus.cors.enabled         = true
+ultima-nexus.cors.allowed-methods = GET,POST,PUT,PATCH,DELETE,OPTIONS
+
+# application-dev.properties
+ultima-nexus.cors.allowed-origins = http://localhost:5173
+
+# application-prod.properties
+ultima-nexus.cors.allowed-origins  = https://app.example.com
+ultima-nexus.cors.allow-credentials = true
+----
+
+The single `CorsConfigurationSource` reflects whichever profile is active; the bound values differ, the wiring does not.
+
+=== Per-tenant CORS
+
+When multi-tenancy is enabled (`ultima-nexus.tenancy.enabled = true`), CORS can resolve a different origin allow-list per tenant at request time, so each tenant's browser clients are confined to that tenant's own origins. Opt in with `ultima-nexus.cors.tenant.enabled = true`; the tenant filter establishes the request's tenant first, and the CORS source then looks up that tenant's origins.
+
+The built-in source is a static property map:
+
+[source,properties]
+----
+ultima-nexus.tenancy.enabled            = true
+ultima-nexus.cors.enabled               = true
+ultima-nexus.cors.tenant.enabled        = true
+ultima-nexus.cors.tenant.origins.acme   = https://acme.example.com
+ultima-nexus.cors.tenant.origins.globex = https://globex.example.com
+----
+
+A request whose tenant has configured origins gets a CORS policy with the application-wide methods, headers, credentials, and max-age but the tenant's own origin allow-list; a request with no tenant bound, or a tenant with no configured origins, falls back to the application-wide `allowed-origins`. Only the origin dimension is tenant-scoped — the rest of the policy stays global and auditable.
+
+For origins that live in a database or a tenant registry rather than static properties, supply a `TenantCorsOriginResolver` bean; the framework wraps it in a per-tenant cache so the lookup runs once per tenant, not once per request.
+
+=== Security headers
+
+Application-global, configured through the `SecurityFilterChain` described above. There is deliberately no per-entity opt-out for headers — different `Strict-Transport-Security` / `Content-Security-Policy` / `X-Frame-Options` values per controller would confuse browsers and ops both. Override values per environment with the `ultima-nexus.security.filter-chain.*` property family (see the property table in the "The default `SecurityFilterChain`" section above).
+
+== Field-level authorization — `@RestrictedField` + `MaskStrategy`
+
+Per-field read / write authorization with optional value masking. Opt in at the type level via `@Secured(fieldAccess = true)`, then annotate individual record components with `@RestrictedField`.
+
+[source,java]
+----
+@GenerateStack
+@Secured(readRoles = "USER", fieldAccess = true)
+public record Employee(
+    @Nullable UUID id,
+    String name,
+    @RestrictedField(roles = "ADMIN", mask = MaskStrategy.LAST_FOUR)
+    String taxId,
+    @RestrictedField(roles = "PAYROLL", onRead = true, onWrite = false)
+    BigDecimal salary) {}
+----
+
+[cols="1,1,3"]
+|===
+| Attribute | Default | Behaviour
+
+| `roles`
+| (required)
+| Roles that may see (when `onRead = true`) and / or write (when `onWrite = true`) this field.
+
+| `onRead`
+| `true`
+| When `true`, unauthorized reads apply the `mask` strategy on the response DTO.
+
+| `onWrite`
+| `true`
+| When `true`, unauthorized writes return HTTP 403 with an RFC 9457 ProblemDetail when the request body explicitly populates the field.
+
+| `mask`
+| `MaskStrategy.EXCLUDE`
+| Masking strategy applied on unauthorized reads — only fires when `onRead = true`.
+|===
+
+[cols="1,3"]
+|===
+| Strategy | Behaviour
+
+| `EXCLUDE` (default)
+| Field is omitted from the response body entirely. The generated response record carries `@JsonInclude(JsonInclude.Include.NON_NULL)` so a `null` value (the masking guard's output) never serializes.
+
+| `FULL`
+| Field value is replaced by `"***"`.
+
+| `LAST_FOUR`
+| Field value keeps only the last four characters of the original (`"***1234"`). Typical for account numbers, card numbers, or government identifiers.
+
+| `DOMAIN_ONLY`
+| Email-shaped value: the local part is redacted, the `@domain` suffix is preserved (`"***@example.com"`). Falls back to `FULL` when the value contains no `@`.
+
+| `LENGTH_ONLY`
+| Field value is replaced by a sequence of asterisks whose length matches the original value's length.
+|===
+
+[[masked-value-never-written-back]]
+=== A masked value is never written back
+
+A caller who cannot read a field receives its mask. Saving that read-model again would store the mask in place of the real value, so a create, replace or patch of an `onWrite = false` field whose value *equals the mask the caller would read* is refused with `400 Bad Request` naming the field; the stored value is left as it was. Every `MaskStrategy` that yields a value (`FULL`, `LAST_FOUR`, `DOMAIN_ONLY`, `LENGTH_ONLY`) is a fixed point of itself, so the check masks the incoming value with the same `MaskApplier` the read side uses and compares: `"***6789"` is refused, `"987654321"` is not. Nothing else changes: a caller holding one of the field's roles reads the real value and may write whatever it likes, a different value from a caller who reads the mask is stored, and `EXCLUDE` has no mask to echo (the field is simply absent from what the caller read).
+
+The refusal is part of the same write guard on every surface: the serializer guard (REST, and the typed client calling it), the shared `RestrictedFieldWrites` check that the command line, broker messages (single and bulk) and the generated Vaadin and htmx forms run — for these, as the principal the surface acts for (see <<restricted-fields-every-surface>>); the generated forms do not offer the masked field when a viewer who reads it masked edits a stored row, so saving another field keeps the stored value, and a hand-crafted submission carrying the mask is refused (`400` on htmx, a notification on Vaadin). An entity exposed over GraphQL cannot carry restricted fields at all (`@Secured(fieldAccess = true)` is refused at compile time there), and gRPC refuses it too. The typed client's own wire exchange (`ClientWire`) is exempt in both directions: it decodes what the server sent and encodes what its caller holds, and the server applies the guard to the request.
+
+[NOTE]
+====
+`@RestrictedField` on a field is silent unless the enclosing type carries `@Secured(fieldAccess = true)`. The framework emits a compile-time warning when a field carries `@RestrictedField` but the type does not.
+====
+
+[[restricted-fields-every-surface]]
+=== A restricted field on every write surface
+
+The serializer guard covers every body that is deserialized as a request DTO — REST, and the typed client calling it. The other write surfaces hand the model to the service without that step, so each of them checks the entity's write-restricted fields itself, against one shared definition, as the principal the surface acts for:
+
+[cols="1,2,3"]
+|===
+| Surface | Acting principal | Refused write
+
+| REST
+| The authenticated request principal.
+| `403` for a field supplied without its role.
+
+| Vaadin and htmx forms
+| The signed-in viewer (`UiViewerSource`).
+| The field is not rendered for the viewer; a submission carrying it anyway is refused (`403` on htmx, a notification on Vaadin) before the service is called. A field the viewer reads masked is refused (`400`) when the submission carries the mask back.
+
+| Compose screens
+| The `ViewerRoles` the app passes in.
+| The field is not drawn; the typed client's request is refused by the REST guard.
+
+| Command line
+| The configured `ultima-nexus.cli.principal` (a `CliPrincipal`).
+| The command fails with a non-zero exit code and writes nothing; so does a command carrying the mask of a field the principal reads masked.
+
+| Broker messages
+| The configured `ultima-nexus.messaging.consumer.principal` (a `MessagingPrincipal`).
+| The command fails — a `RestrictedFieldWriteException` — and the binder's retry and dead-letter handling applies.
+
+| Scheduled tasks
+| The configured `ultima-nexus.schedule.principal` (a `SchedulerPrincipal`).
+| Row ownership only: a run acts as the principal, and a write it may not make is refused with a `RowOwnershipViolationException`.
+|===
+
+A command line, a broker message and a scheduled run carry no principal the application could trust, so each writes as a principal the deployment names explicitly. Unconfigured, that principal holds no role: such a surface writes no restricted field rather than every one.
+
+The same principal is the subject row ownership (`@OwnedBy`) sees: each command or message runs with it bound as the acting principal and the previous one is restored afterwards, so such an entity is read and written in the principal's own scope and in no other subject's. The reactive message consumers pass the principal's scope to the reactive ports explicitly instead of binding a context, which Reactor would not carry across threads.
+
+[#scheduled-tasks-and-ownership]
+=== Scheduled tasks and ownership
+
+A scheduled run has no signed-in user either: the clock starts it. A task that reaches an `@OwnedBy` entity through its service therefore runs as the principal named by `ultima-nexus.schedule.principal`, bound for the duration of each run (due or requested) exactly as for a command or a message, and restored afterwards, even when the task fails:
+
+[source,properties]
+----
+ultima-nexus.schedule.principal.name = housekeeping
+ultima-nexus.schedule.principal.roles = COURIER
+----
+
+The task then owns what it files and reaches only the rows that principal owns; a write it may not make fails the run with a `RowOwnershipViolationException`, which the run record reports. Unconfigured, the principal holds no role and owns nothing, so the task reaches only the rows the ownership policy shares and every other write to an owned entity is refused: a schedule never reaches an owned entity unscoped. The binding is the thread-bound security context, so it applies to blocking tasks on a servlet or non-web application. On a reactive web application a scheduled task reaches an owned entity through the scope-taking reactive ports and passes the scope itself; an unscoped reactive call is refused.
+
+A restricted field that every new record needs — it declares a presence constraint, or it is a non-null value — decides who can create the entity at all: a caller without the role can neither supply the field nor leave it out. A REST create without it answers `400 Bad Request` naming the field (see xref:validation.adoc#fields-required-on-create[Fields a create must carry]), the command line and broker messages report a create without it as a missing field naming it, and the forms tell a viewer lacking the role that they cannot create the record instead of offering a save. See xref:cli.adoc[the command line], xref:transports.adoc#_message_driven_input[message-driven input] and xref:frontend.adoc#_fields_only_some_roles_may_write[the generated frontend] for each surface.
+
+[#background-jobs-and-ownership]
+=== Background jobs — acting as a system actor
+
+A background job has no signed-in user either, and a handler that needs to write through a generated service must not fall back to hand-written SQL that states `owner IS NULL` itself. Declare a system actor — a name and the roles it may use — and run the service call as it:
+
+[source,properties]
+----
+ultima-nexus.security.system-actors.tagger.roles = TAGGER
+----
+
+[source,java]
+----
+public Flow.Publisher<Void> handle(final Job job) {
+
+    return ReactorFlow.toFlow(ReactorFlow
+        .toMono(actors.as("tagger", () -> tags.save(new Tag(null, job.payload(), null))))
+        .then());
+}
+----
+
+`ReactiveSystemActorRunner.as(name, work)` serves the reactive stack and `SystemActorRunner.call(name, work)` (or `run`) the blocking one. The generated service then validates the row, publishes its events, records history and applies the ownership rules to the actor exactly as to a person holding the declared roles. On the reactive stack the unscoped operations of an owned service (`save`, `findById`, `findAll`, `updateById`, `deleteById`, `existsById`, `count`, `aggregate`, `applyPatchById`, `updateByIdIf`) resolve the actor's scope from the Reactor context when a system actor acts, and behave exactly as before for every other caller; the paged listing `findAllPage` still takes its scope as an argument. An actor holding a role in the entity's `sharedRoles` stores shared rows, with no owner; any other actor stores the rows it writes owned by `system:<name>`, and a call with nobody acting stores them with no owner.
+
+The actor is deliberately narrow:
+
+* *Opt-in and declared.* Only names under `ultima-nexus.security.system-actors` can be run as; any other name fails with the declared names listed, and an application that declares none has no system actor. A name holds letters, digits, `.`, `_` and `-`, and at least one role is required, so an actor never silently holds nothing or everything.
+* *A principal of its own.* The acting principal is named `system:<name>`, so rows and history entries it writes are attributable to it and no person's login can collide with it. Its `Principal` carries the claim `SystemActor.CLAIM`, which a token can never carry.
+* *Audited.* Every entry is logged at `INFO` on the `dev.daymor.ultimanexus.jvm.audit.system-actor` logger with the actor and its roles, and a failure at `WARN`. On the blocking stack the MDC key `system.actor` holds the principal name meanwhile.
+* *Not reachable from a request.* No filter, token converter or login builds the actor's authentication; only the runners do, from a declared actor, in process. A runner also refuses to run while a person is the acting principal, so code serving a request cannot lift itself into an actor.
+* *Scoped to the call.* The previous security context is restored when the work ends, also when it fails; on the reactive stack the actor lives in the Reactor context of that one subscription.
+
+On the blocking stack the actor is bound to the calling thread, so the work must not hand the service call to another thread.
+
+[[row-ownership]]
+== Row-level ownership — `@OwnedBy`
+
+`@Secured` expresses *which role* may reach an endpoint. It has no way to express *whose row*. An entity holding per-person data and carrying only `@Secured(readRoles = "USER", writeRoles = "USER")` is therefore readable and deletable by every other user with that role — the role matches, and nothing narrows the rows.
+
+`@OwnedBy` is the missing peer. It names the property holding the owner, and every generated filtered query gains that property as a conjunct:
+
+[source,java]
+----
+@GenerateStack
+@Secured(readRoles = "LISTENER", writeRoles = "LISTENER")
+@OwnedBy(value = "owner", sharedRoles = "ADMIN")
+public record Note(@Nullable UUID id, String text, @Nullable String owner) implements Identifiable<UUID> {}
+----
+
+=== Shared rows — a null owner
+
+A row whose owner is `null` is **shared**: readable by everyone the role matrix admits, and writable only by a caller holding one of `sharedRoles`. That is what lets one table hold both a curated common set and each caller's own rows, instead of needing two tables for one concept.
+
+`sharedReadable = false` makes the owner mandatory for reads too, so an unowned row is invisible to everyone — the right setting when an unowned row is a defect rather than a shared one.
+
+[[published-rows]]
+=== Publishing rows to other subjects — `publishedProperty`
+
+A shared row (null owner) is the administrators' common set. To let an *owner* show one of their own rows to everybody else, name a boolean property in `publishedProperty`:
+
+[source,java]
+----
+@GenerateStack
+@Secured(readRoles = "LISTENER", writeRoles = "LISTENER")
+@OwnedBy(value = "owner", sharedReadable = false, publishedProperty = "shared")
+public record Playlist(@Nullable UUID id, String name, String owner, @Nullable Boolean shared) {}
+----
+
+A row whose flag is `true` is **readable** — listed, counted, aggregated, fetched by id and reached through links — by every *authenticated* caller the role matrix admits, in addition to its owner. It is **read access only**: replacement, patch, delete, bulk and filtered writes address the owner's own rows, so another subject who can see a published row still gets `404` when they try to change or remove it. The flag is an ordinary property: the owner flips it through the same generated update as any other field, and nobody else can.
+
+* The property must be a scalar `boolean` or `Boolean` of the entity itself, stored as a column of its own table; anything else is a compile error. Declare it `Boolean` (nullable): a column added to a table that already exists must be nullable (see xref:migrations.adoc[migrations]), and an absent value reads as not published.
+* An anonymous request never reaches a published row: publishing is visibility between signed-in subjects, not publication to the open web.
+* Every store enforces it identically: JPA, R2DBC, Spring Data JDBC and jOOQ.
+* Link surfaces to a published target read it too (a published row can be listed through a link); linking still needs the right to change the target.
+* The generated screens need nothing extra: the flag is a boolean field the owner edits, and rows of another owner are already rendered read-only because the screens follow the owner rule.
+
+Non-goals: no groups (publishing is all-or-nothing among signed-in subjects; to open a row to *named* subjects use <<read-grants,read grants>> below); no write sharing; no public (unauthenticated) visibility.
+
+[[read-grants]]
+=== Opening a row to a named subject — `readableVia`
+
+Publishing shows a row to everybody. To show it to one *named* person, model the grant as an entity of its own — a share, an invitation — and declare it on the owned entity:
+
+[source,java]
+----
+@GenerateStack
+@PersistR2dbc // or JPA (the default), @PersistJdbc, @PersistJooq
+@Secured(readRoles = "LISTENER", writeRoles = "LISTENER")
+@OwnedBy(value = "owner", sharedReadable = false, publishedProperty = "shared",
+    readableVia = @ReadGrant(entity = PlaylistShare.class, targetProperty = "playlist",
+        subjectProperty = "invitee", whenProperty = "status", whenValues = "ACCEPTED"))
+public record Playlist(@Nullable UUID id, String name, String owner, @Nullable Boolean shared) {}
+----
+
+`@ReadGrant` names the grant entity (`entity`), its to-one relationship to the owned entity (`targetProperty`), the property holding the subject (`subjectProperty`) and, optionally, the status the grant holds in (`whenProperty` and `whenValues`). The generated predicate of `Playlist` then reads `owner = :me OR published OR id IN (rows granted to :me)`, for the list, the count, the lookup by id, the link and sub-resource reads, the aggregates and the rows of every entity <<owned-through,owned through>> `Playlist`.
+
+* **Read only.** Replacement, patch, delete and the filtered or bulk writes address the owner's rows, so a grantee gets `404` when they try to change or remove a row they read through a grant. Children that inherit the parent's ownership (`@OwnedThrough`) inherit the grant, read only too.
+* **Immediate.** The grants of the caller are looked up every time a scope is resolved, not cached: deleting the grant row, or moving it out of `whenValues` (a revoked or declined share), removes the access on the next call. The lookup costs one indexed query per resolution on an entity that declares a grant, so index the grant entity's subject column.
+* **Roles still apply.** A grant narrows nothing the role matrix refused: a grantee needs the entity's `readRoles` like everybody else. An anonymous request never reaches a granted row.
+* **Validated at compile time.** The processor refuses, with an error naming the declaration, a grant entity that is not a type of the compilation or not stored by the same backend as the owned entity, a grant entity without its own `@OwnedBy`, a property that does not exist on it, a `targetProperty` that is not a reference to the owned entity, a `whenProperty` without `whenValues`, and a value the status enum does not declare.
+* **Every relational store resolves them the same way.** The caller's granted ids are resolved once each time the scope is resolved and joined to the predicate as `id IN (...)`, by the store's own lookup: R2DBC reads the grant entity through its template, JPA through a criteria query on the entity manager, Spring Data JDBC through the aggregate operations and jOOQ through a `DSLContext` over the grant table's columns. The lookup beans (`\{Entity}GrantLookup` on the blocking stores, registered automatically on R2DBC) are collected by `PrincipalOwnershipResolver`; a grant no lookup answers for fails the request instead of serving the caller without it. The grant entity must be stored by the same backend as the owned entity. That backend is read the way the stack reads it: the entity's own `@PersistR2dbc`, `@PersistJpa`, `@PersistJdbc` or `@PersistJooq` annotation, otherwise the build's default (the `ultimanexus.persist.default` processor option the application bundle sets). An application whose archetype already selects R2DBC therefore needs no store annotation on the grant entity or the owned one.
+* **The change feed** (`@ExposeStream`) delivers the events of a granted row to its grantees too, and stops when the grant is revoked: see xref:stream.adoc#owned-entities[Owned entities]. On the reactive stack a stream already open keeps the grants it was opened with until the client reconnects.
+* **Re-sharing is refused.** A row that is itself a grant (named by some `@ReadGrant(entity = ...)`) validates its reference to the shared row against the *writable* scope, the owner's, never the read scope: a grantee, or a reader of a published row, who tries to create a share naming a row they only read gets `404`. A grant counts only when its issuer (the grant entity's own `@OwnedBy` owner) is the owner of the row it points at, so a share forged by anybody else opens nothing. The grant entity therefore needs a direct `@OwnedBy`.
+
+[[read-grant-preview]]
+=== Showing a few fields before the grant opens the row — `previewValues` and `previewFields`
+
+An invitation inbox has to show *what* it invites to (a playlist's name) before the invitee accepts, yet the row stays closed until then. Declare the preview on the same grant:
+
+[source,java]
+----
+@OwnedBy(value = "owner", sharedReadable = false,
+    readableVia = @ReadGrant(entity = PlaylistShare.class, targetProperty = "playlist",
+        subjectProperty = "invitee", whenProperty = "status", whenValues = "ACCEPTED",
+        previewValues = "INVITED", previewFields = "name"))
+public record Playlist(@Nullable UUID id, String name, String owner) {}
+----
+
+While the grant row is in one of the `previewValues`, the subject it names reads the `previewFields` of the row, and nothing else, through a surface of its own:
+
+[cols="2,3"]
+|===
+| Endpoint | Answers
+
+| `GET /playlists/previews` | the previews the caller holds, as `PlaylistPreview` records
+| `GET /playlists/\{id}/preview` | one preview, `404` for any row the caller does not preview
+|===
+
+`PlaylistPreview` is generated next to the entity's response record and holds the identifier and the preview fields, so a field outside the preview has no place on the wire. The typed Java client carries `findAllPreviews()` and `findPreviewById(id)`, and the multiplatform client the same two methods and a `PlaylistPreview` Kotlin model.
+
+* **A separate surface, not a mode of the ordinary reads.** The row stays closed (`404`) on every ordinary endpoint while the grant is only a preview, so no filter, sort, aggregate, relationship or search can be used to probe a field outside the preview. The ordinary predicates of all four relational stores are unchanged.
+* **Server side on every store.** The grants in a preview state are found by the same store lookup as the open ones (R2DBC, JPA, Spring Data JDBC, jOOQ), with the same issuer check, and the preview fields are read by that lookup from the owned entity's table. Nothing but the identifier and the preview fields is returned by it.
+* **The preview ends where the row opens.** Once the grant row moves into `whenValues` (the invitee accepted) the row is read in full through the ordinary endpoints and leaves the preview list; a declined or revoked share ends the preview as well, on the next request. A row the caller already reads in full through any other grant is never part of the preview.
+* **Only the grantee.** The owner, strangers and anonymous callers get an empty list and `404`. Roles still apply: the previews are served under the entity's `readRoles`.
+* **Validated at compile time.** `previewValues`, `previewFields` and `whenProperty` go together; a preview value must not also be a `whenValue`, must be a constant of the status enum, and every preview field must be a scalar property of the owned entity (relationships cannot be previewed). Every grant of an entity that declares a preview names the same fields.
+* **REST only.** The preview endpoints are generated for entities exposed over REST (blocking or WebFlux); the list is not paged, as an inbox is small.
+
+[[two-party-entities]]
+=== A second subject on the row — `alsoReadableBy`
+
+An invitation has two people in it: the inviter, who creates and revokes it, and the invitee, who must list it, read it and accept or decline it. `@OwnedBy` has one owner property, so name the other one:
+
+[source,java]
+----
+@OwnedBy(value = "inviter", sharedReadable = false, alsoReadableBy = "invitee")
+@StateMachine(field = "status")
+@Transition(from = "INVITED", on = "accept", to = "ACCEPTED", by = TransitionBy.PARTY)
+@Transition(from = "ACCEPTED", on = "revoke", to = "REVOKED", by = TransitionBy.OWNER)
+public record PlaylistShare(@Nullable UUID id, Playlist playlist, @Nullable String inviter, String invitee,
+    ShareStatus status) {}
+----
+
+The row is then **readable** — listed, counted, fetched by id — by the subject in `inviter` *and* by the subject in `invitee`. What the invitee may **do** is decided per transition (see xref:statemachine.adoc#transitions-by-party[Who may drive a transition]); creating, replacing, patching and deleting the row stay with the owner, and a stranger gets `404` throughout.
+
+* The property must be declared on the entity itself, differ from the owner property and be the same kind as it (both scalars or both to-one relationships): the authenticated subject is compared against both.
+* Like `readableVia`, it is generated for every relational store (R2DBC, JPA, Spring Data JDBC and jOOQ) and refused with a compile error on any other adapter. Children owned through the entity (`@OwnedThrough`) read through the second subject and the grants of their parent.
+* Combine it with `readableVia` on the shared entity (`Playlist` above) to get the whole sharing flow: invite, accept, read, revoke.
+
+=== What is generated
+
+Two beans per owned entity:
+
+* `\{Entity}EntityOwnershipContribution` — the declaration carried to runtime as data (owner path, shared roles, shared-readable). Keeping it as data rather than as generated branches is what lets one resolver serve every owned entity.
+* `\{Entity}OwnershipSpec` — resolves the predicate per request. A generated repository is an interface whose `customSpec()` takes no arguments, so it cannot hold an injected bean; this publishes itself through a static holder, the same shape the custom-spec resolver already uses.
+
+The predicate is then AND-ed into the repository's `customSpec()`. When the entity also has a hand-written custom spec, the two compose as `owned.and(custom)` — a custom spec can never *widen* the rows an owned entity exposes.
+
+Both beans are emitted for every owned entity, whatever operations it lists and whether or not it declares `@Queryable`: the persistence adapter reads the rows of an owned entity through `\{Entity}OwnershipSpec`.
+
+[[owned-page]]
+=== The page of an owned entity needs no `@Queryable`
+
+A page is the one read that takes no row address, so the owner predicate can only reach it through the filter chain (`findAll(FilterRequest, FindAllQuery)`, narrowed by the repository's `customSpec()`). An owned entity that serves a page (`FIND_ALL`) on JPA, Spring Data JDBC or jOOQ therefore always gets that chain, even when it declares no `@Queryable` and lists its operations explicitly:
+
+[source,java]
+----
+@GenerateStack(operations = { CrudOperation.SAVE, CrudOperation.FIND_BY_ID, CrudOperation.FIND_ALL, CrudOperation.DELETE_BY_ID })
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+@Secured(readRoles = "USER", writeRoles = "USER")
+@OwnedBy("owner")
+public record Note(@Nullable UUID id, String text, @Nullable String owner) implements Identifiable<UUID> {}
+----
+
+The implied chain carries the owner narrowing and nothing else: it adds no filterable property, no `/count` route, no `/aggregate` route and no `?fields=` route. Declare `@Queryable` (or a `COUNT` or `AGGREGATE` operation) to publish those; the page is narrowed the same way either way. The example `example-spring-account` declares `Note` exactly as above, and `OwnedNotesFT` proves that a second account's list holds none of the first account's notes. The reactive stack narrows its page in its own owned find-all port and needs nothing implied.
+
+The ad-hoc `?fields=` projection and the named projections (`@Queryable(projections = ...)`) of an owned entity read the table directly, so the generated code joins the entity's read predicate to them (named projections: `GET /notes/summaries` and `GET /notes/\{id}/summary` answer the same way, `NoteNamedProjectionOwnershipFT`). For `?fields=`: `GET /notes?fields=text` lists only the caller's rows, and `GET /notes/\{id}?fields=text` answers `404` for another caller's row exactly as for an absent one (`NoteFieldsProjectionOwnershipFT`). A request filter can only narrow that predicate further, never widen it.
+
+=== Who the owner is — `OwnershipResolver`
+
+The default `PrincipalOwnershipResolver` matches the owner column against the authenticated principal's own name. An application whose owner column holds something else — an account row's surrogate key, a customer number — declares its own `OwnershipResolver` bean, and every generated query on every owned entity follows it with no regeneration.
+
+[IMPORTANT]
+====
+An implementation must resolve an anonymous request to a scope admitting nothing but the shared rows the policy allows. Returning an unrestricted scope because no subject was bound would defeat the capability at exactly the moment it matters. The shipped resolver does this; a replacement must too.
+====
+
+=== Writing a row — the owner is decided, not accepted
+
+A create, a replacement (`PUT`) and a patch each store a whole row, owner included, so none of them takes
+the owner from the request as given. The framework supplies it from the caller's own scope, and refuses a
+row that names somebody else:
+
+* **The body names no owner** — the ordinary case. The row becomes the caller's own, so a client never has
+  to know its own owner value. The exception is a caller holding a `sharedRoles` role: for them an omitted
+  owner means *shared*, and the row is stored unowned. The same empty field therefore means "mine" to an
+  ordinary caller and "everyone's" to an administrator, which is the distinction `sharedRoles` draws.
+* **The body names the caller's own owner** — accepted unchanged.
+* **The body names a different owner** — refused with `403` (`RowOwnershipViolationException`). It is not
+  silently rewritten to the caller's own: answering `201` for something other than what was asked is worse
+  than refusing it.
+
+[IMPORTANT]
+====
+This is the write-side peer of the read narrowing and it has to be asked separately. Narrowing reads keeps
+a caller from *seeing* another subject's rows; it says nothing about whether they may *create* one. Without
+the check a caller could file a row under another subject — invisible to the creator, unexplained to the
+owner — move their own row there later with a replacement, or clear the owner and publish to everybody the
+shared rows reach.
+====
+
+=== Changing and removing a row — only the rows the caller may write
+
+Reading a shared row and changing it are different permissions. A replacement, a patch and a delete address
+a row by id only within the caller's *writable* rows: their own, plus the shared rows when they hold a
+`sharedRoles` role. Another subject's row, or a shared row the caller may only read, is absent to the write
+and answers `404` — the same answer an unknown id gives, so the refusal confirms nothing. A create naming the
+id of such a row is refused the same way rather than overwriting it.
+
+[[reads-do-not-throw]]
+=== Reads do not throw
+
+An out-of-scope row is simply *absent*: a lookup by id answers `404` exactly as it would for an id that never existed. Distinguishing "not yours" from "not there" on a read would let a caller enumerate rows they cannot see.
+
+The same holds for every other way of naming one row. The `by-business-key` lookup of an owned entity's `@BusinessKey` (see xref:annotations.adoc#business-key-lookup[Generated business-key lookup endpoint]) finds the key only among the rows the caller may read, in the same query: another subject's row answers `404` to a caller who knows or guesses its key, exactly as for a key no row carries. This holds on every store: JPA joins the key to the entity's read scope in one criteria query, Spring Data JDBC and jOOQ join the key's equality to the owner scope in one statement, and the reactive R2DBC lookup takes the caller's scope as an argument and narrows by it.
+
+A write *naming* an owner the caller may not store — somebody else, or no owner at all without a `sharedRoles` role — raises `RowOwnershipViolationException`, which maps to `403`: the caller asked for something specific that they may not have, and refusing it discloses nothing they did not send.
+
+=== Files, history and every other route on a row
+
+The routes that hang off a row are exactly as visible as the row. The file routes of an owned entity's
+`@StoreFile` attachments (see xref:file-storage.adoc#owned-files[Files of an owned row]) and its `@History` trail
+read the row through the entity's own by-id read before they serve or change anything, so another subject gets
+`404` on them as on the row itself. Both therefore need the `FIND_BY_ID` operation, which the processor enforces.
+
+=== Composition with a caller's filter
+
+The owner predicate is a conjunct of the *whole* request, not another filter directive. A caller-supplied `FilterRequest` may combine its own criteria with `OR`, and an owner check placed inside that disjunction would widen the result rather than narrow it. Composing at the query seam is what keeps `field = a OR field = b` scoped to the caller's own rows.
+
+NOTE: Ownership is independent of `@Secured` — an entity may narrow its rows to their owner without naming a role. The two annotations answer different questions and either works alone.
+
+=== Bulk writes — every row, decided before the first write
+
+`@Bulk` writes on an owned entity follow the same rules item by item, and a request carrying one row the caller
+may not write is refused *as a whole*, writing nothing:
+
+* **Bulk create** (`POST /bulk`) claims every item as a single create does — an item naming no owner becomes the
+  caller's own (or stays shared for a `sharedRoles` holder), and an item naming another owner refuses the whole
+  request with `403`.
+* **Bulk update, patch and delete** (`PUT`/`PATCH`/`DELETE /bulk`) require every addressed row to be one the caller
+  may change. An id naming another subject's row, a shared row the caller may only read, or no row at all refuses
+  the whole request with `404`; a patch moving a row to an owner the caller may not write refuses it with `403`.
+* **Filtered writes** (`PUT`/`PATCH`/`DELETE` with a filter) only ever match the caller's writable rows — the
+  narrowing joins the whole query, so a filter combining its criteria with `OR` cannot reach past it — and the
+  update template or each patched row is claimed as a single write is. A refused claim rolls the whole write back.
+
+Every one of those decisions is taken for every item, in one read-only transaction, *before* the first row is
+written. That is what makes the refusal all-or-nothing whatever the request's transaction strategy: under the
+default `PARTIAL` strategy each item commits on its own, so a refusal found only when the third item is written
+would leave the first two applied. Batch APIs that address resources by name conventionally fail as a whole when
+one resource is missing or forbidden (Google API Improvement Proposals 233–235), and a row the caller may not
+change is exactly that. Each item is still narrowed again as it is stored, so a row whose owner changed in between
+is refused rather than overwritten.
+
+[NOTE]
+====
+An unowned entity's bulk delete *skips* an unknown id. An owned entity's cannot: skipping an unknown id while
+refusing a foreign one would tell the two apart and let a caller learn which of another subject's rows exist. An
+owned bulk delete therefore refuses a request naming any id it cannot delete, known or not.
+
+A bulk create carrying the id of a row the caller cannot even read is refused by the store for that item alone,
+as a single create is, since the service cannot distinguish it from an unused id without disclosing the row. Send
+`Prefer: handling=strict` or choose `ALL_OR_NOTHING` to make that case atomic too.
+====
+
+The reactive stack serves no bulk or filtered-write endpoints, so `@Bulk` on an R2DBC entity adds nothing there
+for ownership to narrow.
+
+=== Where ownership is enforced
+
+Every relational store enforces the same declaration: the JPA, R2DBC, Spring Data JDBC (`@PersistJdbc`) and
+jOOQ (`@PersistJooq`) output adapters narrow every read and every write — by id, in bulk and by filter — and
+answer with the same statuses. Moving an owned entity between stores changes how its rows are kept, never whose
+they are.
+
+The enforcement lives in the use-case service and the output adapter, below every transport, so it holds on
+each transport that drives them: REST, and gRPC on the blocking stack (see
+xref:grpc.adoc#grpc-row-ownership[Row ownership over gRPC]). A reactive entity exposed over gRPC is refused,
+because the call carries no reactive security context to resolve the owner from.
+
+On the JDBC and jOOQ stores the generated adapter reads the caller's scope from the entity's
+`\{Entity}OwnershipSpec` bean — the one its service decides a stored row's owner against — and:
+
+* **Reads** — a lookup and an existence check carry the owner condition next to the id; a page, its total, a
+  count and an aggregate join it to the caller's filter as a conjunct of the whole query, so a filter combining
+  its criteria with `OR` cannot reach past it. A row out of scope is absent (`404`).
+* **Changes and removals by id** let the database decide whether the row is in the caller's *writable* rows in
+  the statement that changes it, never in a check made before it — a row changing owner in between can
+  otherwise be written as if it were still the caller's. jOOQ puts the writable scope in the `UPDATE` / `DELETE`
+  itself and reads the affected-row count; JDBC first locks the row within the scope (`SELECT … FOR UPDATE`)
+  and then writes it. A change or removal that matched no row answers `404` — a delete never reports success
+  for a row it left in place.
+* **A create naming the id of a row outside the writable rows** is refused with `404`: on jOOQ the upsert's
+  `ON CONFLICT … DO UPDATE` carries the writable scope, so it leaves that row untouched; on JDBC the row is
+  locked within the scope before the update.
+
+The same holds on the other stores: the JPA adapter locks an owned row within the writable scope
+(`PESSIMISTIC_WRITE`) before it changes or removes it, and the R2DBC adapter writes an update in one `UPDATE`
+carrying the scope and reports a delete that removed nothing as `404`. On an entity with `@Version`, an update
+that matched nothing because the version was stale still answers `409 Conflict`, and one whose row lies out
+of reach answers `404`.
+
+[source,java]
+----
+@PersistJdbc
+@GenerateDto(mode = GenerateDtoMode.NONE)
+@GenerateStack
+@Queryable(filterable = true)
+@Secured(readRoles = "USER", writeRoles = "USER")
+@OwnedBy(value = "owner", sharedRoles = "ADMIN")
+public record Bookmark(@Nullable UUID id, String title, @Nullable String owner) {}
+----
+
+Where the generated code would accept the declaration and apply it nowhere, the processor refuses it at compile
+time instead:
+
+* **A JPA entity with no generated DTO** — without `@GenerateDto` the repository is itself the output port,
+  so there is no adapter to narrow a lookup or refuse a create naming another subject's id. Add
+  `@GenerateDto`.
+* **A JDBC or jOOQ entity whose owner is a relationship**, or is reached through one (`@OwnedBy("account.id")`)
+  — those adapters compare the owner against a column of the entity's own table. Declare the owner as a scalar
+  property, or store the entity with JPA or R2DBC.
+* **A JDBC or jOOQ entity that is owned and declares a to-many relationship, or that reads or links an owned
+  type through a relationship surface** (`FIND`, `COUNT`, `EXISTS`, `LINK`, `SUB_RESOURCE`) — those surfaces
+  read and link the related rows by id alone, so a caller could list, link or point at another caller's rows
+  through them. Store such an entity with JPA or R2DBC, whose link surfaces are narrowed by the target's
+  ownership (see below). A plain to-one reference to an owned type is accepted on every store: see
+  <<references-to-owned-rows,References to an owned row>>.
+
+These refusals hold for a Kotlin `@GenerateStack` class and for an entity declared inside `@GenerateApplication`
+exactly as for a Java record: every front end reads the declaration through the same reader and runs the same checks,
+so `@OwnedBy` and `@OwnedThrough` narrow the rows of an application's inner entity like those of a top-level one.
+
+Whatever `@Bulk` writes a JDBC or jOOQ entity supports are carried by those same narrowed statements, item by
+item; neither store serves filtered bulk writes.
+
+[[links-to-owned-type]]
+=== Links to an owned type
+
+A `@Relationship(generate = LINK)` whose target declares `@OwnedBy` acts on the target's rows from the other
+side of the association: listing a track's tags returns tag rows, and linking a tag to a track changes how
+that tag is used. The link surface is therefore narrowed by the *target's* ownership:
+
+* **Listing and counting** the linked targets return only the ones the caller may read.
+* **Linking and unlinking** need the right to change the target — the caller's own, or a shared one with a
+  `sharedRoles` role. Another subject's target, or a shared one the caller may only read, answers `404`.
+* **The inverse read** (`GET /tags/\{id}/tracks`, see xref:ROOT:annotation-processors.adoc[inverse reads])
+  answers the empty page for a target the caller cannot read.
+* **The path rule** for `/tracks/*/tags` takes the *target's* write roles rather than the owner's, in its
+  own security contribution. A listener may tag a track with their own tag although only an administrator
+  edits tracks; which tags they may use is then decided by ownership. Contributions are registered deepest
+  path first, so the nested rule is matched before the owner's `/tracks/**`.
+
+[source,java]
+----
+@Secured(readRoles = "LISTENER", writeRoles = "ADMIN")
+public record Track(@Nullable UUID id, String title,
+    @Relationship(type = RelationshipType.MANY_TO_MANY, generate = RelationshipFeature.LINK)
+    @Nullable Set<Tag> tags) implements Identifiable<UUID> {}
+
+@Secured(readRoles = "LISTENER", writeRoles = "LISTENER")
+@OwnedBy(value = "owner", sharedRoles = "ADMIN")
+public record Tag(@Nullable UUID id, String name, @Nullable String owner) implements Identifiable<UUID> {}
+----
+
+[[references-to-owned-rows]]
+=== References to an owned row
+
+A to-one relationship from one entity to an entity that declares `@OwnedBy` is stored as the related row's
+identifier, so a request body could name any row at all. Every create, replacement and patch therefore asks
+the target's own ownership whether the caller may *read* the row it names: their own, a shared one, or one
+its owner published. A row the caller may not read is answered `404`, exactly as a row that does not exist, so
+naming a private identifier neither attaches the row nor confirms that it exists, and nothing is stored.
+
+[source,java]
+----
+@GenerateStack
+@Secured(readRoles = "USER", writeRoles = "USER")
+@OwnedBy("owner")
+public record Pin(@Nullable UUID id, String note, @Nullable String owner,
+    @Relationship(type = RelationshipType.MANY_TO_ONE) @Nullable Bookmark bookmark) {}
+----
+
+* Every store enforces it: JPA, R2DBC, Spring Data JDBC and jOOQ. The check is made by the target's generated
+  `\{Entity}OwnershipSpec`, so a reference can never reach further than the target's own endpoints do. The
+  `example-spring-owned-by` example shows it on `ReminderPin` (JPA), `BookmarkPin` (Spring Data JDBC) and
+  `ChecklistPin` (jOOQ), and `example-spring-reactive` on `AnnotationPin` (R2DBC).
+* Pointing at a row needs only the right to read it, because the pin changes nothing about the target. A
+  surface that acts on the target's rows (`LINK`, `SUB_RESOURCE`) needs the right to change it instead; see
+  <<links-to-owned-type,Links to an owned type>>.
+* Reading a pin does not widen anything: the pin's own owner decides who sees it, and a target that is later
+  withdrawn leaves the pin readable to its owner.
+* The owner of the pin itself is stamped from the caller; a body naming another subject is refused or
+  overruled, as for every `@OwnedBy` entity.
+
+[[owned-through]]
+=== Children that inherit a parent's ownership — `@OwnedThrough`
+
+A child such as a playlist's entry has no owner of its own: whose it is follows from the parent it belongs to.
+`@OwnedBy` on the child would need a second owner column that drifts from the parent's, and without any
+declaration the child is reachable by anyone who knows a parent's identifier. `@OwnedThrough` names the to-one
+relationship that points at the parent, and the parent's own `@OwnedBy` decides every read and write of the child.
+
+[source,java]
+----
+@GenerateStack
+@Secured(readRoles = "LISTENER", writeRoles = "LISTENER")
+@OwnedBy(value = "owner", sharedReadable = false, publishedProperty = "shared")
+public record Playlist(@Nullable UUID id, String name, @Nullable String owner, @Nullable Boolean shared) {}
+
+@GenerateStack
+@Secured(readRoles = "LISTENER", writeRoles = "LISTENER")
+@OwnedThrough("playlist")
+public record PlaylistEntry(@Nullable UUID id, int position,
+    @Relationship(type = RelationshipType.MANY_TO_ONE) Playlist playlist) {}
+----
+
+[cols="1,3"]
+|===
+| Action on the child | Allowed when
+
+| Read: fetch, list, count, aggregate, filter, nested list under the parent
+| the parent is readable: the caller's own, a shared one and, when the parent publishes rows, a published one
+
+| Replace, patch, delete, every bulk write
+| the parent is writable: the caller's own, or a shared one for the parent's `sharedRoles`; a published parent of
+  another subject stays read-only
+
+| Create, or replace or patch so that the child names a parent
+| the named parent is writable by the caller; otherwise `404`, the answer an absent parent gives, and nothing is
+  stored or moved
+|===
+
+* The child is excluded from every read when its parent is outside the caller's scope: a page, a count, an
+  unfiltered count and a nested `/parents/\{id}/children` list all answer as if those children did not exist,
+  and withdrawing a parent's published flag hides its children again.
+* The named property must be a to-one relationship whose target declares `@OwnedBy`. An entity declares either
+  `@OwnedThrough` or `@OwnedBy`, never both, and ownership does not chain: the target is owned directly.
+* Every store enforces it: JPA, R2DBC, Spring Data JDBC and jOOQ. On Spring Data JDBC a reference to another
+  aggregate is a typed identifier, so the generated REST body cannot name it; the writes go through the
+  generated service, which makes the same check.
+* An owner's erasure (see <<owner-erasure,Erasing an owner's data>>) removes the children of the owner's parents
+  before the parents.
+* A parent created together with its children (`CREATE_WITH_CHILDREN`, see
+  xref:ROOT:annotation-processors.adoc#create-with-children[Creating a parent together with its children]) writes
+  every child through this same check, with the parent just created as its parent. The parent is the caller's, so
+  its children are, and a child in the request cannot name another parent to be placed under.
+
+The `example-spring-owned-by` example shows it on three stores (`ReminderStep`, `BookmarkNote` and
+`ChecklistItem`) and `example-spring-reactive` on R2DBC (`AnnotationReply`); the two-subject functional tests
+assert that the other caller is refused and that the owner still reaches the row. `ReminderCreateWithStepsFT` in the same example shows a reminder created together with its steps: the steps are the
+caller's, and a refused step leaves no reminder behind.
+
+[[owner-erasure]]
+=== Erasing an owner's data
+
+An account deletion, or a right-to-erasure request, has to remove everything the account owns. Listing the tables by hand drifts: the next `@OwnedBy` entity is silently left behind. Every owned entity therefore contributes an *eraser*, and one bean erases them all:
+
+[source,java]
+----
+@Service
+class AccountDeletion {
+
+    private final OwnedDataErasure erasure;      // blocking stacks
+    // private final ReactiveOwnedDataErasure erasure;   // R2DBC
+
+    long deleteOwnedData(String accountId) {
+
+        return erasure.eraseAll(accountId);      // joins the caller's transaction
+    }
+}
+----
+
+* **`OwnedDataErasure`** (blocking: JPA, Spring Data JDBC, jOOQ) and **`ReactiveOwnedDataErasure`** (R2DBC, returning a `Flow.Publisher<Long>`) are registered automatically. `eraseAll(owner)` takes the owner value exactly as the ownership resolver produces it, and returns how many rows went.
+* An owned entity that also declares `@StoreFile` is erased with its files: the attachment rows and, once the transaction has committed, the stored objects nothing else uses. See xref:file-storage.adoc#owner-erasure[Erasing an owner removes the owner's files].
+* **They run in the caller's transaction and open none.** Wrap the call in your own transaction (`TransactionTemplate`, `@Transactional`, `TransactionalOperator`) so a failure part-way rolls back with everything else the deletion did.
+* **Each store erases the way it can be done correctly.** JPA loads the owner's rows by the same predicate that narrows a read and removes them through the entity manager, so `cascade = REMOVE`, `orphanRemoval` and lifecycle callbacks run. Spring Data JDBC deletes whole aggregates. jOOQ issues one `DELETE` carrying the owner condition. R2DBC has no mapping layer that cascades, so a `ONE_TO_MANY` with `mappedBy` declared with `cascade = REMOVE` (or `orphanRemoval = true`) names the rows deleted first, by the foreign key that points at the owner's rows.
+* **Order follows the references.** An owned entity with a to-one relationship to another owned entity is erased first, so the foreign key never refuses the second delete; a cycle is reported by name when the application starts.
+* **What it does not erase.** Shared rows (null owner) and rows other owners hold are never touched; the erasure uses the same owner predicate as reads. Rows of entities that are not `@OwnedBy` (the account row itself, tokens, sessions) stay the application's own responsibility; the local account module's deletion removes its own and runs this erasure in one transaction with a guard that can refuse (see xref:local-account.adoc[Local accounts]).
+
+Non-goals: no generated endpoint, GraphQL field, gRPC method, command-line command or screen triggers an erasure. Who may erase whose data is an application decision (usually "the account itself, after a recent sign-in", or an operator under a retention policy), and a generated route would have to guess it. The typed client and the generated frontends are likewise unchanged.
+
+=== What the generated screens do about it
+
+The generated frontends follow the same rule the server applies, so they neither offer an action whose only
+outcome is `404` nor ask for an owner the server would overrule.
+
+* **Multiplatform (Compose) screens** — the detail screen offers Edit and Delete only on a row the viewer may
+  write: their own, or a shared one when they hold a `sharedRoles` role. The form never shows the owner as an
+  input. A viewer holding a `sharedRoles` role instead gets a *Just me / Everyone* choice that stores the row
+  as their own or as shared; anyone else stores their own row without being asked. The screens learn who is
+  looking from `ViewerRoles.signedIn(subject, roles)`, whose `subject` must be the name the server stamps as
+  the owner — the `sub` claim of the session's token. See
+  xref:ROOT:multiplatform-frontend.adoc#_telling_the_screens_who_is_looking[Telling the screens who is looking].
+* **An owner reached through a relationship** stores the related row's id rather than the subject's name, so
+  the screens cannot tell the viewer's rows from anyone else's. They keep the role gate alone and offer no
+  sharing choice; the owner is still never an input, so a shared-role holder's new row is shared.
+* **Vaadin and htmx views** follow the same rule through the neutral `UiOwnership` contract, so they offer
+  the same actions on the same row as the multiplatform screens. Each row of the list offers Edit and Delete
+  only when the viewer may write it; the form never shows the owner; a `sharedRoles` holder gets the *Just
+  me / Everyone* choice, starting on *Just me* for a new row and where the row is for an existing one. The
+  owner is still written, never typed: the choice decides it for a shared-role holder, and everyone else's
+  update carries the owner the row already has, so saving a row never drops or moves it. The views learn
+  who is looking from a `UiViewerSource` bean, which by default reads the same `SecurityContextAccessor` the
+  server stamps owners from; see xref:frontend.adoc#_owned_entities[Owned entities].
+* **An owner the Vaadin and htmx views cannot compare with the viewer** — a non-text column — keeps every
+  row's actions and offers no sharing choice; the form still carries the stored owner through an update.
+  An owner that is a relationship, or is reached through one, is not a form field on these views at all, so
+  their writes carry no owner: a `sharedRoles` holder's update stores such a row as shared. Edit an entity
+  owned through a relationship through its API or a hand-written view.
+
+=== What the generated tests do about it
+
+`@GenerateTests` on an owned entity produces a suite that authenticates as an owning subject, because every generated read is narrowed and a suite that wrote rows as nobody would read back none of them. Two things are bound to the same value: the `sub` claim the suite's token carries, and the value seeded into the owner property — whether the row is seeded over HTTP or straight through the repository.
+
+The suite does this only when the owner is a `String` property on the entity itself. A relationship owner names a foreign key whose value is another row's generated id, which the suite does not know while it is building a request body, so it keeps the behaviour it would have had — the narrowing then shows up as a failing read rather than as an assertion against an invented value.
+
+[TIP]
+====
+The generated suite asserts that rows it wrote come back, and counts and totals match. It does not assert that one subject cannot see another's rows — an assertion of that shape passes when *nothing* is visible, so a broken narrowing would satisfy it. Cover that half with a hand-written functional test using two subjects holding the same role.
+====
+
+== Authorisation model — HTTP-layer first, method-level for custom SpEL
+
+The framework's role-matrix decision flows through the HTTP-layer `SecurityFilterChain` via a generated `EntitySecurityContribution` bean — one bean per `@Secured` entity, picked up by `SecurityFilterChainAutoConfig` at startup. Each contribution installs one `requestMatchers(verb, basePath/**)` rule per (entity, HTTP verb) pair: `GET`/`HEAD`/`OPTIONS` → `readRoles`, `POST`/`PUT`/`PATCH` → `writeRoles`, `DELETE` → `deleteRoles`. The rule fires in the security filter chain BEFORE Spring MVC parses the request body — so unauthorised requests receive `403` regardless of body shape, validity, or precondition state.
+
+Per-operation custom SpEL (`@PreAuth(save = "#body.tenantId == authentication.principal.tenantId")`) is the exception — it cannot be expressed as a URL rule because it depends on the runtime arguments to the handler. When `@PreAuth` has a non-empty slot, the framework emits a method-level `@PreAuthorize` on the corresponding handler; it runs AFTER the URL-rule check + argument binding, so the two mechanisms compose cleanly.
+
+GraphQL is the one transport where the role matrix cannot be a route rule: every query and mutation arrives on the same endpoint. The generated resolver therefore carries it as a method-level `@PreAuthorize` on each query, mutation and subscription, evaluated by the method security `configuration-spring-security` enables — see xref:graphql.adoc#graphql-security[GraphQL security].
+
+Applications that supply their own `SecurityFilterChain` (instead of opting in to the framework's) can still compose the framework's per-entity rules into their chain via `EntitySecurityRulesApplier.apply(registry, contributions)` — no re-implementation of the URL-matching logic needed.
+
+== Security on every transport
+
+`@Secured` is declared once and enforced on every transport the entity is exposed over. Where a transport
+cannot honour a declaration, the processor refuses it at compile time rather than generating a surface that
+would answer callers the entity's other transports refuse.
+
+[cols="2,2,2,3", options="header"]
+|===
+| Transport | Authentication | Role matrix | Notes
+
+| REST (servlet and WebFlux)
+| Bearer token, framework filter chain
+| ✅ per route and verb
+| `EntitySecurityContribution` rules in the filter chain; `@PreAuth`, `@RestrictedField` and `@OwnedBy` apply.
+
+| gRPC (blocking and reactive)
+| Bearer token in the `authorization` metadata entry, same decoder
+| ✅ per procedure
+| `ProcedureSecurityContribution` rules on Spring gRPC's interceptor. `@PreAuth`, `@Secured(fieldAccess = true)`,
+`@OwnedBy` and, on the blocking stack, `@GenerateDto` are refused at compile time — see
+xref:grpc.adoc#grpc-security-refusals[what cannot be combined with `@ExposeGrpc`].
+
+| GraphQL (blocking stack)
+| Bearer token, framework filter chain (the `/graphql` endpoint)
+| ✅ per query, mutation and subscription
+| `@PreAuthorize` on each generated resolver method, evaluated by method security. `@PreAuth`,
+`@Secured(fieldAccess = true)`, `@OwnedBy`, `@Secured` on the reactive stack, and a relationship field to a secured
+entity whose read roles do not admit every caller are refused at compile time — see
+xref:graphql.adoc#graphql-security-refusals[what cannot be combined with `@ExposeGraphQl`].
+|===
+
+The switches are shared: `ultima-nexus.security.filter-chain.enabled = false` removes the framework's policy
+from HTTP — GraphQL's endpoint included — and gRPC together, and `permit-unmatched-exchanges = true` opens what
+no rule names on each. A secured GraphQL field keeps refusing an anonymous caller even then, because its guard
+is evaluated where the field is resolved. The policy is application-wide — one `@Secured` entity is not what closes the others; the
+catch-all does, on every transport.
+
+== Behaviour under each cross-cutting feature
+
+[cols="2,2,3", options="header"]
+|===
+| Feature | Resolved status | Behaviour
+
+| xref:hateoas.adoc[HATEOAS] — `_links.edit` + PUT/PATCH/DELETE affordance suppression
+| ✅ Suppressed per principal
+| The generated `\{Entity}LinkBuilder` carries a `canEdit()` helper consulted by the controller weave at every site that emits `_links.edit` or attaches PUT/PATCH/DELETE affordances to `_links.self`. The helper returns `true` only when the current principal holds a role from the configured write-or-delete-role union (or, under bare `@Secured` with no role attributes, when any principal is authenticated). Principals lacking the role see the same envelope without the mutation-side link or affordances, so HAL / HAL-FORMS clients render only the read affordances they may actually exercise. Read-only `@Secured` (write+delete role lists both empty + non-empty read role) suppresses for every principal. Un-secured entities keep the link emission unconditional — zero runtime overhead for the bare-`@GenerateStack` case. Pinned by `WidgetHateoasSecurityFT.shouldSuppressEditLinkForUserPrincipalLackingWriteRole` and `WidgetHateoasSecurityFT.shouldExposeEditLinkToAdminPrincipal`.
+
+| xref:etags.adoc[Conditional requests] — `If-Match` / `If-None-Match` vs auth
+| ✅ Auth wins
+| A non-`ADMIN` principal sending `PUT /widgets/\{id}` with a stale `If-Match` against `@Secured(writeRoles = "ADMIN")` receives `403 FORBIDDEN`, not `412 PRECONDITION FAILED`. The HTTP-layer URL rule runs before MVC, so the precondition state of the resource never leaks to the unauthorised caller. Pinned by `WidgetSecurityCrossFeatureFT.shouldReturn403WhenConditionalUpdateInvokedByNonAdminPrincipalWithStaleEtag`.
+
+| xref:validation.adoc[Validation] — `@Valid` body validation vs auth
+| ✅ Auth wins
+| A non-`ADMIN` principal posting an invalid body to a `@Secured(writeRoles = "ADMIN")` save endpoint receives `403 FORBIDDEN`, not `400 BAD REQUEST`. The HTTP-layer URL rule runs in the security filter chain BEFORE Spring MVC parses the body, so unauthorised callers cannot probe the validation surface to map server-side constraints. Pinned by `WidgetSecurityCrossFeatureFT.shouldReturn403WhenSaveInvokedByNonAdminPrincipalWithInvalidBody`.
+
+| xref:bulk-operations.adoc[Bulk] — per-request authorisation
+| ✅ Enforced for every bulk endpoint uniformly
+| A non-`ADMIN` principal sending `POST /widgets/bulk` against `@Secured(writeRoles = "ADMIN")` receives `403 FORBIDDEN`. The URL-layer rule applies to `POST`/`PUT`/`PATCH`/`DELETE` on the entire controller base path (`/widgets/**`), covering every single-resource, bulk, filter-write, and conditional endpoint with one declaration. Pinned by `WidgetSecurityCrossFeatureFT.shouldReturn403WhenBulkSaveAllInvokedByNonAdminPrincipal`.
+
+| xref:application:projections.adoc[Projections + `?fields=`] — `@RestrictedField` enforcement on on-the-fly responses
+| ✅ Explicit ask rejected with 403
+| The generated `MvcControllerOnTheFlyProjectedSupport.resolveFields(...)` consults the injected `RestrictedFieldRegistry` + `SecurityContextAccessor` before dispatching the criteria query, throwing `RestrictedFieldReadException` (HTTP 403) when the request explicitly names a `@RestrictedField(onRead = true)` component the principal lacks the role to read. Pre-projection: the query never selects the restricted column, so no DB read happens for unauthorised principals. Mirrors the write-side `RestrictedFieldWriteException` contract — explicit asks for restricted data are auditable failures, not silent drops or masked values. Enforced only for entities carrying `@Secured(fieldAccess = true)` (un-secured entities keep the cheaper registry-only resolveFields path; zero overhead for the bare-`@Queryable` default). Pinned by `PayrollOnTheFlyAuthFT.shouldRejectFindByIdOnTheFlyWhenNonAdminAsksForRestrictedField` and `shouldRejectFindAllOnTheFlyWhenNonAdminAsksForRestrictedField`.
+
+|===
+
+Every row in the matrix is ✅. The HTTP-layer URL authorisation, HATEOAS link/affordance suppression, and on-the-fly projection authorisation surfaces compose cleanly with every cross-cutting feature.
+
+[IMPORTANT]
+====
+`spring-security-oauth2-jose` supplies the JWT types a `JwtDecoder` is built from, but **not** the
+bearer-token filter. Without `spring-security-oauth2-resource-server` on the runtime classpath the
+chain never inspects an `Authorization` header, so a valid token would be rejected with `401` and no
+diagnostic — the decoder bean exists, the token decodes, and nothing reads it.
+
+Because that failure is invisible at runtime, an application that registers a `JwtDecoder` without
+the filter now **refuses to start**:
+
+----
+A JwtDecoder bean is present, but spring-security-oauth2-resource-server is not on the classpath,
+so nothing reads the Authorization header — every request arrives unauthenticated and a valid
+token yields 401 with nothing in the logs. The decoder's own module
+(spring-security-oauth2-jose) supplies the JWT types but not the bearer-token filter; add the
+'spring-boot-starter-oauth2-resource-server' dependency (WebFlux applications included — the same
+module carries both the servlet filter and the reactive converter).
+----
+
+The archetype starters bring it; a project assembling its own dependency set must add it. Declaring
+no `JwtDecoder` at all is untouched — the check fires only when a decoder says the application
+intends to authenticate bearer tokens. The check recognises either stack's bearer support, because
+the servlet filter extends a servlet base class and is therefore absent from a WebFlux application
+even when its module is present.
+====
+
+[IMPORTANT]
+====
+An application whose entities declare authorisation rules with **no filter chain to enforce them**
+refuses to start:
+
+----
+4 entities declare authorisation rules, but no security filter chain is present to enforce them
+— every endpoint would be served unauthenticated. The framework's chain installs itself by
+default, so it has been switched off with 'ultima-nexus.security.filter-chain.enabled = false';
+remove that, or define a SecurityFilterChain bean of your own.
+----
+
+`@Secured` emits `@PreAuthorize` annotations and the per-entity rules, and the framework's chain
+installs itself by default — so this fires only when the chain has been explicitly switched off.
+Before this check, an application in that state looked secured, passed its generated security tests
+— which authenticate on every request and so cannot tell "secured" from "open" — and served every
+endpoint unauthenticated. Supplying your own `SecurityFilterChain` satisfies the check.
+
+The check covers both stacks and needs neither on the classpath to run: a servlet
+`SecurityFilterChain` and a reactive `SecurityWebFilterChain` are each looked for by name, so a
+WebFlux-only deployment supplying its own reactive chain satisfies it and one supplying none is
+refused.
+====
+
+== Public endpoints — `PublicEndpointContribution`
+
+Every route the chain knows about comes from an entity's `@Secured` rules, and everything else falls
+to the catch-all. That leaves no way to express the one route an application always needs open: **the
+endpoint that issues credentials cannot require the credential it issues.** A sign-in endpoint, a
+webhook receiver and a password-reset callback all share that shape. The actuator health endpoint has
+it too, and the framework opens that one itself (see <<actuator-health>>).
+
+Declare them with a `PublicEndpointContribution` bean:
+
+[source,java]
+----
+@Bean
+PublicEndpointContribution signInIsPublic() {
+
+    return () -> List.of("/auth/sign-in");
+}
+----
+
+Paths are relative to the API prefix, exactly as `@Secured` base paths are — the example above opens
+`/api/auth/sign-in` when the prefix is `/api`. Hardcoding the prefix would break the moment an
+application changed it. Ant patterns work, so `/webhooks/**` opens a subtree.
+
+A few routes are not the API's: they are served at a fixed address whatever the prefix is, such as
+the OAuth2 authorization and callback endpoints a provider redirects a browser to. Declare those at
+the application root and they are opened exactly as written:
+
+[source,java]
+----
+@Bean
+PublicEndpointContribution providerCallbackIsPublic() {
+
+    return PublicEndpointContribution.atApplicationRoot(List.of("/login/oauth2/code/**"));
+}
+----
+
+A prefix-relative contribution naming such a route would open `/api/login/oauth2/code/**` and leave
+the real route closed.
+
+The contributed matchers are installed **first** — ahead of the per-entity rules and ahead of
+`anyRequest()` — because Spring Security matches in registration order and rejects any matcher
+registered after `anyRequest()`. An open route therefore out-ranks a broader entity matcher that
+would otherwise cover it.
+
+NOTE: Contributing a public endpoint does not by itself close the rest of the application. The
+catch-all still follows whether any entity declares authorisation rules, so adding a public route to
+an app with no `@Secured` entity leaves the remainder permissive.
+
+[[role-gated-endpoints]]
+== Role-gated hand-written routes — `RoleGatedEndpointContribution`
+
+The generated routes get their role gate from `@Secured`, and the framework's operator routes from
+`ultima-nexus.admin.*.role`. A route you write by hand, in your own controller, had neither:
+`@PreAuthorize` on it does nothing unless the application also switches method security on, and a
+check written into the handler is code every such route has to remember. Declare the requirement
+instead, with a `RoleGatedEndpointContribution` bean:
+
+[source,java]
+----
+@Bean
+RoleGatedEndpointContribution acceptIsAdminOnly() {
+
+    return () -> List.of(RoleRequirement.ofMethod("POST", "/suggestions/{id}/accept", "ADMIN"));
+}
+----
+
+The generated chain enforces it on the servlet and the reactive stack alike, before the request
+reaches the controller and **without method security**. A caller without a credential is answered
+`401`, a caller without the role `403`, both with an RFC 9457 problem body whose `title` and `code`
+are `authentication_required` and `access_denied` — the identifiers `SecurityExceptionHandler`
+uses, so a client keys on one value whichever layer refused. The body never echoes the exception,
+because "Bad credentials" tells an attacker why a sign-in failed.
+
+`RoleRequirement.of(path, roles...)` covers every HTTP method, `RoleRequirement.ofMethod(method,
+path, roles...)` one. A caller needs one of the roles listed, written without the `ROLE_` prefix like
+`@Secured` writes them. A requirement that names no role is refused when it is built: a gate that asks
+for nothing would read as protection and protect nothing. Paths are relative to the API prefix, as for
+public endpoints; `RoleGatedEndpointContribution.atApplicationRoot(...)` declares routes served outside
+it. Ant patterns work, so `/ops/**` gates a subtree.
+
+=== What it does and does not change
+
+* **It only adds.** A route no requirement names is decided exactly as before: entity rules, public
+  routes, `anyRequest()`. There is no default-deny for what is unmatched; that stays the job of
+  `permit-unmatched-exchanges`. Declaring nothing changes nothing.
+* **It out-ranks.** Requirements are installed *first*, ahead of public endpoints and entity rules,
+  because matching is in registration order. Where a requirement and a `PublicEndpointContribution`
+  name the same route the requirement wins, since the stricter declaration is the safe one. Where it
+  lies under an entity's base path it replaces that entity's rule for the named route only: the
+  hand-written route is the more specific declaration.
+* **It does not take the place of method security.** Spring Security recommends authorising by
+  request *and* by method, so that a request that bypassed the web rules still meets a second check
+  (defence in depth). This gate is the web rule; add `@PreAuthorize` where you want the second.
+
+=== No spelling of the path slips past
+
+A gate only restricts, so the safe direction to err in is matching too much. Each requirement is
+therefore matched case-insensitively and in two spellings, with and without a trailing slash; Spring
+MVC and WebFlux match case-sensitively and without the trailing slash, so the extra spellings only
+reach a `404`, but a matcher that leaned on that default would stop gating, silently, the day an
+application turned either behaviour back on. Matrix parameters (`;a=b`), `//`, `/./`, `/../` and
+encoded slashes are refused by Spring Security's strict firewall (`400`) before any rule runs. Tests:
+`RoleGatedServletChainTest`, `RoleGatedReactiveChainTest`, and, over real HTTP, `InvoiceApprovalRoleGateFT`
+(`example-spring-security`) and `ConsignmentRecallRoleGateFT` (`example-spring-reactive`).
+
+=== Why a contribution and not an annotation
+
+The framework already declares routes' openness with a vendor-neutral contribution
+(`PublicEndpointContribution`) and the generated routes' roles with `EntitySecurityContribution`; this
+extends that mechanism with the third case rather than adding a parallel one, and the chain, not the
+controller, decides how to enforce it. An annotation on the controller would need the effective path of a
+handler resolved a second time (class and method mappings, composed annotations, the API prefix the web
+configurer prepends) and would not reach routes registered programmatically; a path is what the
+filter chain matches on and the one thing both stacks agree about. Source checked: Spring Security 7.0
+reference, "Authorize HttpServletRequests" and "Spring MVC Integration" (matching in registration order,
+most specific first; request-level authorisation recommended together with method security), 2026-11-03.
+
+== Issuing your own tokens — the signing secret
+
+A self-hosted application that mints its own tokens needs a matched `JwtEncoder` / `JwtDecoder` pair.
+Set one property and the framework registers both:
+
+[source,properties]
+----
+ultima-nexus.security.filter-chain.jwt.signing-secret = <at least 32 bytes>
+----
+
+Both beans are `@ConditionalOnMissingBean`, so declaring either one of your own replaces it. Two
+deliberate behaviours are worth knowing:
+
+* **The framework never invents a key.** With the property unset, neither bean is registered. A
+  secret generated at startup would invalidate every issued token on restart and differ between
+  instances — a failure that appears only in production.
+* **HS256 is configured explicitly on both sides.** `NimbusJwtEncoder` otherwise defaults to RS256
+  and fails at signing time with `Failed to select a JWK signing key`, which reads like a key-lookup
+  problem rather than an algorithm mismatch.
+
+A secret shorter than 32 bytes fails at startup rather than at first sign-in — the JOSE specification
+requires at least the HMAC block size for HS256.
+
+== Federated sign-in — signing in through Google, GitHub, or any OIDC provider
+
+Everything above authenticates a caller that already holds a token. Federated sign-in is the other
+half: a person signs in at a provider, and the framework turns what the provider asserts into the
+same principal `@Secured` already understands.
+
+It is **opt-in on three counts**, all of which must hold before anything changes:
+
+. `spring-security-oauth2-client` and `spring-boot-security-oauth2-client` are on the classpath.
++
+NOTE: **Both are needed.** Spring Boot 4 splits auto-configuration into per-feature modules, so the
+Spring Security library alone supplies the types without the `ClientRegistrationRepository` that
+binds the properties below. With only the first, providers appear configured and every route answers
+`401`.
+. At least one provider is registered through Spring Boot's own properties.
+. The application supplies an account link: a `FederatedAccountLinker` bean, or on a WebFlux
+application a `ReactiveFederatedAccountLinker` (see "Both stacks" below).
+
+[source,properties]
+----
+spring.security.oauth2.client.registration.google.client-id     = <id>
+spring.security.oauth2.client.registration.google.client-secret = <secret>
+----
+
+For a well-known registration id (`google`, `github`, `facebook`, `okta`) the endpoints come from
+Spring Boot's own defaults, so two values per provider is the whole configuration. PKCE needs no
+configuring — Spring Security applies it automatically, and it is what makes the flow safe for an
+installed application that cannot keep a secret.
+
+=== The account link — the one thing you must write
+
+A provider says *who* signed in. Only the application knows whether it has an account for that
+person and what they may do, so that decision is an interface rather than a property:
+
+[source,java]
+----
+@Bean
+FederatedAccountLinker accountLinker(AccountRepository accounts) {
+
+    return identity -> {
+
+        Account account = accounts.findByFederatedKey(identity.key());   // <1>
+
+        if (account == null) {
+
+            return null;                                                  // <2>
+        }
+        Principal principal = new Principal(account.getId(), account.getDisplayName(),
+            account.getRoles(), identity.claims());                       // <3>
+
+        return LinkedAccount.of(principal, account);                      // <4>
+    };
+}
+----
+<1> `identity.key()` is `provider:subject` — the provider's own stable identifier, never the email
+address. An address is re-assignable at most providers and unverified at some, so matching on one
+lets whoever later controls it inherit the account. `identity.emailVerified()` carries the provider's
+claim about it when you do want to match on an address.
+<2> **Returning `null` refuses the sign-in**, and refusing is the right default for someone unknown:
+a provider authenticating a person successfully says nothing about whether this application wants
+them. An implementation that creates an account here is choosing open registration — a deliberate
+decision, not a default.
+<3> The roles are the ones `@Secured` matches. From here nothing downstream can tell how the person
+signed in, which is the entire point.
+<4> The link answers a `LinkedAccount`: the principal, and optionally the application's own account
+object it already read. Session mode authenticates the principal alone; in
+xref:federated-broker.adoc[broker mode] the attached object reaches the broker hook, which opens a
+session on it without reading the account again. `LinkedAccount.of(principal)` attaches nothing.
+
+The principal's `id` becomes the authentication's **name** — what `Authentication.getName()` answers,
+and so what row ownership (`@OwnedBy`), auditing and the framework's principal accessor record as the
+acting person. It is the account's identifier, never the provider's subject: a row created by someone
+who signed in through Google belongs to their account, and is found again when the same person
+arrives with a bearer token. The user Spring Security holds is a `FederatedAccountUser` (or
+`FederatedAccountOidcUser` for an OIDC provider, which keeps the signed id token); the provider's
+claims stay available as its attributes and its own identifier as `getProviderSubject()`.
+
+A provider may identify people by a number rather than a string — GitHub's default subject claim is
+`id`, a JSON number. A whole number is accepted and written out in decimal, so `identity.key()` is
+`github:583231`. A fractional, structured, blank or absent subject claim fails the sign-in with a
+message naming the claim: none of them identifies anyone stably.
+
+With no linker bean present, the flow is not installed at all rather than admitting everyone with
+whatever roles a default guessed.
+
+=== Linking to an account that already exists — the takeover to avoid
+
+The linker above matches on `identity.key()`, so a returning person is recognised and nobody else is.
+The moment you match on an **address** instead — to attach a Google sign-in to an account someone
+created with a password — there is one specific attack to close, and closing it is the application's
+job because only the application knows whether its own account is verified:
+
+. An attacker registers with the victim's address and never confirms it. The account exists,
+  unverified.
+. The victim later signs in with Google. The address matches.
+. If the link is made, both credentials now open one account — and the attacker's password is one of
+  them.
+
+Two conditions, both required:
+
+[source,java]
+----
+if (identity.emailVerified() && account.isEmailVerified()) {          // <1> <2>
+
+    return principalFor(account.linkedTo(identity.key()));
+}
+
+return null;                                                          // <3>
+----
+<1> **The provider verified the address.** `identity.emailVerified()` carries the provider's
+`email_verified` claim. Without it the address is a string the provider passed along, not a mailbox
+anybody proved control of — and some providers send unverified addresses.
+<2> **Your own account is verified too.** This is the condition that closes the attack above: an
+unverified local row is one anybody could have created with someone else's address.
+<3> Refuse rather than guess. Sending the person through your own address-confirmation flow and
+linking afterwards is the recovery path; linking first and asking later is the takeover.
+
+WARNING: Matching on an address at all is a choice. Linking only on `identity.key()` — the provider's
+own stable identifier — needs none of the above, because there is no address to impersonate. Offer
+in-account "connect a provider" linking, performed by an already-signed-in person, and the question
+never arises.
+
+NOTE: `identity.provider()` and `identity.subject()` are the stable pair (`iss` and `sub` in OIDC
+terms) and are what `key()` is built from. An address, a username, or a display name is mutable,
+sometimes recycled, and never an identity.
+
+=== What the chain changes, and what it does not
+
+Two of the chain's API-shaped defaults cannot survive a browser redirect, so they are relaxed — but
+only for the callers that need it:
+
+[cols="1,2,2"]
+|===
+| Caller | Without federated sign-in | With it
+
+| Browser (asks for HTML)
+| `401`
+| `302` to the provider
+
+| API client (sends `Authorization`, or asks for JSON)
+| `401`
+| `401` — unchanged
+
+| Session policy
+| Stateless
+| Created on demand
+
+| Anti-forgery token on `POST` / `PUT` / `PATCH` / `DELETE`
+| Not asked — nothing to forge
+| Required when the request is carried by the session; never of a request with an `Authorization` header
+|===
+
+The per-caller distinction matters more than it looks. A browser sent `401` shows an error page
+instead of the provider's form; an API client sent a redirect receives HTML where it expected a
+status it can act on. The entry point therefore decides per request, from the request itself.
+
+A session appears because a redirect-based sign-in must remember, across the round trip to the
+provider and back, which authorization request it issued. Stateless drops that and the callback then
+fails with `authorization_request_not_found`.
+
+Both routes the flow occupies are opened automatically, for the same reason a sign-in endpoint is:
+they are how a credential is obtained. They are opened at the application root, where Spring Security
+serves them, whatever the API prefix is.
+
+[cols="1,2"]
+|===
+| Route | Purpose
+
+| `/oauth2/authorization/\{registrationId}`
+| Where a sign-in begins.
+
+| `/login/oauth2/code/\{registrationId}`
+| Where the provider returns the person. **This is the redirect URI to register at the provider.**
+|===
+
+With exactly one provider configured, an unauthenticated browser is sent straight to it; with
+several, it is sent to Spring Security's generated sign-in page at `/login`, which lists them.
+
+Every failed sign-in lands on that same page as `/login?error`, which says the sign-in failed and
+offers the providers again — whether the application has no account for the person, the person
+refused consent at the provider, the callback's `state` was not the one issued, or the provider
+would not honour the code. Nothing of the attempt is kept: the browser stays signed out. The page is
+served on both stacks, and is served even though the chain answers API clients itself: without it a
+failed sign-in would require authentication in turn and send the person straight back to the
+provider.
+
+=== Cross-site request forgery
+
+A sign-in keeps its session in a cookie the browser attaches to every request to the application —
+including one another site causes. So on a chain carrying an interactive sign-in, every `POST`, `PUT`,
+`PATCH` and `DELETE` carried by that session must also present the anti-forgery token issued to it,
+or it is refused with `403`. Both stacks apply it, using Spring Security's own filter and its
+session-bound token (masked on each rendering, so it cannot be recovered by a compression side
+channel).
+
+A request presenting an `Authorization` header is never asked for the token. No browser attaches
+that header to a request another site caused: a page can set it only from a script, which the
+cross-origin rules refuse without the application's consent. Stateless API clients, the typed
+client, mobile and desktop clients, and tests minting a JWT are therefore unaffected.
+
+`SameSite` is set too — the session cookie is `Lax` on both stacks unless the application sets
+`server.servlet.session.cookie.same-site` or `server.reactive.session.cookie.same-site` itself — but
+only as defence in depth: a sibling subdomain counts as the same site, and not every browser honours
+the attribute. The token is the control. `Strict` is not the default because it would withhold the
+cookie from the provider's redirect back into the application.
+
+The generated frontends carry the token for you:
+
+htmx:: The shared layout sets `hx-headers` on the page with the session's token, so every
+`hx-post`, `hx-put` and `hx-delete` sends it; plain forms get it as a hidden field from Spring
+Security's Thymeleaf integration. Without CSRF protection the header is simply not rendered.
+Vaadin:: Vaadin's own requests carry Vaadin's own anti-forgery token and are checked by Vaadin, so
+they are exempted from Spring Security's check exactly as Vaadin's own security configuration exempts
+them — recognised by Vaadin itself. Every other request stays protected.
+
+A hand-written page or script making a state-changing call on the session reads the token from the
+`_csrf` request attribute (servlet) or exchange attribute (reactive) and sends it in the header it
+names.
+
+A route whose request carries its own proof rather than riding on the session — a one-time code
+exchanged with its PKCE verifier, a signed webhook — cannot be forged by another site, which never
+holds that secret, and its caller has no token to send. Declare it with a `CsrfExemption` bean; the
+exemption applies on both stacks and every other route stays protected. Never declare a route that
+reads the session to decide who is acting.
+
+[source,java]
+----
+@Bean
+CsrfExemption codeExchangeCarriesItsOwnProof() {
+
+    return () -> List.of("/auth/federated/token");
+}
+----
+
+Setting `ultima-nexus.security.filter-chain.csrf = DISABLED` switches the protection off; it is sound
+only for an application certain that it holds no credential a browser attaches on its own.
+
+=== Both stacks, and installed applications
+
+The servlet and reactive chains each get their own configuration, and they apply the same decision:
+the same identity is read from the provider, the same people are refused, the same roles are granted
+and the authentication is named after the same account.
+
+What differs is how the link is waited for. On WebFlux the provider callback runs on an event-loop
+thread, where a linker reading its accounts over R2DBC cannot block, so the reactive stack takes a
+`ReactiveFederatedAccountLinker` answering with a `java.util.concurrent.Flow.Publisher` — completing
+empty refuses the sign-in, exactly as `null` does from the blocking one:
+
+[source,java]
+----
+@Bean
+ReactiveFederatedAccountLinker accountLinker(AccountRepository accounts) {
+
+    return identity -> ReactorFlow.toFlow(accounts.findByFederatedKey(identity.key())
+        .map(account -> LinkedAccount.of(
+            new Principal(account.id().toString(), account.name(), account.roles(), Map.of()), account)));
+}
+----
+
+A WebFlux application whose accounts live in a blocking store may keep a `FederatedAccountLinker`
+instead: when no reactive linker is present, the blocking one is run on Reactor's bounded-elastic
+scheduler, never on the event loop. When both are present the reactive one is used. The servlet stack
+always uses the blocking `FederatedAccountLinker`.
+
+An application wiring `oauth2Login` itself can reuse the pieces the framework's configuration is built
+from rather than copying them: `FederatedRegistrations.subjectClaimOf(registration)` answers which
+claim a registration identifies people by, `FederatedRegistrations.registrationIds(repository)` (servlet)
+and `reactiveRegistrationIds(repository)` (reactive) list the configured providers, `FederatedLoginPaths.publicEndpoints()` opens the two flow
+routes, and `FederatedPrincipalMapper` / `ReactiveFederatedPrincipalMapper` accept a custom claim
+loader beside the linker.
+
+For a mobile, desktop or single-page client, which never holds this server's cookie, select broker
+mode instead (`ultima-nexus.security.federated.mode = broker`): the provider flow ends in a one-time
+code the app redeems with its PKCE verifier for the application's own token — see
+xref:federated-broker.adoc[Federated Sign-In For Installed Apps]. A generated client stays unaware that
+its token was obtained federated rather than by password. Note
+that a provider binds a native OAuth client to the **application's signing certificate**, not to any
+store listing — so an application distributed outside a store works, provided each signing
+certificate is registered.
+
+=== Testing a sign-in end to end
+
+`spring-security-functional-test` carries what a functional test needs to drive the whole flow
+against the running application without any real provider, account or client secret:
+
+`StubIdentityProvider`:: An in-process OpenID Connect provider on a free loopback port. A test points
+one of the application's registrations at it through Spring Boot's own properties — only the issuer,
+from which the application discovers every endpoint. It checks what a real provider checks: the
+client's credentials, that a code is spent by its first exchange and only with the redirect URI it
+was issued for, and the PKCE proof. It signs the ID token the application verifies.
+`FederatedSignInBrowser`:: Plays the browser one redirect at a time, keeping the application's cookies,
+so a test can assert on any hop or alter what the provider sends back before delivering it.
+
+[source,java]
+----
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(PostgresContainerTestConfig.class)
+class GoogleSignInFT {
+
+    private static final StubIdentityProvider PROVIDER = StubIdentityProvider.start();
+
+    @LocalServerPort
+    private int port;
+
+    @DynamicPropertySource
+    static void pointGoogleAtTheStub(DynamicPropertyRegistry registry) {
+
+        PROVIDER.registerAs("google", registry);          // <1>
+    }
+
+    @AfterAll
+    static void stopProvider() {
+
+        PROVIDER.close();
+    }
+
+    @Test
+    void shouldServeNotesWhenSignedIn() {
+
+        FederatedSignInBrowser browser = new FederatedSignInBrowser(port);
+        PROVIDER.signsIn("104397823409128374");           // <2>
+
+        browser.signInThrough("google");                  // <3>
+
+        assertThat(browser.fetch("/api/notes").status()).isEqualTo(200);
+    }
+
+    @Test
+    void shouldReturnToSignInPageWhenConsentIsRefused() {
+
+        FederatedSignInBrowser browser = new FederatedSignInBrowser(port);
+        PROVIDER.deniesConsent();                         // <4>
+
+        BrowserResponse afterCallback = browser.signInThrough("google");
+
+        assertThat(afterCallback.redirectTarget().toString()).endsWith("/login?error");
+    }
+}
+----
+<1> The application's own `google` registration now discovers the stub instead of Google.
+<2> Who the provider authenticates next — the subject your account link sees. The person carries a
+verified address and a name derived from the subject; `signsIn(subject, claims)` replaces those claims
+(a `null` value removes one), so a linking policy can be tested against an unverified address or none.
+<3> Starts the sign-in, visits the provider, and delivers its answer to the callback.
+<4> `refusesCode()` makes the code exchange fail instead; a forged `state` is delivered with
+`FederatedSignInBrowser.replacingParameter(browser.returnFromProvider("google"), "state", "forged")`.
+
+`browser.submit(path, json, headers)` sends a JSON `POST` with the browser's cookies. Given no
+token after a sign-in, it is what a forged request looks like and answers `403`; with the session's
+anti-forgery token in the header that token names, or with an `Authorization: Bearer` header, the
+write goes through.
+
+The browser speaks HTTP/1.1 to the application, so the test context closes without waiting on a
+held HTTP/2 connection. The same test runs unchanged on a WebFlux application.
+
+== Reactive (WebFlux) applications
+
+The framework ships **two chains, one per stack**, and exactly one ever applies: the servlet
+`SecurityFilterChain` is `@ConditionalOnWebApplication(type = SERVLET)` and the reactive
+`SecurityWebFilterChain` is `type = REACTIVE`. Spring Security's stacks are mutually exclusive —
+`ServerHttpSecurity` and `HttpSecurity` are unrelated types, and a servlet chain never runs under
+WebFlux — so the two configurations cannot share code, only the contracts they both read.
+
+A WebFlux application therefore gets the same behaviour with no extra configuration:
+
+* the per-entity URL rules generated from `@Secured`, with the identical verb-to-role mapping;
+* `PublicEndpointContribution` for routes that must stay open, and `RoleGatedEndpointContribution` for hand-written routes that need a role;
+* the same header hardening (HSTS, `X-Frame-Options`, CSP), stateless session handling and `401`
+  entry point;
+* the same `ultima-nexus.security.filter-chain.*` properties — a property set once means the same
+  thing on either stack.
+
+Extend the reactive chain with a `ServerHttpSecurityCustomizer` bean, the peer of
+`HttpSecurityCustomizer`:
+
+[source,java]
+----
+@Bean
+ServerHttpSecurityCustomizer basicAuthCustomizer() {
+
+    return http -> http.httpBasic(Customizer.withDefaults());
+}
+----
+
+The `signing-secret` property registers the decoder for whichever stack is running: a `JwtDecoder`
+on a servlet application and a `ReactiveJwtDecoder` on a WebFlux one, both over the same secret and
+both alongside the stack-neutral `JwtEncoder`. A reactive resource server resolves only the reactive
+decoder, so a single decoder would leave a WebFlux application rejecting the very tokens it signs.
+
+Bearer-token validation is wired on both chains: the reactive chain installs
+`oauth2ResourceServer().jwt()` whenever a `ReactiveJwtDecoder` bean is present, exactly as the
+servlet chain does for a `JwtDecoder`, and the roles-claim mapping is shared rather than duplicated —
+one converter definition serves both. Neither is installed when no decoder bean exists, leaving
+authentication to the application.
+
+== Back-off behaviour — supplying your own `SecurityFilterChain`
+
+Applications that need a more elaborate chain (multi-tenant rules, federated identity providers, extra filters in front of the framework's authorization) supply their own `SecurityFilterChain` bean. The framework's auto-configuration is gated on `@ConditionalOnMissingBean(SecurityFilterChain.class)` and silently steps aside — but the per-entity rules generated from `@Secured` are not lost: they're collected into `EntitySecurityContribution` beans and exposed through `EntitySecurityRulesApplier`, which any user-supplied chain can compose:
+
+[source,java]
+----
+@Bean
+SecurityFilterChain customSecurity(
+    final HttpSecurity http,
+    final EntitySecurityRulesApplier rulesApplier,
+    final List<EntitySecurityContribution> contributions) throws Exception {
+
+    return http
+        .csrf(CsrfConfigurer::disable)
+        .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+        .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()))
+        .authorizeHttpRequests(auth -> {
+
+            // Application-specific exceptions FIRST.
+            auth.requestMatchers("/health/**", "/actuator/info").permitAll();
+            // Framework's per-entity rules from @Secured contributions.
+            rulesApplier.apply(auth, contributions);
+            // Catch-all.
+            auth.anyRequest().authenticated();
+        })
+        .build();
+}
+----
+
+The framework deliberately does not configure authentication — JWT resource-server wiring, JWK sources, form-login flows, and authentication providers are explicit application decisions. When you supply your own chain, method-level `@PreAuth` SpEL still works (the framework's `MethodSecurityAutoConfig` / `ReactiveMethodSecurityAutoConfig` is independent of the filter chain) and field-level `@RestrictedField` enforcement still fires at the serializer boundary.
+
+== Runtime configuration reference
+
+Every framework-managed knob in one table. Each property is bindable through any Spring Boot property source (`application.yaml`, command-line, environment variable, `spring.config.import`).
+
+[cols="2,1,3"]
+|===
+| Property | Default | Effect
+
+| `ultima-nexus.security.enabled`
+| `true`
+| Deprecated. `false` is an alias of `ultima-nexus.security.filter-chain.mode=permit-all` plus `ultima-nexus.security.method-security.enabled=false`; the SPI and data-layer beans stay on.
+
+| `ultima-nexus.security.method-security.enabled`
+| `true`
+| Whether the framework enables method security (`@PreAuthorize` evaluation), blocking and reactive.
+
+| `ultima-nexus.security.filter-chain.mode`
+| `enforce`
+| `enforce` applies the entities' rules; `permit-all` serves every request unauthenticated (development and tests; startup fails under a `prod` or `production` profile).
+
+| `ultima-nexus.security.auditor.claim`
+| _(unset)_
+| Optional JWT claim name to read for `@CreatedBy` / `@LastModifiedBy` values. When unset and the principal is a JWT, the framework writes `Authentication.getName()` (defaults to the `sub` claim). When set and the principal is a JWT, the framework reads `Jwt.getClaim(name)`; non-JWT principals always fall back to `Authentication.getName()`. Typical overrides: `email`, `preferred_username`, `oid`, `uid`.
+
+| `ultima-nexus.security.filter-chain.enabled`
+| `true`
+| Install the framework's hardened `SecurityFilterChain`. Required for HTTP-layer URL authorisation from `@Secured` to fire, and on by default whenever the module is on the classpath. Set to `false` to suppress it entirely — an application whose entities declare authorisation rules then refuses to start, because nothing would enforce them.
+
+| `ultima-nexus.security.filter-chain.csrf`
+| `AUTO`
+| `AUTO` requires the anti-forgery token on state-changing requests whenever the chain keeps a session (an interactive sign-in); `ENABLED` always; `DISABLED` never. A request presenting an `Authorization` header is never asked for it. See "Cross-site request forgery" under federated sign-in.
+
+| `ultima-nexus.security.filter-chain.frame-options`
+| `DENY`
+| `DENY` blocks all iframing (click-jacking defence). Other values: `SAMEORIGIN`, `DISABLED`.
+
+| `ultima-nexus.security.filter-chain.content-security-policy`
+| `default-src 'self'`
+| Empty string disables the header. Override with a project-specific CSP.
+
+| `ultima-nexus.security.filter-chain.hsts.enabled`
+| `true`
+| Emit `Strict-Transport-Security`.
+
+| `ultima-nexus.security.filter-chain.hsts.max-age-seconds`
+| `31536000`
+| One year — `hstspreload.org` minimum.
+
+| `ultima-nexus.security.filter-chain.hsts.include-subdomains`
+| `true`
+| Emit `includeSubDomains`.
+
+| `ultima-nexus.security.filter-chain.hsts.preload`
+| `false`
+| Preload submission is an explicit operational decision — keep off until ready.
+
+| `ultima-nexus.security.filter-chain.jwt.signing-secret`
+| _(unset)_
+| Shared secret for HS256. Setting it registers a matched `JwtEncoder` / `JwtDecoder` pair so a self-hosted application that issues its own tokens needs no JOSE wiring. Unset by default — a key generated at startup would invalidate every issued token on restart and differ across instances. Must be at least 32 bytes; a shorter value fails at startup.
+
+| `ultima-nexus.cors.enabled`
+| `false`
+| Master toggle. Register the application-global CORS policy (a `CorsFilter` ordered ahead of Spring Security, plus a `CorsConfigurationSource` bean). Opt-in so the framework never opens a cross-origin policy on an app that has not asked for one.
+
+| `ultima-nexus.cors.allowed-origins`
+| _(empty)_
+| Application-global CORS allowed origins. Per-entity overrides use `@Secured(cors = @Cors(...))`.
+
+| `ultima-nexus.cors.allowed-methods`
+| `GET,POST,PUT,PATCH,DELETE,OPTIONS`
+| Application-global CORS allowed methods.
+
+| `ultima-nexus.cors.allowed-headers`
+| `*`
+| Application-global CORS allowed request headers.
+
+| `ultima-nexus.cors.exposed-headers`
+| `Location,ETag,Last-Modified`
+| CORS response headers exposed to browsers.
+
+| `ultima-nexus.cors.allow-credentials`
+| `false`
+| Whether `Access-Control-Allow-Credentials: true` is emitted. Invariant: cannot be `true` together with a wildcard `*` in `allowed-origins` — rejected at compile time for `@Cors` and at startup for the global policy.
+
+| `ultima-nexus.cors.max-age-seconds`
+| `1800`
+| Browser pre-flight cache lifetime.
+
+| `ultima-nexus.cors.tenant.enabled`
+| `false`
+| Resolve the allowed origins from the current tenant instead of the application-wide list. Requires multi-tenancy enabled (`ultima-nexus.tenancy.enabled`) and a `TenantContext` bean.
+
+| `ultima-nexus.cors.tenant.origins.<tenant>`
+| _(empty)_
+| Static per-tenant allowed-origins map consulted by the built-in resolver. Supply a `TenantCorsOriginResolver` bean instead for a dynamic source.
+|===
+
+== Performance notes
+
+The framework's security weave is designed to add zero per-request overhead on the un-secured path and bounded, allocation-free overhead on the secured path:
+
+* **Un-secured entities pay nothing.** The `@Secured` codegen weave is gated on `securityConfig.enabled()` — if the entity carries no `@Secured`, the generated controller emits no `@PreAuthorize`, no `SecurityContextAccessor` field, no `EDIT_ROLES` constant. Default-null SPI getters mean even shared-support classes (e.g. `MvcControllerOnTheFlyProjectedSupport`) skip the security gate at zero cost.
+* **Method-level `@PreAuthorize` is reflection-free per request.** Spring Security 7's `@EnableMethodSecurity` and `@EnableReactiveMethodSecurity` build AOT-friendly, `AuthorizationManager`-based interceptors (no per-request reflection scan). The framework's `MethodSecurityAutoConfig` and `ReactiveMethodSecurityAutoConfig` adopt those defaults verbatim.
+* **HTTP-layer URL authorisation is `O(rules)` once, not per-request.** Each `EntitySecurityContribution` installs one `requestMatchers(...)` rule at startup. The filter chain consults the rules in a single matcher walk per request; there's no per-controller bean lookup or per-method annotation scan.
+* **`@RestrictedField` masking is allocation-bounded per-field.** Jackson's `ValueSerializerModifier` wraps each restricted property exactly once at startup; per-request the wrapper performs one `SecurityContextAccessor.hasRole(...)` lookup and either delegates (unmasked) or invokes `MaskApplier.apply(...)`. Masking allocates a single short `String` (`"***"`, `"***1234"`, etc.) — no JSON-tree intermediate, no reflection.
+* **On-the-fly `?fields=` gate is pre-projection.** The gate runs in `resolveFields(...)` before the criteria query is dispatched, so unauthorised reads never read the column from the database (no SELECT, no row deserialisation, no Jackson serializer invocation). The gate consults the registry once per requested field via a `LinkedHashMap` lookup.
+* **DSL-JSON adapter takes the fast path on un-restricted entities.** `RestrictedFieldDslJsonCustomizer` captures the runtime per-class writer / reader at startup; per-request the wrapper performs an `O(1)` registry lookup and delegates directly when no field is restricted for the current principal.
+
+== Auditing -- `@CreatedBy` / `@LastModifiedBy`
+
+When an entity carries `@EntityConfig(auditable = true)`, the framework auto-populates the generated `createdBy` and `lastModifiedBy` columns from the currently authenticated principal. The author is resolved by the store-independent `configuration-spring-auditing` module, which activates whenever Spring Security is on the classpath, and is read by every store: JPA through Spring Data's auditing listener, `@PersistJdbc` and `@PersistJooq` through the same `AuditorAware<String>` bean when the generated adapter stamps a write (see xref:jdbc-persistence.adoc#_audit_columns[Spring Data JDBC] and xref:jooq-persistence.adoc#_audit_columns[jOOQ]), and `@PersistR2dbc` through a `ReactiveAuditorAware<String>` read from the Reactor context of the request (see xref:r2dbc-persistence.adoc#_audit_columns[Spring Data R2DBC]). Applications without Spring Security see no auditor bean and the columns stay `null` until the application declares one.
+
+[cols="1,1,3"]
+|===
+| Principal shape | Default `createdBy` value | Override
+
+| `UsernamePasswordAuthenticationToken` (form login, basic auth)
+| `Authentication.getName()` — the username
+| Declare your own `AuditorAware<String>` bean to back off the default
+
+| `JwtAuthenticationToken` (OAuth2 / OIDC)
+| `Authentication.getName()` — defaults to the `sub` claim
+| Set `ultima-nexus.security.auditor.claim=<claim-name>` to read a different claim (e.g. `email`, `preferred_username`, `oid`)
+
+| Anonymous / unauthenticated
+| empty `Optional` → column stays `null`
+| Not applicable
+|===
+
+=== Selecting a non-`sub` JWT claim
+
+When the JWT `sub` is an opaque identifier (e.g. Auth0 `auth0|...`, Azure AD object id) and you want the audit column to carry a human-readable user id, point the framework at a different claim:
+
+[source,yaml]
+----
+# application.yaml
+ultima-nexus:
+  security:
+    auditor:
+      claim: email
+----
+
+When `claim` is non-blank AND `spring-security-oauth2-jose` is on the classpath, the framework registers `JwtClaimAuditorAware` instead of the plain `SpringSecurityAuditorAware`. It reads the named claim from `Jwt.getClaim(...)`; if the claim is missing, blank, or non-string, it falls back to `Authentication.getName()`. Non-JWT principals (form login, basic auth) also fall back to `getName()` — the override is JWT-specific by construction.
+
+The claim-name override changes only the *value* written to `@CreatedBy` / `@LastModifiedBy`. The wiring is a compile-time decision: switching the property at runtime requires a context refresh.
+
+=== Back-off
+
+Applications that need a different audit source — e.g. tenant id, request-id correlator, machine identity for system-driven mutations — declare their own `AuditorAware<String>` bean. The framework auto-configuration is gated on `@ConditionalOnMissingBean(AuditorAware.class)` and silently steps aside.
+
+[source,java]
+----
+@Bean
+AuditorAware<String> tenantScopedAuditor() {
+
+    return () -> Optional.ofNullable(TenantContext.current())
+        .map(t -> t.id() + ":" + currentPrincipal())
+        .or(() -> Optional.of("system"));
+}
+----
+
+== See Also
+
+* xref:annotations.adoc[Annotations]
+* xref:dto-topology.adoc[DTO Topology]
+* xref:validation.adoc[Request-Body Validation]
+* xref:etags.adoc[Conditional Requests]
+* xref:grpc.adoc#grpc-security[gRPC Transport — security]
+* xref:graphql.adoc#graphql-security[GraphQL Transport — security]
+* xref:openapi.adoc[OpenAPI 3.1 Spec] — `@ApiSecurity` registers schemes; secured operations carry per-method `@SecurityRequirement`; `401` + `403` added to every status-code matrix.

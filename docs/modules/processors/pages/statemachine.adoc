@@ -1,0 +1,353 @@
+= Lifecycle State Machine (`@StateMachine` / `@Transition`)
+:description: A @StateMachine annotation names an enum field a CRUD entity transitions through, and @Transition declares the legal (from, event, to) edges. Every new entity starts in the machine's initial state and the state changes only through transitions. The framework generates a transition table, guards every transition (refusing illegal or guard-rejected events with a 409), exposes the legal next events at GET /\{id}/transitions, advertises them as state-conditional HATEOAS links, and — opt-in — publishes a transition event and appends an audit-history row, across REST and messaging alike.
+:toc:
+:toclevels: 3
+
+Most domain entities have a lifecycle: an order is drafted, submitted, shipped; a ticket is opened, assigned, closed. Encoding that lifecycle as a guarded graph — rather than ad-hoc `if (status == ...)` checks scattered across services — is a 2026 baseline for correctness. The framework drives the lifecycle from two annotations: `@StateMachine` names the state field, and `@Transition` declares each legal edge. The generated code refuses any event that is not legal from the current state, so an illegal transition can never corrupt an entity.
+
+The engine is a framework-owned deterministic transition table — a vendor-neutral `(currentState, event) -> nextState` lookup carrying no third-party state-machine library. The same table drives every transport: a transition requested over HTTP and the identical transition requested over a message broker pass through one guarded use case.
+
+== Quick start
+
+[source,java]
+----
+public enum OrderStatus { DRAFT, SUBMITTED, SHIPPED, CANCELLED }
+
+@GenerateStack
+@StateMachine(field = "status")
+@Transition(from = "DRAFT", on = "cancel", to = "CANCELLED")           // <1>
+public record Order(@Nullable UUID id, String reference, OrderStatus status, boolean paid) {
+
+    @Transition(from = "DRAFT", to = "SUBMITTED")                      // <2>
+    public Order submit() {
+        return new Order(id, reference, OrderStatus.SUBMITTED, paid);
+    }
+
+    @Transition(from = "SUBMITTED", to = "SHIPPED", guard = "paid")    // <3>
+    public Order ship() {
+        return new Order(id, reference, OrderStatus.SHIPPED, paid);
+    }
+}
+----
+<1> A *type-level* transition declares a pure state change with no business method — the framework performs the state set itself. The `on` event is required.
+<2> A *method-level* transition ties the edge to the business method carrying its effect; the event defaults to the method name (`submit`).
+<3> A *guard* names a boolean predicate on the entity (`paid()`); the framework refuses the transition with a `409 Conflict` when it returns `false`, before the method runs.
+
+Generating `Order` produces, in addition to the CRUD stack:
+
+* `OrderTransitions` — a `@Component` holding the immutable transition table;
+* `OrderSubmitUseCase` / `OrderShipUseCase` — the method-backed transition use cases, with the lifecycle guard woven in;
+* `OrderCancelUseCase` — the type-level transition use case performing the plain state set;
+* `OrderTransitionsController` — exposing the transitions query and the type-level drive endpoint.
+
+== The generated surface
+
+For the entity above the generated REST API is:
+
+[cols="2,3"]
+|===
+| Endpoint | Behaviour
+
+| `POST /orders/\{id}/submit`
+| Drives the `submit` transition. `409 Conflict` if the order is not in `DRAFT`.
+
+| `POST /orders/\{id}/ship`
+| Drives the `ship` transition. `409 Conflict` if not in `SUBMITTED`, or if `paid()` is `false`.
+
+| `POST /orders/\{id}/cancel`
+| Drives the type-level `cancel` transition (plain state set). `409 Conflict` if not in `DRAFT`.
+
+| `GET /orders/\{id}/transitions`
+| Returns the events legal from the order's current state — for example `["ship"]` for a submitted order.
+|===
+
+A rejected transition raises a `TransitionRejectedException`, which the framework maps to an RFC 9457 `ProblemDetail` with status `409 Conflict`.
+
+== The initial state and the server-owned state field
+
+The state field belongs to the server. A client never sets it: every change goes through a transition, so the guard and the transition table see every move.
+
+=== Where a new entity starts
+
+Every created entity starts in the machine's *initial state*. By default the framework derives it from the graph: it is the single state some transition leaves but no transition enters — `DRAFT` in the quick start. Declare it explicitly when the graph cannot say:
+
+[source,java]
+----
+@StateMachine(field = "status", initial = "DRAFT")
+----
+
+The initial state is checked at compile time. When `initial` is omitted and the graph has no single entry state — several states are never entered, or every state is the target of some transition — the build fails with an error asking for `@StateMachine(initial = "<STATE>")`. A declared `initial` that is not a constant of the state enum fails the build too.
+
+=== What each write does with the state
+
+[cols="1,3"]
+|===
+| Write | State handling
+
+| Create (`POST`, bulk create, messaging, CLI, gRPC, GraphQL)
+| The server sets the initial state, whatever the request carried.
+
+| Full replacement (`PUT`, bulk replace)
+| The server keeps the stored state; the value in the body, if any, is ignored.
+
+| Filtered replacement (`PUT /bulk/filtered`)
+| Each matched row keeps its own state.
+
+| Partial update (`PATCH` — merge patch, JSON Patch, typed partial — single, bulk and filtered)
+| A patch naming the state field is refused with `400 Bad Request` naming the events that move it: a patch is an explicit instruction to change a field, so it is refused rather than silently dropped.
+
+| Business action (`@Action` self-mutation or bulk mutation, on every transport)
+| The action's result never writes the state: the stored state is kept, and a result naming another state is refused with `409 Conflict` (see <<business-actions,Business actions never move the state>>).
+
+| Transition (`POST /\{id}/\{event}`)
+| The only way the state changes.
+|===
+
+The create and replace rules are enforced in the generated service — the one layer every transport reaches — so a message consumer, a CLI command or a frontend form behaves exactly like the REST endpoint. They hold on the reactive stack as well.
+
+[[business-actions]]
+=== Business actions never move the state
+
+A business action on a `@StateMachine` entity may change any other field, but not the state. The generated use case patches the action's result back onto the loaded entity *without* the state field, and when the method returned a different state it refuses the call with `409 Conflict` (`transition_rejected`) before anything is saved — the change is refused, not silently dropped, because dropping it would keep the action's other changes while losing part of what the caller asked for:
+
+[source,java]
+----
+@Action
+public Ticket forceClose() {
+
+    return new Ticket(id, subject, TicketStatus.CLOSED);   // refused: 409, the row is unchanged
+}
+----
+
+[source,json]
+----
+{
+  "title": "transition_rejected",
+  "status": 409,
+  "detail": "Action 'forceClose' cannot change status from OPEN to CLOSED: the state changes only through a transition event (close, reopen)"
+}
+----
+
+The same holds for a bulk mutation — the whole filtered batch is refused and rolled back — and on every transport the action is exposed on (REST, messaging, CLI), since they all drive the same use case.
+
+A method-backed `@Transition` is the one method allowed to move the state, and only to its declared target: the use case writes the target state itself, so the method may leave the state untouched, and a method returning any state other than the current one or the target is refused the same way (`Transition method 'submit' cannot move status to SHIPPED: event 'submit' moves it to SUBMITTED`). This holds on the reactive stack too, where the method-backed transition is the only action generated.
+
+Whether a method changes the state depends on the values it computes, so the check runs in the generated use case, not at compile time.
+
+=== The request types
+
+The state field is *response-only*: it appears on responses and never on a request type.
+
+* A split request/response DTO topology has no state field on the request, create or patch; a request carrying one is refused with `400`, like any unknown field.
+* One DTO shared by request and response (`GenerateDtoMode.SINGLE`), or the entity itself as the body (`GenerateDtoMode.NONE`), necessarily carries the field. The server ignores it on create and replace as described above, so a client that echoes a representation it read back is never refused for it.
+* The generated frontends (Vaadin, htmx, Compose) render the state read-only and never offer an input for it; the typed and Kotlin Multiplatform clients follow the request types.
+
+The state field carries no required-on-create constraint (see xref:validation.adoc#fields-required-on-create[Fields a create must carry]): the server always supplies it.
+
+=== Generated tests
+
+The generated functional test of a `@StateMachine` entity asserts that a created entity starts in the initial state. When the request body carries the state field (`SINGLE` or `NONE`), it also asserts that a create carrying another state still starts in the initial one. Generated request bodies never send the state, and generated test data seeds the initial state.
+
+When the entity also has business actions and reads rows by id, the generated action suite asserts that no action moves the state: each self-mutation either answers its success status with the state it found, or is refused with `409 Conflict` (`transition_rejected`) and leaves the stored row exactly as it was.
+
+[IMPORTANT]
+====
+The entity must read its rows by id — `FIND_BY_ID` or `PATCH_BY_ID` among its operations — since a transition loads the row it moves and a replacement loads the stored state. Leaving both out is a compile error.
+====
+
+[[read-only-entities]]
+=== A read-only entity
+
+A state machine does not need write routes. An entity declared with `@GenerateStack(operations = {FIND_BY_ID, FIND_ALL})` and a `@StateMachine` compiles, and its only writes are the transitions:
+
+[source,java]
+----
+@GenerateStack(operations = { CrudOperation.FIND_BY_ID, CrudOperation.FIND_ALL })
+@StateMachine(field = "status")
+@Transition(from = "PENDING", on = "approve", to = "APPROVED")
+public record Suggestion(@Nullable UUID id, String text, SuggestionStatus status) {}
+----
+
+A transition writes the row it moved, so the generated output port and the store adapter of a state-machine entity always carry `save` and `updateById` (and the conditional `updateByIdIf` the transitions write through), whatever `operations` lists. Those are persistence ports only: the REST routes, the service, the input ports and the generated tests keep following the declared operations, so the entity above exposes `GET /suggestions`, `GET /suggestions/\{id}`, the transition drive endpoints and nothing else — no `POST` or `PUT`.
+
+== Guards
+
+A guard is the name of a boolean predicate on the entity record. `@Transition(..., guard = "paid")` enforces `paid()` before applying the transition; a `false` result refuses the event with a `409`. Guards are pure entity predicates — they carry no framework type and are evaluated against the loaded entity, so the same guard works on every supported store, blocking or reactive.
+
+[IMPORTANT]
+====
+A guarded transition loads the entity, reads its current state, and saves the change over its output ports, so `@StateMachine` requires a *relational store* — `@PersistJpa`, `@PersistJooq`, or the reactive `@PersistR2dbc`. Combining it with a store-free output adapter (`@CallHttp` or a messaging producer — nothing to read) is a compile error with an actionable message: a write-only surface has no current state to guard against.
+====
+
+[[transitions-by-party]]
+=== Who may drive a transition — `by` (owned entities)
+
+The guard is an entity predicate and does not know who is calling. On an entity that declares `@OwnedBy` the caller is decided by ownership instead, and `@Transition.by` narrows it per edge:
+
+[source,java]
+----
+@OwnedBy(value = "inviter", alsoReadableBy = "invitee")
+@StateMachine(field = "status")
+@Transition(from = "INVITED", on = "accept", to = "ACCEPTED", by = TransitionBy.PARTY) // <1>
+@Transition(from = "INVITED", on = "decline", to = "DECLINED", by = TransitionBy.PARTY)
+@Transition(from = "ACCEPTED", on = "revoke", to = "REVOKED", by = TransitionBy.OWNER) // <2>
+@Transition(from = "INVITED", on = "withdraw", to = "REVOKED")                          // <3>
+public record PlaylistShare(...) {}
+----
+<1> Only the subject in `alsoReadableBy` (the invitee) may drive it. The owner gets `404`.
+<2> Only the owner (the inviter) may drive it. The invitee, who reads the row, gets `404`.
+<3> `TransitionBy.EITHER`, the default: the owner and the second subject.
+
+The restriction is part of the query that loads and writes the row, the one that narrows every owned read, so a caller outside the party is answered exactly as for a row they cannot see (`404`), the compare-and-set still decides concurrent races, and no guard method has to learn the caller. A stranger gets `404` on every transition; `GET /\{id}/transitions` answers for the rows the caller may read.
+
+* `by = OWNER` or `PARTY` needs `@OwnedBy(alsoReadableBy = ...)` on the entity and a type-level `@Transition`; anywhere else it is a compile error. On an owned entity without a second subject every transition is the owner's.
+* Transitions backed by a business method (`@Transition` on a method) are not narrowed by party.
+* `by` applies to method-backed transitions too: the method runs only for the party the transition is reserved to, and everybody else gets the answer an absent row gives. It is declared on the method's `@Transition`.
+* A guard is a method of the entity and takes no argument, so it cannot see the caller. Express "who" declaratively as a party (`by`); when the transition handler needs the caller (to audit or notify), read `TransitionContext.caller()`: the authenticated subject that drove the transition. On the blocking stack it is the security context's subject (`null` for an anonymous or system-run call); on the reactive stack it is the subject an owned entity's ownership scope is bound to, and `null` on an entity that is not owned.
+* On the blocking stacks (JPA, Spring Data JDBC, jOOQ) the use case runs inside `TransitionScopes.call(...)`: the load and the compare-and-set write ask the entity's ownership bean for the transition's scope instead of the read and writable ones, so the second subject loads and writes exactly the rows the transition reserves to them.
+* Owned state machines are generated for `@PersistR2dbc` entities with `@ExposeReactiveRest`.
+
+[[concurrent-transitions]]
+== Concurrent transitions
+
+A transition is a compare-and-set. The generated use case loads the row, checks the event against the loaded state, and writes the new state with the *loaded state as a condition of the write itself* — `updateByIdIf` with `status = <the state it read>`, decided by the store in the statement that writes (see xref:application:compare-and-set.adoc[Compare-and-set writes]). Two callers that read the same state and drive the same event, or two different events from that state, cannot both succeed: the first write moves the row, the second finds the state changed, writes nothing, and is refused with `409 Conflict` (`transition_rejected`: _Event 'submit' lost to a concurrent change_), exactly like an illegal event. No application-side locking is needed, and it holds on the blocking (JPA, JDBC, jOOQ) and the reactive (R2DBC) stack alike.
+
+The refusal rolls the transition back as a whole, so a lost race publishes no transition event, writes no history row and runs no handler (see <<transition-handlers,Transition handlers>>).
+
+NOTE: The write goes through the entity's output port, below the service, so the rule that `updateByIdIf` cannot move a state machine's state — a service-level write keeps the stored state — does not apply: a transition is the one write allowed to change it. An entity on a custom base type keeps the plain save, since the framework does not own its port.
+
+[[transition-handlers]]
+== Transition handlers: a side effect in the transition's transaction
+
+A transition often has to do something besides flipping a status: apply an accepted suggestion, charge a card, enqueue a shipment. Doing it in the controller before or after the generated drive endpoint leaves a window in which the effect happened and the status did not, or the other way round. A *handler* closes it: `@Transition(handler = "beanName")` names a Spring bean that the generated use case calls in the transition's own transaction.
+
+[source,java]
+----
+@Transition(from = "PENDING", on = "approve", to = "APPROVED", handler = "applySuggestion")
+----
+
+[source,java]
+----
+@Component("applySuggestion")
+class ApplySuggestion implements TransitionHandler<Suggestion> {
+
+    @Override
+    public void handle(TransitionContext<Suggestion> context) {
+        artists.rename(context.after().subjectId(), context.after().proposedValue());
+    }
+}
+----
+
+`TransitionContext` carries the entity as it was loaded (`before`), as it was written (`after`), the `event` and the `caller` that drove it (see xref:statemachine.adoc#transitions-by-party[Who may drive a transition]). The use case runs the handler after the new state is written and before the transaction commits, and before the transition event and the history row, so:
+
+* whatever the handler writes through the same transaction commits with the state change, and an exception it throws rolls the whole transition back — the state is unchanged and neither the history row nor the event exists;
+* a transition that lost a concurrent race (see <<concurrent-transitions,Concurrent transitions>>) or was refused by its guard never reaches the handler;
+* the handler runs however the transition is driven — the REST route, a message, or an in-process call of the generated `\{Entity}\{Event}UseCase` — so the effect cannot be skipped by choosing another way in.
+
+A reactive (`@PersistR2dbc`) entity implements `ReactiveTransitionHandler<EntityType>` instead, returning a `Flow.Publisher<Void>` that the pipeline subscribes to inside the transaction; reactive writes the handler makes join it, and an error signal rolls the transition back. The bean is looked up by name (`@Qualifier`), so a missing or mistyped handler bean fails the application start rather than silently dropping the effect.
+
+[[internal-transitions]]
+== Keeping a transition internal
+
+Some events must never be triggered by a client: a decision that an administrator route applies only after doing the real work. `@Transition(internal = true)` keeps a type-level transition off the public surface:
+
+[source,java]
+----
+@Transition(from = "PENDING", on = "reject", to = "REJECTED", internal = true)
+----
+
+An internal transition has no `POST /\{id}/\{event}` route, is not listed by `GET /\{id}/transitions`, advertises no HATEOAS link, and gets no client, frontend or generated-test call. Its use case (`\{Entity}\{Event}UseCase`) is still generated as a Spring bean, so the application's own code — a hand-written controller with its own security, a scheduled job — injects it and drives the transition, with the same guard, compare-and-set, handler, event and history as any other. The transition table still permits it, so it stays legal from its source state.
+
+`internal` is supported on type-level transitions. A method-backed transition is served by the action surface; declaring `internal = true` on a method is a compile error.
+
+== State-conditional HATEOAS links
+
+When the entity is `@Queryable(hateoas = true)`, every order representation carries one `_links.<event>` affordance per event legal from its current state — and only those. A draft order advertises `_links.submit` and `_links.cancel`; a submitted order advertises `_links.ship`; a shipped order advertises none. A client follows the lifecycle by following links, never by constructing transition URLs itself.
+
+== Transition events (opt-in)
+
+A state change is a domain event. Add `@Events` to the entity and each committed transition publishes an `\{Entity}TransitionedEvent` through the same `EventPublisherPort` the CRUD events use, delivered to `@TransactionalEventListener` consumers after commit:
+
+[source,java]
+----
+@GenerateStack
+@Events
+@StateMachine(field = "status")
+public record Order(...) { ... }
+----
+
+[source,java]
+----
+@Component
+class OrderFulfilment {
+
+    @TransactionalEventListener
+    void onTransitioned(OrderTransitionedEvent event) {
+        // react to a committed lifecycle change
+    }
+}
+----
+
+See xref:events.adoc[Domain Events] for the event-delivery model.
+
+== Transition history (opt-in)
+
+`@StateMachine(field = "status", history = true)` appends one audit row per committed transition to a shared `transition_history` table, capturing the entity type and id, the source and target state, the event, the timestamp, and the acting principal. The framework ships a relational `TransitionHistoryPort` backed by `JdbcTemplate`; an application can redirect the audit trail to a different store by declaring its own `TransitionHistoryPort` bean, which the auto-configuration backs off in favour of.
+
+[source,sql]
+----
+CREATE TABLE transition_history (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    entity_type VARCHAR(255) NOT NULL,
+    entity_id   VARCHAR(255) NOT NULL,
+    from_state  VARCHAR(255) NOT NULL,
+    to_state    VARCHAR(255) NOT NULL,
+    event       VARCHAR(255) NOT NULL,
+    occurred_at TIMESTAMP    NOT NULL,
+    actor       VARCHAR(255)
+);
+----
+
+The generated migration creates this table: add `transition-history` to the `ultimanexus.migration.frameworkTables` processor option (see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]). The statements are also available as `TransitionHistorySchema.script()`. The write runs inside the transition's write transaction, so a history row commits atomically with the state change.
+
+[[reactive-history]]
+=== History on a reactive (R2DBC) application
+
+A reactive application needs no `JdbcTemplate`. The generated reactive use case writes through a `ReactiveTransitionHistoryPort` (`Flow.Publisher<Void> record(TransitionRecord)`), and the framework ships an R2DBC implementation backed by the application's `DatabaseClient`. It is registered automatically when a `DatabaseClient` bean exists and the application declares no history port of its own, and it writes the same `transition_history` table.
+
+The insert is composed into the transition's own pipeline, on the connection the transition's transaction already holds. The row therefore commits with the state change, and a transition that is rolled back — a refused guard, a failing handler, a lost compare-and-set — leaves no history row.
+
+An application can still redirect the audit trail:
+
+* declare its own `ReactiveTransitionHistoryPort` bean, and the R2DBC port backs off;
+* declare only a blocking `TransitionHistoryPort` bean, and the framework runs it on a bounded-elastic worker (the pre-existing behaviour). That write happens outside the reactive transaction, so it is not rolled back with the transition.
+
+== Transports
+
+The guard, the rejection, the transition event, and the history row are all woven into the transport-neutral use case, so they apply identically however a transition is driven. A `@StateMachine` entity that also carries `@ExposeMessaging` accepts each event as a command message and runs the *same* guarded use case a controller would — driving an entity's lifecycle from a message broker (a Kafka/RabbitMQ saga or an event-driven workflow) is a first-class path, not an afterthought. An illegal event raises the same `TransitionRejectedException`, surfaced through the messaging error channel rather than as a `409`.
+
+So every input transport works:
+
+[cols="1,2"]
+|===
+| Input | Transition surface
+
+| `@ExposeRest` (default)
+| `POST /\{id}/\{event}` drive endpoints, `GET /\{id}/transitions`, state-conditional HATEOAS links, `409` on rejection.
+
+| `@ExposeMessaging`
+| One command consumer per event drives the same guarded use case; rejection flows to the messaging error channel.
+
+| `@ExposeReactiveRest`
+| The reactive WebFlux peer of the REST surface: `POST /\{id}/\{event}` drive endpoints and `GET /\{id}/transitions` returning `Mono`, `409` on rejection. Generated only with the reactive `@PersistR2dbc` store.
+|===
+
+=== Reactive
+
+A `@StateMachine` entity persisted with `@PersistR2dbc` and exposed with `@ExposeReactiveRest` drives its lifecycle over the non-blocking WebFlux + R2DBC stack. The same guard, rejection, transition event, and history audit are woven into a reactive use case that loads, guards, mutates, and saves over the reactive output ports inside a Reactor pipeline — the history row is written by the R2DBC history port inside the transition's transaction (see <<reactive-history,History on a reactive application>>). The reactive transitions controller exposes the same `POST /\{id}/\{event}` drive endpoints and `GET /\{id}/transitions` query as the blocking one, each returning a `Mono`, and a refused transition surfaces the same `409 Conflict` problem detail. The state read and the save are backend-agnostic, so the transition behaviour is identical to the blocking and jOOQ stores.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence]
+* xref:events.adoc[Domain Events (`@Events`)]
+* xref:hateoas.adoc[HATEOAS / HAL / HAL-FORMS]

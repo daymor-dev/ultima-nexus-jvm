@@ -1,5 +1,0 @@
-name: sakura-boot-integration-test
-version: 'latest'
-title: Sakura Boot — integration test
-nav:
-  - modules/ROOT/nav.adoc

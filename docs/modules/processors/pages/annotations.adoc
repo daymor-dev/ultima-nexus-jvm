@@ -1,0 +1,2137 @@
+= Annotations
+:description: Reference for the @GenerateEntity annotation and its behavior on different source types.
+
+The `annotation-jvm` module provides the annotations that trigger compile-time code generation.
+Every one of them is `CLASS`-retained: it stays in the class file, so a profile declared in another module still carries it, but nothing reads it by reflection at runtime, and the module is a compile-only dependency.
+Annotations are organized in three tiers: Tier 1 (per-layer), Tier 2 (`@GenerateStack`), and Tier 3 (`@GenerateApplication`).
+
+`@GenerateStack` generates a transport- and storage-neutral use-case core; the transport and persistence adapters layered over it — `@ExposeRest`, `@ExposeMessaging`, `@ExposeCli`, `@PersistJpa` — are peers, with REST and JPA applied as defaults when none is named. See xref:transports.adoc[Transports & Persistence] for the composition model and xref:cli.adoc[Command-Line Input] for the `@ExposeCli` command surface.
+
+== `@GenerateEntity`
+
+[cols="1,3"]
+|===
+| Package | `dev.daymor.ultimanexus.jvm.annotation`
+| Target | `ElementType.TYPE` (classes, interfaces, records)
+| Retention | `RetentionPolicy.CLASS` (kept in the class file for the code generators, not loaded at runtime)
+| Parameters | `value` / `entity` (alias pair) -- accepts `@EntityConfig`
+|===
+
+Entity configuration (table name, versioning, auditing, soft delete, inheritance) is grouped in a nested `@EntityConfig` annotation:
+
+[source,java]
+----
+@GenerateEntity(@EntityConfig(versioned = true, auditable = true))
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+Marks a type for compile-time generation of a JPA entity class containing fields, getters, setters, `equals`, `hashCode`, `compareTo`, and a builder.
+
+When this annotation is present on a type, the annotation processor generates `\{ClassName}Entity` in the same package.
+The behavior varies depending on the source kind of the annotated type.
+
+=== On an Interface
+
+The interface must extend `Identifiable<I>`.
+Properties are extracted from getter methods declared on the interface (methods inherited from `Identifiable` itself, such as `getId()`, are excluded).
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateEntity;
+import dev.daymor.ultimanexus.jvm.domain.identifiable.Identifiable;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateEntity
+public interface Company extends Identifiable<UUID> {
+
+    @Nullable
+    String getName();
+
+    @Nullable
+    String getAddress();
+}
+----
+
+Generated class: `CompanyEntity implements Company`.
+
+This is the **recommended** approach.
+Interfaces give you a clean separation between the domain contract and the persistence implementation.
+
+=== On an Abstract Class
+
+The abstract class must implement `Identifiable<I>`.
+Properties are extracted from abstract getter methods.
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateEntity;
+import dev.daymor.ultimanexus.jvm.domain.identifiable.Identifiable;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateEntity
+public abstract class Company implements Identifiable<UUID> {
+
+    @Nullable
+    public abstract String getName();
+
+    @Nullable
+    public abstract String getAddress();
+}
+----
+
+Generated class: `CompanyEntity extends Company`.
+
+Use this when you need to provide default method implementations or shared state in the base type.
+
+NOTE: The processor skips abstract classes that are themselves generated (i.e., already carry `@Generated`), preventing infinite recursion.
+
+=== On a Concrete Class
+
+The class must declare an `id` field.
+Properties are extracted from all non-static declared fields (excluding `id`).
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateEntity;
+
+import java.util.UUID;
+
+@GenerateEntity
+public class Company {
+
+    private UUID id;
+
+    private String name;
+
+    private String address;
+}
+----
+
+Generated class: `CompanyEntity implements Identifiable<UUID>`.
+
+The generated entity does not extend the source class -- it is a standalone class that copies the field definitions.
+
+=== On a Record
+
+The record must declare an `id` component.
+Properties are extracted from record components (excluding `id`).
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateEntity;
+
+import java.util.UUID;
+
+@GenerateEntity
+public record Company(UUID id, String name, String address) {}
+----
+
+Generated class: `CompanyEntity implements Identifiable<UUID>`.
+
+Records are a concise way to define entity schemas.
+The generated entity is a mutable JPA class -- the record itself serves only as the schema definition.
+
+== Entity Feature Attributes
+
+=== `versioned` -- Optimistic Locking
+
+All three annotations support opt-in optimistic locking via the `versioned` attribute on `@EntityConfig`:
+
+[source,java]
+----
+@GenerateEntity(@EntityConfig(versioned = true))
+@GenerateStack(entity = @EntityConfig(versioned = true))
+@GenerateApplication(@EntityConfig(versioned = true))   // applies to all inner types
+----
+
+When enabled, the generated entity includes a `@Version private Long version;` field.
+Hibernate uses this field for optimistic concurrency control -- if two transactions update the same row concurrently, the second one receives an `OptimisticLockException` instead of silently overwriting the first.
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(versioned = true))
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+Generated field:
+
+[source,java]
+----
+@Version
+@Nullable
+private Long version;
+----
+
+TIP: In `@GenerateApplication(@EntityConfig(versioned = true))`, the setting applies to all inner types.
+Individual inner types can override this via `@GenerateStack(entity = @EntityConfig(versioned = false))`.
+
+=== `auditable` -- Audit Timestamps
+
+All three annotations support opt-in audit fields via `@EntityConfig`:
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(auditable = true))
+----
+
+When enabled, the generated entity includes four audit fields and a JPA entity listener:
+
+[source,java]
+----
+@EntityListeners(AuditingEntityListener.class) // <1>
+@Entity
+public class CompanyEntity {
+
+    @CreatedDate
+    @Column(updatable = false)
+    @Nullable
+    private Instant createdAt;                  // <2>
+
+    @LastModifiedDate
+    @Nullable
+    private Instant lastModifiedAt;             // <3>
+
+    @CreatedBy
+    @Column(updatable = false)
+    @Nullable
+    private String createdBy;                   // <4>
+
+    @LastModifiedBy
+    @Nullable
+    private String lastModifiedBy;              // <5>
+}
+----
+<1> Registers the Spring Data JPA auditing listener.
+<2> Set automatically on first persist.
+<3> Updated automatically on every save.
+<4> Set to the current principal on first persist (requires an `AuditorAware` bean).
+<5> Updated to the current principal on every save.
+
+[NOTE]
+====
+**Enabling the auditing machinery** is handled by the `configuration-spring-jpa-auditing` auto-configuration module, which is bundled transitively through `starter-spring-classic-backend`. Projects on the classic archetype need no manual `@EnableJpaAuditing`. Projects on `starter-spring-base` (or using bare framework modules) must add `configuration-spring-jpa-auditing` explicitly or declare their own `@EnableJpaAuditing`.
+
+**Populating `createdBy` / `lastModifiedBy`** is done by the store-independent `configuration-spring-auditing` module, which registers an `AuditorAware<String>` over the authenticated Spring Security principal (and a `ReactiveAuditorAware<String>` for `@PersistR2dbc`) whenever Spring Security is on the classpath; it backs off for an auditor bean of your own. Without Spring Security and without an auditor bean, the `createdBy` and `lastModifiedBy` columns remain `null`. See xref:ROOT:configuration.adoc#jpa-auditing[Configuration / JPA Auditing] for the details and for how to supply your own.
+====
+
+=== `softDelete` -- Logical Deletion
+
+All three annotations support opt-in soft delete via `@EntityConfig`:
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(softDelete = true))
+----
+
+When enabled, the generated entity is annotated with Hibernate's `@SoftDelete`.
+Physical `DELETE` statements are replaced with `UPDATE` statements that set a `deleted` column to `true`.
+All queries automatically filter out soft-deleted rows.
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(softDelete = true))
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+Generated class annotation:
+
+[source,java]
+----
+@SoftDelete   // Hibernate 7
+@Entity
+@Table(name = "company")
+public class CompanyEntity { ... }
+----
+
+TIP: Soft delete, versioning, and auditing can all be combined on the same entity:
+`@GenerateStack(entity = @EntityConfig(versioned = true, auditable = true, softDelete = true))`.
+
+=== `restorable` -- Restoring Soft-Deleted Rows
+
+Pair `@EntityConfig(softDelete = true)` with `@Persistence(restorable = true)` to expose a
+`POST /<resource>/\{id}/restore` endpoint that brings a soft-deleted row back.
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(softDelete = true))
+@Persistence(restorable = true)
+public record Ticket(@Nullable UUID id, String subject) {}
+----
+
+A plain `@SoftDelete` row cannot be restored: Hibernate manages the indicator column with no mapped
+field, so there is no supported way to read or clear it. When `restorable = true`, the generator therefore
+maps the soft-delete marker as an explicit `deleted` column instead, pairing it with `@SQLDelete` (a delete
+becomes an `UPDATE ... SET deleted = true`) and `@SQLRestriction("deleted = false")` (every read hides
+deleted rows). The restore operation is then a well-defined update against that column.
+
+[source,java]
+----
+@Entity
+@Table(name = "ticket")
+@SQLDelete(sql = "update ticket set deleted = true where id = ?")   // versioned entities also bump version
+@SQLRestriction("deleted = false")
+public class TicketEntity {
+
+    private boolean deleted;
+    ...
+}
+----
+
+The generated `POST /tickets/\{id}/restore`:
+
+* clears the marker so the row returns to every read,
+* returns `204 No Content` on success and `404 Not Found` when no *soft-deleted* row has that id
+  (restoring a row that was never deleted is a 404),
+* honours the same `If-Match` / `If-Unmodified-Since` preconditions as `DELETE` for a versioned entity
+  (a stale restore is rejected with `412 Precondition Failed`).
+
+[source,http]
+----
+DELETE /tickets/{id}         -> 204   (row now hidden)
+GET    /tickets/{id}         -> 404
+POST   /tickets/{id}/restore -> 204   (row visible again)
+GET    /tickets/{id}         -> 200
+----
+
+NOTE: `@Persistence(restorable = true)` without `@EntityConfig(softDelete = true)` is a compile-time error --
+a hard-deleted row has nothing to restore.
+
+NOTE: The Hibernate mapping above is the JPA stack's. A Spring Data JDBC (`@PersistJdbc`), jOOQ (`@PersistJooq`) or
+R2DBC (`@PersistR2dbc`) entity has no ORM to do it, so the framework maps an insert-only `deleted` column itself and the
+generated adapter flags, restores and lists rows through it, with the same endpoints and the same `404` contract. See
+xref:jdbc-persistence.adoc#_soft_delete_and_restore[Spring Data JDBC], xref:jooq-persistence.adoc#_soft_delete_and_restore[jOOQ]
+and xref:reactive.adoc#reactive-soft-delete[R2DBC]. On JDBC and jOOQ `softDelete` together with `@OwnedBy` is a compile-time error; on R2DBC the delete, the restore and the trash narrow by owner (see xref:reactive.adoc#reactive-owned-soft-delete[Soft delete on an owned reactive entity]).
+
+== Automatic JPA Annotations
+
+=== Enum Detection (`@Enumerated`)
+
+The processor automatically detects properties whose type is a Java `enum` and adds `@Enumerated(EnumType.STRING)` to the generated field.
+This prevents the JPA default of `EnumType.ORDINAL`, which is fragile -- reordering enum constants silently changes the stored value.
+
+[source,java]
+----
+public enum CompanyStatus { ACTIVE, INACTIVE, CLOSED }
+
+@GenerateStack
+public record Company(
+    @Nullable UUID id,
+    @Nullable String name,
+    @Nullable CompanyStatus status    // <1>
+) {}
+----
+<1> `status` is detected as an enum. The generated entity receives `@Enumerated(EnumType.STRING)` on the field.
+
+If you already supply `@Enumerated` on the source element, the processor respects it and does not add its own.
+
+NOTE: Jakarta Persistence 3.2 introduced `@EnumeratedValue` as an alternative for enums that need custom database values (e.g., single-character codes).
+If your enum uses `@EnumeratedValue`, you do not need `@Enumerated` at all -- the JPA provider infers the mapping automatically.
+
+=== Non-Nullable Column Inference (`@Column`)
+
+For non-ID properties, the processor generates `@Column(nullable = false)` when the property is **not** annotated with `@Nullable`.
+This ensures the database schema enforces the same nullability contract as the Java type.
+
+[source,java]
+----
+@GenerateStack
+public record Company(
+    @Nullable UUID id,
+    String name,                      // <1>
+    @Nullable String description      // <2>
+) {}
+----
+<1> `name` is not `@Nullable` -> generated field gets `@Column(nullable = false)`.
+<2> `description` is `@Nullable` -> no `@Column` is added.
+
+If you supply your own `@Column` annotation on a property, the processor does not add a second one.
+
+=== Embeddable Value Objects
+
+The processor supports three modes for embeddable value objects, checked in this order:
+
+==== Mode 1: Auto-Detection (Zero Annotations)
+
+When a property type is not a JDK type, not an enum, and not an entity, the processor auto-detects it as a value object and generates an `@Embeddable` class.
+
+[source,java]
+----
+// Plain record — no JPA annotations needed
+public record Address(String street, String city, String zipCode) {}
+
+@GenerateStack
+public record Company(
+    @Nullable UUID id,
+    String name,
+    @Nullable Address address           // <1>
+) {}
+----
+<1> `Address` is auto-detected. The processor generates `AddressEmbeddable` with `@Embeddable` and uses it in the entity with `@Embedded`.
+
+The generated entity uses `AddressEmbeddable` (not the source `Address` record) for the field type.
+The entire CRUD stack works with entity types only — no DTO-to-entity mapping.
+
+==== Mode 2: `@ValueObject` Inline Field Grouping
+
+Group scalar fields into a generated embeddable class using `@ValueObject` annotations.
+
+[source,java]
+----
+@GenerateStack
+@ValueObject(
+    className = "ContactInfo",
+    fieldAnnotations = Nullable.class)
+public record Employee(
+    @Nullable UUID id,
+    String firstName,
+    @ValueObject("ContactInfo") @Nullable String email,  // <1>
+    @ValueObject("ContactInfo") @Nullable String phone   // <2>
+) {}
+----
+<1> <2> Fields sharing the same `@ValueObject` value are grouped into a single generated `ContactInfo` class with `@Embeddable`.
+
+The entity receives `@Embedded @Nullable ContactInfo contactInfo` instead of the flat fields.
+
+Type-level `@ValueObject` attributes:
+
+[cols="1,3"]
+|===
+| Attribute | Effect
+
+| `className` (or `value`)
+| The generated class name (e.g., `"ContactInfo"` generates `ContactInfo`).
+
+| `fieldAnnotations`
+| Annotations placed on the `@Embedded` field in the entity (e.g., `Nullable.class`).
+
+| `classAnnotations`
+| Annotations placed on the generated `@Embeddable` class.
+|===
+
+Field-level `@ValueObject("groupName")` assigns the field to a group. All fields sharing the same group name are combined.
+
+[NOTE]
+====
+The grouping changes the entity and the generated DTOs, and it never changes your own source type — a
+record you wrote keeps the flat components, because the processor does not rewrite it.
+
+When your record is also the domain type (it implements `Identifiable`, so the framework binds it
+directly rather than generating a model), the mapper therefore has a grouped type on one end and a
+flat one on the other. It bridges them for you: each member is mapped to and from its nested path,
+and a `default` factory method builds the embeddable, which is immutable and has no setter to write
+into. Nothing is required on your side.
+====
+
+The optional `fieldName` attribute overrides the field name inside the generated embeddable:
+
+[source,java]
+----
+@ValueObject("Address") @Nullable String streetAddress,       // <1>
+@ValueObject(value = "Address", fieldName = "zip") @Nullable String zipCode  // <2>
+----
+<1> Field name is `streetAddress` in the embeddable (default -- same as source).
+<2> Field name is `zip` in the embeddable (overridden via `fieldName`).
+
+==== Mode 3: Existing `@Embeddable` Fallback
+
+If a property type is already annotated with `@Embeddable`, the processor adds `@Embedded` to the entity field.
+No class is generated — the existing type is used directly.
+
+[source,java]
+----
+@Embeddable
+public record Address(String street, String city, String zipCode) {}
+
+@GenerateStack
+public record Company(
+    @Nullable UUID id,
+    String name,
+    @Nullable Address address           // <1>
+) {}
+----
+<1> `Address` has `@Embeddable`. The entity receives `@Embedded` on the field, no generation needed.
+
+NOTE: Hibernate 7 provides `@EmbeddedColumnNaming("prefix_%s")` for column prefixing when embedding the same type twice.
+
+== Inheritance Support
+
+The processor supports JPA entity inheritance through the `inheritance` attribute on `@GenerateEntity`, `@GenerateStack`, and `@GenerateApplication`.
+
+=== Inheritance Strategies
+
+[cols="1,3"]
+|===
+| Strategy | Effect
+
+| `NONE` (default)
+| Standalone entity with its own table. No inheritance annotations.
+
+| `SINGLE_TABLE`
+| Generates `@Inheritance(strategy = InheritanceType.SINGLE_TABLE)` and `@DiscriminatorColumn`. All subclasses share one table.
+
+| `JOINED`
+| Generates `@Inheritance(strategy = InheritanceType.JOINED)` and `@DiscriminatorColumn`. Each class has its own table, joined by PK/FK.
+
+| `TABLE_PER_CLASS`
+| Generates `@Inheritance(strategy = InheritanceType.TABLE_PER_CLASS)`. Each concrete class has a separate table.
+
+| `MAPPED_SUPERCLASS`
+| Generates `@MappedSuperclass` instead of `@Entity`. Shares fields with subclasses without a table.
+|===
+
+=== Parent Entity (Defines the Hierarchy)
+
+[source,java]
+----
+@GenerateEntity(inheritance = InheritanceStrategy.SINGLE_TABLE)
+public record Vehicle(@Nullable UUID id, String make) {}
+----
+
+Generated annotations:
+
+[source,java]
+----
+@Entity
+@Table(name = "vehicle")
+@Inheritance(strategy = InheritanceType.SINGLE_TABLE)
+@DiscriminatorColumn(name = "dtype")
+public class VehicleEntity implements Identifiable<UUID> { ... }
+----
+
+=== Child Entity (Joins the Hierarchy)
+
+[source,java]
+----
+@GenerateEntity(discriminatorValue = "CAR")
+public record Car(@Nullable UUID id, String make, int doors) {}
+----
+
+Generated annotations:
+
+[source,java]
+----
+@Entity
+@Table(name = "car")
+@DiscriminatorValue("CAR")
+public class CarEntity implements Identifiable<UUID> { ... }
+----
+
+=== Custom Discriminator Column
+
+[source,java]
+----
+@GenerateEntity(
+    inheritance = InheritanceStrategy.SINGLE_TABLE,
+    discriminatorColumn = "vehicle_type"
+)
+public record Vehicle(@Nullable UUID id, String make) {}
+----
+
+=== `@MappedSuperclass`
+
+Use `MAPPED_SUPERCLASS` when you want to share common fields (id, version, audit timestamps) without creating a queryable entity or table:
+
+[source,java]
+----
+@GenerateEntity(inheritance = InheritanceStrategy.MAPPED_SUPERCLASS)
+public record BaseEntity(@Nullable UUID id) {}
+----
+
+Generated class:
+
+[source,java]
+----
+@MappedSuperclass   // <1>
+@Generated("...")
+public class BaseEntityEntity implements Identifiable<UUID> { ... }
+----
+<1> `@MappedSuperclass` replaces `@Entity`. No `@Table` annotation is generated.
+
+== Annotation Propagation
+
+User-supplied annotations on source elements (getter methods, fields, or record components) are **propagated** to the corresponding generated fields.
+This lets you add JPA annotations like `@Column`, validation annotations like `@NotNull`, or any custom annotations directly on the source type.
+
+[source,java]
+----
+@GenerateEntity
+public interface Company extends Identifiable<UUID> {
+
+    @Column(length = 255, unique = true)
+    @Nullable
+    String getName();
+}
+----
+
+The generated `name` field will carry both `@Column(length = 255, unique = true)` and `@Nullable`.
+
+=== Excluded Annotation Packages
+
+Annotations from the following package prefixes are **not** propagated to generated code:
+
+* `lombok` -- Lombok annotations are consumed by Lombok's own processor and should not appear on generated fields.
+* `dev.daymor.ultimanexus.jvm.annotation` -- The `@GenerateEntity` annotation itself is not propagated (it would trigger re-processing).
+
+== ID Field Defaults
+
+If the source type does not supply JPA annotations on the ID element, the processor adds sensible defaults:
+
+[cols="1,2"]
+|===
+| Annotation | Default
+
+| `@Id`
+| Always added.
+
+| `@GeneratedValue`
+| Added if not already present. Strategy is inferred from the ID type: `UUID` -> UUIDv7 via Hibernate `@UuidGenerator(style = VERSION_7)`, `Long`/`long`/`Integer`/`int` -> `GenerationType.IDENTITY`. Use the `@Id` annotation to override (see below).
+
+| `@Column(nullable = false)`
+| Added if no `@Column` is present.
+
+| `@Nullable`
+| Added if not already present (the ID may be `null` before the entity is persisted).
+|===
+
+You can override any of these by placing the annotation directly on your source type:
+
+[source,java]
+----
+@GenerateEntity
+public interface Company extends Identifiable<UUID> {
+
+    // Override the default @GeneratedValue and @Column
+    @GeneratedValue(strategy = GenerationType.SEQUENCE)
+    @Column(name = "company_id", nullable = false)
+    @Override
+    @Nullable
+    UUID getId();
+
+    @Nullable
+    String getName();
+}
+----
+
+=== `@Id` — Custom ID Generation Strategy
+
+The `@Id` annotation (Tier 1) overrides the default ID strategy without requiring JPA annotations on the source type.
+
+[cols="1,3"]
+|===
+| Attribute | Description
+
+| `strategy`
+| `"AUTO"` (default), `"UUIDv7"`, `"UUIDv4"`, `"TSID"`, `"SEQUENCE"`, `"IDENTITY"`
+
+| `sequence`
+| Sequence name for `SEQUENCE` strategy (e.g., `"company_seq"`); when empty, the sequence is named `id_seq_gen`. The generated migration creates it with `INCREMENT BY` equal to `allocationSize`.
+
+| `allocationSize`
+| Allocation size for `SEQUENCE` strategy (default 50). Entities sharing a sequence must declare the same size; a difference is a compilation error naming both entities.
+
+| `columnName`
+| Override the PK column name (default `"id"`)
+
+| `stronglyTyped`
+| Generate a typed-ID wrapper around the PK value (see `Strongly-Typed Identifiers` below). Default `false`.
+|===
+
+[source,java]
+----
+// UUIDv7 is the default for UUID fields — no annotation needed
+@GenerateEntity
+public record Company(@Nullable UUID id, String name) {}
+
+// TSID: 64-bit time-sorted Long — half the storage of UUID
+// Requires hypersistence-utils on the classpath
+@GenerateEntity
+@Id(strategy = "TSID")
+public record Notification(@Nullable Long id, String message) {}
+
+// Explicit SEQUENCE strategy with custom sequence
+@GenerateEntity
+@Id(strategy = "SEQUENCE", sequence = "company_seq", allocationSize = 25)
+public record Payment(@Nullable Long id, String amount) {}
+
+// Override the PK column name
+@GenerateEntity
+@Id(columnName = "company_id")
+public record Company(@Nullable UUID id, String name) {}
+----
+
+=== `@Id(stronglyTyped = true)` — Strongly-Typed Identifiers
+
+Strongly-typed identifiers (also known as typed-ID wrappers) prevent cross-entity ID confusion at compile time: a `CustomerId` cannot be passed where a `TicketId` is expected. They are a DDD-style best practice for domain clarity.
+
+Under the hood, the framework emits an `@Embeddable` JPA wrapper *record* and references it on the generated entity via `@EmbeddedId`. This follows the Hibernate 7 recommendation: an `@Embeddable` record is the preferred form for an `@EmbeddedId`, and the JPA specification forbids `AttributeConverter` on `@Id` fields. A single-component record also round-trips as a nested `{"value": ...}` object in both Jackson and DSL-JSON natively, with no serializer-specific annotation.
+
+Two flavours are supported:
+
+*Explicit* — `@Id(stronglyTyped = true)` on a record whose `id` is a plain scalar. The framework emits both the domain record and the JPA wrapper:
+
+[source,java]
+----
+@GenerateEntity
+@Id(stronglyTyped = true)
+public record Ticket(@Nullable UUID id, String subject) {}
+
+// Generated:
+//   public record TicketId(UUID value) {}                         // plain domain type
+//   @Embeddable public record TicketIdEmbeddable(                 // JPA wrapper record; inner column is `id`
+//       @Column(name = "id", nullable = false) UUID value) { ... }
+//   @Entity public class TicketEntity {                           //
+//       @EmbeddedId private TicketIdEmbeddable id;                //
+//       ...
+//   }
+----
+
+*Zero-annotation* — the source `id` field's declared type is already a 1-component record. The framework leaves the user's record untouched and only emits the JPA wrapper:
+
+[source,java]
+----
+public record CustomerId(UUID value) {}  // user-written, no framework annotations
+
+@GenerateEntity
+public record Customer(@Nullable CustomerId id, String name) {}
+
+// Generated:
+//   @Embeddable public record CustomerIdEmbeddable(...) { ... }   // JPA wrapper record mirroring CustomerId
+//   @Entity public class CustomerEntity {                         //
+//       @EmbeddedId private CustomerIdEmbeddable id;              //
+//       ...
+//   }
+// User's CustomerId is untouched.
+----
+
+NOTE: A strongly-typed id is mapped as an `@EmbeddedId` around a single `@Column`, and an `@EmbeddedId` identifier is *assigned by the caller, not generated* — Hibernate does not honour `@GeneratedValue` on an `@EmbeddedId` inner column. The inner field therefore carries no `@GeneratedValue` / `@UuidGenerator`; supply the typed id when creating the resource (the `@Id` strategy attribute only influences the optional column-name override here). If you want a server-generated surrogate key, use a plain scalar `@Id` instead of a strongly-typed one.
+
+==== Strongly-typed identifiers through the CRUD REST stack
+
+A strongly-typed-id entity may also carry `@GenerateStack` (and `@GenerateApplication`), under *any* DTO topology — `NONE`, `SINGLE`, or `SPLIT`. The persistence layer (entity + Spring Data repository) always uses the `\{Entity}IdEmbeddable`; how the id appears on the wire depends on the topology:
+
+* *`NONE`* — the entity is the wire shape, so the id is the embeddable itself and serializes as a nested `{"id": {"value": "<uuid>"}}` object. No domain↔DTO mapper is generated.
+* *`SINGLE` / `SPLIT`* — the wire DTOs carry the flat user-facing id type (e.g. `UUID`). The generated `\{Entity}EntityMapper` bridges the flat id to the `@EmbeddedId`, so the wire id is the flat `"id": "<uuid>"` while persistence stays strongly typed.
+
+In every topology the framework emits a `@Component`-annotated `Converter<String, \{Entity}IdEmbeddable>` (auto-detected by Spring MVC) that binds the id from the path variable, so the REST path is always a single plain segment (`/coupons/\{uuid}`), identical to a normal entity.
+
+[source,java]
+----
+// NONE topology — id is the embeddable, nested on the wire:
+@GenerateDto(mode = GenerateDtoMode.NONE)
+@GenerateStack
+@GenerateTests
+@Id(stronglyTyped = true)
+public record Coupon(@Nullable UUID id, @NotBlank String code) {}
+//   POST /coupons   body: {"id":{"value":"<uuid>"}, "code":"SUMMER"}
+
+// SINGLE topology — flat id on the wire, bridged to the embeddable in persistence:
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+@GenerateTests
+@Id(stronglyTyped = true)
+public record Voucher(@Nullable UUID id, @NotBlank String code) {}
+//   POST /vouchers  body: {"id":"<uuid>", "code":"SUMMER"}
+----
+
+Because an `@EmbeddedId` is *client-supplied* (Hibernate cannot generate it), the create request always carries the id — even under `SPLIT`, whose request DTO normally omits the id. For a strongly-typed id the generated `\{Entity}Request` includes the id field, so the client supplies it in the create body and the URL path id is used on update.
+
+Keyset *cursor* pagination works for a strongly-typed-id (and `@CompositeKey`) entity. Spring Data appends the `@EmbeddedId` as the keyset tiebreaker; the framework emits a `CursorIdCodec` (registered per entity) that flattens the embeddable into its inner scalar columns for the cursor token and re-inflates it on the next request, so the opaque embeddable never reaches the wire. `@GenerateTests` covers the full surface — offset and cursor pagination, filtering, and every other CRUD operation.
+
+=== `@CompositeKey` — Composite Primary Keys
+
+The `@CompositeKey` annotation (Tier 3, field-level) marks record components as parts of a composite primary key. When 2+ fields carry this annotation, the framework generates an `@Embeddable` key class and uses `@EmbeddedId` on the entity instead of a single `@Id`.
+
+WARNING: Prefer surrogate keys (UUIDv7, TSID) over composite keys. Use composite keys only for multi-tenant designs, join tables, or legacy DB integration.
+
+[source,java]
+----
+@GenerateEntity
+public record TenantCompany(
+    @CompositeKey String tenantId,
+    @CompositeKey String companyId,
+    @Nullable String name) {}
+----
+
+Generates:
+
+* `TenantCompanyId` — `@Embeddable` key class with `equals()`, `hashCode()`, `Serializable`
+* `TenantCompanyEntity` — entity with `@EmbeddedId TenantCompanyId id`
+
+The `order` attribute controls column order in the key class (default: declaration order).
+
+==== Composite keys through the CRUD REST stack
+
+A composite-key entity may also carry `@GenerateStack`. The key type (`\{Entity}Id`) is propagated through the
+whole hexagonal stack — repository, output port, service, input adapter, controller — and the framework
+generates the pieces a single-segment surrogate id does not need:
+
+* **`Converter<String, \{Entity}Id>`** — a `@Component`-annotated converter (auto-detected by Spring MVC and
+added to the default `ConversionService`) that binds the composite identity from a single delimiter-joined path
+segment. The components are joined with `:` in declaration order, so for the entity above the read / update /
+delete endpoints are `GET|PUT|DELETE /tenant-companies/\{tenantId}:\{companyId}` (for example
+`/tenant-companies/acme:eu`). Each segment is coerced to its declared component type before the
+composite-key constructor is invoked.
+* **User-supplied id on create** — the composite key is business data carried in the request body, so the
+generated service skips the "create requires a null id" guard that applies to server-generated ids. The
+create body nests the components under `id`:
+
+[source,http]
+----
+POST /tenant-companies
+Content-Type: application/json
+
+{ "id": { "tenantId": "acme", "companyId": "eu" }, "name": "Acme EU" }
+----
+
+[NOTE]
+====
+Automatic test generation (`@GenerateTests`) supports composite-key entities. The generated test-data builder
+populates the `@EmbeddedId`, the repository integration test builds non-existent ids from the composite-key
+constructor, and the functional test binds the identity as the `\{a}:\{b}` path segment and carries the nested
+`"id": {...}` object in its request bodies. Cursor pagination is generated and run — the framework's
+`CursorIdCodec` flattens the `@EmbeddedId` keyset into its inner scalar columns for the cursor token. Only the
+server-generated-id save contract is skipped (a composite `@EmbeddedId` is caller-supplied); every other suite —
+by-id read / save / update / delete, offset and cursor pagination — is generated and run.
+====
+
+=== Field-Level: `@Indexed`, `@Unique`, `@Check` (Tier 3 — type-safe)
+
+Three field-level annotations cover the common cases without plain strings:
+
+[cols="1,3"]
+|===
+| Annotation | Purpose
+
+| `@Indexed`
+| Single-column or grouped (via `group = "..."`) composite index. Optional `name` and `unique` flag.
+
+| `@Unique`
+| Single-column or grouped composite unique constraint. Optional `name`.
+
+| `@Check("sql expression")`
+| SQL `CHECK` constraint. Repeatable. Field-level → column check; type-level → table check.
+|===
+
+[source,java]
+----
+// Single-column index + unique + column check — fully type-safe
+@GenerateEntity
+public record User(
+    @Nullable UUID id,
+    @Indexed String name,
+    @Unique String email,
+    @Check("length(code) >= 3") String code) {}
+
+// Composite index on (tenantId, status) in declaration order
+@GenerateEntity
+public record Task(
+    @Nullable UUID id,
+    @Indexed(group = "idx_tenant_status") String tenantId,
+    @Indexed(group = "idx_tenant_status") String status) {}
+
+// Composite unique constraint
+@GenerateEntity
+public record Product(
+    @Nullable UUID id,
+    @Unique(group = "uk_tenant_code") String tenantId,
+    @Unique(group = "uk_tenant_code") String code) {}
+
+// Type-level @Check for cross-column constraints
+@GenerateEntity
+@Check(name = "chk_order", expression = "start < end")
+public record Event(@Nullable UUID id, String start, String end) {}
+----
+
+TIP: Prefer the field-level annotations — renaming a record component via your IDE propagates automatically. No strings to keep in sync.
+
+=== Type-Level: `@Schema` (Tier 1 — escape hatch)
+
+The `@Schema` annotation is the DBA-style escape hatch for advanced cases (arbitrary column names, multiple indexes with explicit options). Column names are **validated at compile time** — a typo or rename emits a processor error.
+
+[cols="1,3"]
+|===
+| Attribute | Description
+
+| `indexes`
+| Array of `@Index` — each with `name`, `columns[]`, and `unique` flag
+
+| `uniqueConstraints`
+| Array of `@UniqueConstraint` — each with `name` and `columns[]`
+
+| `checkConstraints`
+| Array of `@Check` — table-level SQL CHECK expressions (typically cross-column)
+
+| `searchable`
+| Record-component names indexed for PostgreSQL full-text search via a generated `tsvector` column. The matching `GIN` index is created at runtime by the framework's Hibernate contributor in `spring-data-filter`.
+|===
+
+[source,java]
+----
+// Advanced: named composite index + explicit unique constraint +
+// table-level cross-column check
+@GenerateEntity
+@Schema(
+    indexes = @Index(name = "idx_status_created", columns = {"status", "createdAt"}),
+    uniqueConstraints = @UniqueConstraint(name = "uk_reference", columns = "reference"),
+    checkConstraints = @Check(name = "chk_range", expression = "start_date < end_date"))
+public record Event(@Nullable UUID id, String status, String createdAt, String reference,
+    String startDate, String endDate) {}
+----
+
+TIP: 2026 best practice — in composite indexes, place equality filters first, range filters last, and the highest-cardinality equality column at the front. PostgreSQL 18+ supports skip scan on multicolumn B-tree indexes.
+
+==== Partial and unique indexes — `@Index(unique = ..., where = ...)`
+
+`unique` makes the index constrain its columns to be distinct, and `where` limits it to the rows matching a predicate. The pair is what expresses a uniqueness rule that a `UNIQUE` constraint cannot, and the case that needs it is one table holding both rows everybody shares and rows belonging to one subject:
+
+[source,java]
+----
+@GenerateEntity
+@Schema(indexes = {
+    @Index(name = "uk_tag_shared_name", columns = "name", unique = true, where = "\"owner\" IS NULL"),
+    @Index(name = "uk_tag_owner_name", columns = {"owner", "name"}, unique = true,
+        where = "\"owner\" IS NOT NULL")
+})
+public record Tag(@Nullable UUID id, String name, @Nullable String owner) {}
+----
+
+Two subjects may both have a tag called "workout", and among the shared tags the name is unique. A single `UNIQUE (owner, name)` does **not** say this: SQL treats two `NULL` owners as distinct, so it would permit any number of shared tags with one name.
+
+IMPORTANT: The `where` predicate is emitted into the generated migration **verbatim** — it is your SQL, against your database's own expression syntax, and the framework does not parse or rewrite it. Quote a column whose name is a reserved word exactly as the schema declares it.
+
+NOTE: A unique `@Index` is not interchangeable with `@UniqueConstraint`. Only an index carries a row predicate, so a partial uniqueness rule has to be declared this way; where no predicate is needed, either form works and `@UniqueConstraint` reads more plainly.
+
+NOTE: The framework never invents indexes silently — only declared indexes are emitted. For production, use Flyway or Liquibase for DDL; JPA emission is for DDL generation during development. Column strings in `@Schema` are validated against the record components at compile time.
+
+==== `@Schema(searchable = ...)` — PostgreSQL full-text search
+
+When `searchable` is non-empty, the generated entity carries an extra `search_vector` column declared as a PostgreSQL `tsvector` https://www.postgresql.org/docs/current/ddl-generated-columns.html[generated column]:
+
+[source,java]
+----
+@GenerateStack(path = "/articles")
+@Queryable(filterable = true)
+@Schema(searchable = {"title", "body"})
+public record Article(@Nullable UUID id, String title, String body) {}
+----
+
+Field names are validated against the record components at compile time — a typo or rename emits a processor error.
+
+The generated entity gains:
+
+* **A `tsvector` column** with `columnDefinition = "tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(title, '') || ' ' || coalesce(body, ''))) STORED"`. The column is mapped with `insertable = false` and `updatable = false` — PostgreSQL computes and maintains the value.
+* **A read-only getter** (`getSearchVector()`) returning the raw vector — useful for diagnostics but typically not used by application code. The entity builder does not expose this field since PostgreSQL owns its value.
+
+The matching **`GIN` index** is created at runtime by `FullTextSearchAdditionalMappingContributor` in `spring-data-filter`, which scans every entity binding for `tsvector`-typed columns and emits a `create index if not exists idx_<table>_search_vector on <table> using GIN (search_vector)` auxiliary database object scoped to the PostgreSQL dialect family. The runtime path is used because JPA's `@Index(options = "USING GIN")` appends the SQL fragment after the column list, producing an invalid `CREATE INDEX … (col) USING GIN` statement.
+
+TIP: With `@Queryable(filterable = true)` present, the generated `\{Entity}FilterRequest` record exposes a `searchVectorMatches` String component bound to the `MATCHES` operator — wire form `GET /articles?searchVectorMatches=rocket`. Add `&sort=_searchRank,desc` to order results by relevance using PostgreSQL's `ts_rank(...)`.
+
+NOTE: Full-text search uses the `english` text-search configuration at the SQL level. For multi-language corpora, drop `@Schema(searchable = ...)` and roll your own column + index via Flyway — the framework's DDL emission is opinionated for the common case (English, GIN).
+
+===== Field-Level: `@Searchable` (string-safe alternative)
+
+Field-level `@Searchable` is the string-safe alternative to `@Schema(searchable = ...)` — place it directly on each record component to include it in the generated `search_vector` column, with no repeated field-name strings:
+
+[source,java]
+----
+@GenerateStack(path = "/articles")
+@Queryable(filterable = true)
+public record Article(@Nullable UUID id, @Searchable String title, @Searchable String body) {}
+----
+
+Field order in the generated `to_tsvector(...)` expression follows the record-component declaration order. `@Searchable` is a marker annotation — it has no attributes.
+
+You can mix both annotations on the same type — the framework honors the `@Schema(searchable = ...)` list first (in its declared order), then appends any field-level `@Searchable` fields that are not already included:
+
+[source,java]
+----
+@GenerateStack(path = "/articles")
+@Queryable(filterable = true)
+@Schema(searchable = {"title"})
+public record MixedArticle(@Nullable UUID id, String title, @Searchable String body) {}
+// Emits tsvector over (title, body) in that order
+----
+
+=== Field-Level: `@BusinessKey` (Tier 3 — natural identifiers)
+
+Natural identifiers (SKU, ISBN, email, external reference codes) are values that are *stable*, *unique*, and *meaningful to the business*. Mark them with `@BusinessKey` — the framework emits Hibernate's `@NaturalId(mutable = false)` on the column and auto-derives the right unique constraint:
+
+* **Single `@BusinessKey` field** → `@Column(unique = true)` on that column.
+* **Multiple `@BusinessKey` fields on the same entity (compound natural id)** → `@Table(uniqueConstraints = @UniqueConstraint(name = "uk_\{table}_naturalid", columnNames = {...}))`.
+
+[cols="1,3"]
+|===
+| Attribute | Description
+
+| `cached` (default `false`)
+| When `true`, the class also receives Hibernate's `@NaturalIdCache`. Only effective if the entity has 2L caching (`@Cache`) enabled; otherwise the cache only stores the NID→PK mapping. Keep the default unless you have a confirmed cache hit rate.
+|===
+
+[source,java]
+----
+// Single-column business key — auto @Column(unique = true)
+@GenerateEntity
+public record Product(@Nullable UUID id, @BusinessKey String sku, String name) {}
+
+// Cached single-column business key — adds @NaturalIdCache on the class
+@GenerateEntity
+public record Country(@Nullable UUID id, @BusinessKey(cached = true) String code, String name) {}
+
+// Compound business key — auto @Table(uniqueConstraints = ...)
+@GenerateEntity
+public record TenantAccount(
+    @Nullable UUID id,
+    @BusinessKey String tenantId,
+    @BusinessKey String email) {}
+----
+
+The generated entity carries `@NaturalId` on each business-key field. Mutability is intentionally not exposed — business keys don't change by definition; if yours does, it isn't a business key.
+
+On a row-level `@TenantScoped` entity the business key is unique within its tenant instead: it is declared as a unique constraint led by `tenant_id`, not as a `@NaturalId` (which Hibernate makes unique across the whole table), and it is looked up by a tenant-filtered query. See xref:multi-tenancy.adoc#_supported_stores[Multi-Tenancy].
+
+[[business-key-lookup]]
+==== Generated business-key lookup endpoint
+
+`@BusinessKey` also generates a dedicated lookup through the full hexagonal stack
+(repository → output port → service → input adapter → controller).
+
+**Single business key** → one path segment:
+
+[source,http]
+----
+GET /<resource>/by-business-key/{value}
+----
+
+For `Product` above: `GET /products/by-business-key/SKU-001` returns the single matching product, or
+`404 Not Found` when no product has that code. The lookup loads through Hibernate's
+`bySimpleNaturalId(...)`.
+
+**Compound business key** (two or more `@BusinessKey` fields) → one path segment **per** component, in
+declaration order:
+
+[source,http]
+----
+GET /<resource>/by-business-key/{field1}/{field2}/...
+----
+
+For an entity with `@BusinessKey String campaign` and `@BusinessKey Integer serial`:
+`GET /vouchers/by-business-key/SUMMER/42` returns the single matching voucher, or `404 Not Found`. Each path
+segment is a separately typed `@PathVariable`, so Spring's conversion service coerces `serial` to `Integer`
+before the lookup; the lookup loads through Hibernate's `byNaturalId(...).using(...)`.
+
+The lookup is generated on every relational store, blocking and reactive, and the entity's own routes answer it
+wherever the entity is exposed:
+
+[cols="1,3"]
+|===
+| Store | How the key is looked up
+
+| JPA
+| Hibernate's natural id (see above), or a tenant-filtered query for a row-level tenant-scoped entity.
+
+| Spring Data JDBC
+| One keyed select through the adapter's own template, with the key's equality criteria joined to the owner scope of
+an `@OwnedBy` entity and to the visibility of a soft-deleting one.
+
+| jOOQ
+| A `selectFrom(...).where(key)` on the entity's table, with the key joined to the owner scope, the soft-delete
+visibility and the tenant condition, and the row hydrated and mapped as the by-id read does.
+
+| R2DBC (reactive)
+| One keyed `selectOne`, with the key joined to the owner scope the caller passes and to the soft-delete visibility; the
+service and the controller answer `404` for an empty result.
+|===
+
+On every store a row the caller may not read answers as an absent key does. The same lookup is offered by the typed
+Java client and the multiplatform client as `findByBusinessKey(...)` (one parameter per key property), and by the
+GraphQL surface as the query `<type>ByBusinessKey(<property>: <scalar>!, ...)`, which the `@ExposeGraphQl(operations =
+...)` list names as `GraphQlOperation.FIND_BY_BUSINESS_KEY`. A business key is refused only where there is no row to look
+it up in: an entity whose output is messaging, an HTTP client or an AI model, and a JPA entity under a reactive controller
+(persist it with `@PersistR2dbc`). The transport never matters: gRPC publishes `Get<Entity>ByBusinessKey`
+(xref:grpc.adoc#grpc-business-key[gRPC]), the command line a `find-by-business-key` subcommand
+(xref:cli.adoc#cli-business-key[CLI]), and messaging a request/reply function `<entity>FindByBusinessKey`
+(xref:transports.adoc#_lookup_by_business_key[messaging]), each confined by the read scope of a read by id.
+
+On an `@OwnedBy` or `@OwnedThrough` entity the lookup is narrowed exactly as the lookup by id: the key is matched
+among the rows the caller may read, in one criteria query joined to the entity's read scope, so another subject's
+row answers `404` as a key no row carries does (see xref:security.adoc#reads-do-not-throw[Reads do not throw]).
+That query does not go through the natural-id cache.
+
+In both cases the lookup is distinct from filtering (`GET /products?sku=SKU-001`), which returns a paginated
+*page* of results. The business-key lookup returns one resource and — crucially — uses the natural-id cache
+when `@BusinessKey(cached = true)` is set. A Spring Data *derived* `findBySku(...)` method would bypass that
+cache and hit the database every time, so the framework wires the lookup through the cache-aware path instead.
+
+TIP: When you have a choice, prefer `@BusinessKey` on a well-known stable identifier (SKU, ISBN, `reference`) over `@Unique` on the same column. Both emit a unique constraint, but `@BusinessKey` additionally wires Hibernate's natural-id cache and the generated `by-business-key` lookup.
+
+[NOTE]
+====
+`@GenerateTests` covers the business-key lookup: the generated functional test persists an entity through the
+save endpoint and asserts `GET /<resource>/by-business-key/...` returns `200` for its business key and `404`
+for one no row carries. Because a business key is mapped as an immutable Hibernate `@NaturalId`, the generated
+update / patch tests anchor their mutations on a non-key field, and a partial patch that omits the business key
+never nulls it.
+====
+
+=== Auto-Detected `@ElementCollection` (zero annotation)
+
+Record components typed as `Set<T>` / `List<T>` / `Collection<T>` where `T` is a JDK scalar / wrapper / `String` / time type or an enum — i.e. a *simple value collection* — are auto-mapped to a JPA `@ElementCollection`. No annotation required.
+
+[source,java]
+----
+@GenerateEntity
+public record Article(
+    @Nullable UUID id,
+    String title,
+    Set<String> tags,          // → @ElementCollection + join table
+    List<String> sections,     // → @ElementCollection + @OrderColumn
+    Set<Article.State> states  // → @ElementCollection + @Enumerated(STRING)
+) {
+    public enum State { DRAFT, PUBLISHED, ARCHIVED }
+}
+----
+
+For each detected component the generator emits:
+
+* `@ElementCollection` (default `LAZY` fetch per JPA spec).
+* `@CollectionTable(name = "\{owner_snake}_\{field_snake}", joinColumns = @JoinColumn(name = "\{owner_snake}_id"))`.
+* `@Column(name = "\{singular_field_snake}", nullable = false[, length = N])` on the value column. `length` is propagated from `@Size(max = N)` on the record component.
+* `@Enumerated(EnumType.STRING)` when the element type is an enum — Hibernate 7 still defaults enum columns to `ORDINAL` per the JPA spec, so explicit emission is required for portability.
+* `@OrderColumn(name = "\{field_snake}_order")` **on every `List<T>`** — converts bag semantics into element-wise DML and avoids Hibernate's notorious "delete-all, re-insert-all" trap. Never accept a `List` element collection without an order column.
+
+**Escape hatch.** Auto-detection is suppressed when the component carries any of `@ElementCollection`, `@OneToMany`, `@ManyToMany`, `@OneToOne`, `@ManyToOne`, `@Embedded`, `@EmbeddedId`, `@Convert`, `@Transient`, `@Type`, `@JdbcTypeCode`, `@CollectionType`, `@Any`, `@ManyToAny`, or `@Formula`, or when the element type is itself `@Entity`/`@Embeddable`. User-placed mappings always win.
+
+TIP: Prefer `Set<T>` when order doesn't matter — it naturally gets a `(owner_fk, value)` composite PK and element-wise inserts/deletes. Reserve `List<T>` for cases where declaration order is genuinely part of the data; the generator's auto `@OrderColumn` keeps performance correct but still rewrites positions on middle insertions.
+
+NOTE: The generator intentionally does not emit `cascade`, `orphanRemoval`, `@Fetch(SUBSELECT)`, or `@BatchSize`. `@ElementCollection` lifecycle is always bound to the owner, so cascade/orphanRemoval are invalid; fetch-mode tuning is a project-wide runtime decision rather than a per-field shape choice.
+
+=== `@JsonColumn` — JSON Columns (Tier 3)
+
+[cols="1,3"]
+|===
+| Package | `dev.daymor.ultimanexus.jvm.annotation`
+| Target | `ElementType.FIELD`, `ElementType.RECORD_COMPONENT`
+| Retention | `RetentionPolicy.CLASS`
+| Parameters | `serializer` (optional, reserved)
+|===
+
+Marks a record component for native JSON storage via Hibernate 7's `@JdbcTypeCode(SqlTypes.JSON)`.
+Auto-detection covers the common shapes; the marker is the escape hatch when auto-detection is ambiguous.
+
+[source,java]
+----
+import java.util.Map;
+import java.util.UUID;
+import com.fasterxml.jackson.databind.JsonNode;
+import org.jspecify.annotations.Nullable;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateEntity;
+import dev.daymor.ultimanexus.jvm.annotation.JsonColumn;
+
+@GenerateEntity
+public record Profile(
+    @Nullable UUID id,
+    String username,
+    Map<String, Object> attributes,      // auto-detected → JSON
+    @Nullable JsonNode settings,          // auto-detected → JSON
+    @JsonColumn Map<String, String> preferences  // explicit opt-in
+) {}
+----
+
+**Auto-detected JSON types** (no annotation required):
+
+* `java.util.Map` in any parameterization — covers `Map<String, Object>`, `Map<String, String>`, `Map<String, ?>`, etc.
+* `com.fasterxml.jackson.databind.JsonNode` — the Jackson tree model.
+
+**Generated artifacts** — for every detected JSON component:
+
+* `@JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)` on the field. Hibernate 7 maps this to `JSONB` on PostgreSQL, native `JSON` on MySQL, SQL Server, Oracle 23c+, and the dialect-appropriate equivalent elsewhere.
+* `@Column(nullable = false)` when the record component is non-nullable (and no user-placed `@Column` is present).
+
+**Runtime wiring.** Hibernate 7 auto-detects the JSON library (Jackson / Yasson) on the classpath and reuses Spring Boot's pre-configured `ObjectMapper` bean. `hypersistence-utils` is no longer required for standard JSON mapping — the dependency can be removed from projects that previously pulled it in just for `JsonType`.
+
+**Escape hatch.** Auto-detection is suppressed when the component carries any of:
+
+* `@JdbcTypeCode`, `@Convert`, `@Transient` — user has already pinned the persistence shape.
+* Relationship annotations (`@OneToMany`, `@ManyToMany`, `@OneToOne`, `@ManyToOne`, `@Embedded`, `@EmbeddedId`, `@ElementCollection`).
+* Hibernate-specific mapping annotations (`@Type`, `@CollectionType`, `@Any`, `@ManyToAny`, `@Formula`).
+* `@Column(columnDefinition = "...")` — explicit SQL type, user decides.
+
+Explicit `@JsonColumn` takes precedence over auto-detection and ignores every exclusion except `@Transient`.
+
+TIP: Use the explicit `@JsonColumn` marker when the field type could reasonably be an auto-detected auto-embeddable (a user-defined record) but you want it persisted as JSON instead — it disambiguates intent for both the generator and future readers.
+
+NOTE: The `serializer` attribute is reserved and currently has no effect. Hibernate's default format mapper (Jackson-backed on Spring Boot) handles round-tripping for standard types. Custom conversions should continue to use `AttributeConverter` via `@Convert`.
+
+=== `@Persistence` — Hibernate Runtime Tuning (Tier 1)
+
+The `@Persistence` annotation groups Hibernate runtime-tuning knobs that affect how the generated entity is handled at runtime. All attributes are opt-in — by default the framework emits no tuning annotations.
+
+[cols="1,3"]
+|===
+| Attribute | Description
+
+| `immutable`
+| When `true`, emits Hibernate's `@Immutable` and automatically filters write operations (`SAVE`, `UPDATE_BY_ID`, `PATCH_BY_ID`, `DELETE_BY_ID`) from the generated CRUD surface. Ideal for reference / lookup data (Country, Currency, Status) that never mutates after initial load.
+
+| `dynamicInsert`
+| When `true`, emits Hibernate's `@DynamicInsert`. Hibernate generates `INSERT` statements that include only non-null columns.
+
+| `dynamicUpdate`
+| When `true`, emits Hibernate's `@DynamicUpdate`. Hibernate generates `UPDATE` statements that include only modified columns.
+
+| `listeners`
+| Array of JPA entity listener classes. Emits `@EntityListeners({...})` on the generated entity, preserving the source order (JPA invokes listeners in the order declared). When the entity is also `auditable = true`, the framework merges the Spring Data `AuditingEntityListener` into the same annotation with user listeners first.
+
+| `secondaryTables`
+| Array of `@SecondaryTableRef(name, pkJoinColumn)` entries. Emits `@SecondaryTable(name = "...", pkJoinColumns = @PrimaryKeyJoinColumn(name = "..."))` on the generated entity. Combine with the field-level `@InSecondaryTable("<table-name>")` marker to route individual columns to a secondary table. Legacy-database integration tool only — prefer a single table per entity for new schemas.
+
+| `restorable`
+| Makes soft-deleted rows of this entity restorable, generating a `POST /<resource>/\{id}/restore` endpoint through the full hexagonal stack. Requires `@EntityConfig(softDelete = true)` — without soft delete, the compiler emits an error because a hard-deleted row can never be restored. To make the row restorable the generator maps an explicit `deleted` column (`@SQLDelete` + `@SQLRestriction`) rather than Hibernate's unmapped `@SoftDelete`. See xref:#_restorable_restoring_soft_deleted_rows[Restoring Soft-Deleted Rows] for the generated behaviour.
+|===
+
+[source,java]
+----
+@GenerateEntity
+@Persistence(dynamicInsert = true, dynamicUpdate = true)
+public record AccountProfile(
+    @Nullable UUID id,
+    String title,
+    @Nullable String displayName,
+    @Nullable String bio,
+    @Nullable String avatarUrl,
+    @Nullable String timezone,
+    @Nullable String locale) {}
+----
+
+Generated class-level annotations on `AccountProfileEntity`:
+
+[source,java]
+----
+@Entity
+@Table(name = "account_profile")
+@DynamicInsert
+@DynamicUpdate
+public class AccountProfileEntity implements Identifiable<UUID> { ... }
+----
+
+NOTE: Hibernate 7 removed the `value` attribute on both `@DynamicInsert` and `@DynamicUpdate` — annotation presence alone signals enablement. The framework emits bare annotations accordingly.
+
+==== When to use (2026 guidance)
+
+`@Persistence(dynamicInsert, dynamicUpdate)` is an *opt-in, selective* optimization — not a blanket default. Prefer it when:
+
+* The entity has a **wide row** (many columns), most of which are nullable or rarely change.
+* You care about **narrow `UPDATE`s** — typically combined with `@Version` (or the Hibernate-specific `@OptimisticLocking(OptimisticLockType.DIRTY)` on legacy version-less tables) so that the `WHERE` clause still provides concurrency safety.
+* You want to avoid serializing / transporting columns that never changed in a given transaction.
+
+Avoid it when:
+
+* The entity is **narrow** (a handful of columns). The CPU / statement-cache overhead of dynamic SQL generation outweighs any transport savings.
+* The workload is **write-heavy** with a few always-dirty columns (for example, a `lastModifiedAt` auditing timestamp mutated on every update). Dynamic SQL then cannot benefit from Hibernate's cached SQL-template reuse, and you pay the regeneration cost on every write.
+* The target database is **Oracle** and the entity has many optional columns — the large number of unique statement shapes can exhaust the shared-SQL-area cache.
+
+WARNING: Enabling dynamic SQL disables JDBC batching across statement variants — different dirty-column sets produce different `UPDATE` shapes, which JDBC cannot batch together. For high-throughput batch writes in Hibernate 7, prefer the new `StatelessSession.updateMultiple(...)` / `insertMultiple(...)` explicit batch operations over `@DynamicUpdate`.
+
+==== `immutable = true` — read-only entities
+
+Setting `immutable = true` emits Hibernate's `@Immutable` on the generated entity **and** narrows the CRUD surface to read-only operations.
+
+[source,java]
+----
+@GenerateStack(path = "/currencies", entity = @EntityConfig(tableName = "currency_ref"))
+@Persistence(immutable = true)
+public record Currency(@Nullable UUID id, String code, String name) {}
+----
+
+Generated `CurrencyEntity` class-level annotations:
+
+[source,java]
+----
+@Entity
+@Table(name = "currency_ref")
+@Immutable
+public class CurrencyEntity implements Identifiable<UUID> { ... }
+----
+
+Generated `CurrencyController` exposes only read endpoints — `GET /currencies/\{id}` and `GET /currencies/\{id}/exists`. The `POST` / `PUT` / `PATCH` / `DELETE` endpoints are filtered out because Hibernate `@Immutable` rejects updates.
+
+NOTE: Hibernate's `@Immutable` has no attributes — annotation presence alone signals enablement. The framework emits the bare form (`@Immutable`, not `@Immutable(...)`).
+
+===== When to use (2026 guidance)
+
+`@Immutable` is a *major* performance win for read-heavy reference data because Hibernate:
+
+* Skips dirty checking entirely — no snapshot is stored in the persistence context, which reduces memory allocation and makes flushes significantly cheaper.
+* Can store entities *directly* in the second-level cache without defensive copies.
+* Pairs optimally with the `READ_ONLY` concurrency strategy (`@Cache(usage = CacheConcurrencyStrategy.READ_ONLY)`) — the fastest 2LC strategy available, and safe because the entity can never change.
+
+Prefer it for:
+
+* Static reference / lookup tables: Country, Currency, Status, Gender, Role, Language.
+* Append-only historical data where individual rows are never mutated after insertion.
+* Snapshot tables populated from ETL that are treated as read-only by the application.
+
+Avoid it when:
+
+* You need `@Version` optimistic locking — `@Immutable` stops update tracking, so the version field would never increment and the feature becomes non-functional.
+* You rely on soft-delete or any post-insert field mutation (for example, `lastModifiedAt` audit fields).
+* The entity has bidirectional relationships where the *other* side mutates — Hibernate still walks the graph, so plan cascade / mapping carefully.
+
+WARNING: `@Immutable` **does not** prevent `DELETE` — only `UPDATE`. The framework filters the delete endpoint for consistency with the read-only semantics, but a user with direct JDBC or `EntityManager.remove()` access can still delete rows. If you need truly append-only storage, combine with database-level privileges or triggers.
+
+TIP: When a write operation is explicitly requested on an immutable entity (for example, `@GenerateStack(operations = {CrudOperation.SAVE}) @Persistence(immutable = true)`), the annotation processor reports a note and does not generate the write operation (see xref:declaration-checks.adoc[Declaration Checks]). This prevents generating code that would fail at runtime with Hibernate's "immutable entity cannot be updated" exception.
+
+==== `listeners = {...}` — JPA entity listeners
+
+`@Persistence(listeners = {...})` wires user-supplied JPA entity listener classes into the generated entity via `@EntityListeners`. A *listener* is a plain Java class carrying lifecycle-callback methods annotated `@PrePersist` / `@PostLoad` / `@PreUpdate` / `@PreRemove` / `@PostPersist` / `@PostUpdate` / `@PostRemove`. Each callback method takes a single `Object` parameter — the managed entity instance Hibernate is about to flush or has just loaded.
+
+[source,java]
+----
+import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
+
+public class NormalizingListener {
+
+    @PrePersist
+    public void beforeInsert(Object entity) {
+        // trim strings, set defaults, compute transient fields
+    }
+
+    @PreUpdate
+    public void beforeUpdate(Object entity) {
+        // same normalisation on update
+    }
+}
+----
+
+[source,java]
+----
+@GenerateStack
+@Persistence(listeners = NormalizingListener.class)
+public record Announcement(@Nullable UUID id, String title, String body) {}
+----
+
+Generated `AnnouncementEntity` class-level annotations:
+
+[source,java]
+----
+@Entity
+@Table(name = "announcement")
+@EntityListeners(NormalizingListener.class)
+public class AnnouncementEntity implements Identifiable<UUID> { ... }
+----
+
+===== Ordering guarantees (JPA 3.2 / Hibernate 7)
+
+Listener execution order is deterministic:
+
+1. Listeners declared on superclasses run first (override with `@ExcludeSuperclassListeners` on the subclass).
+2. Listeners inside `@EntityListeners({A.class, B.class})` run in **source order** — `A` before `B`.
+3. Callbacks defined directly on the entity class (or its superclasses) run **last**.
+
+When the entity is also `auditable = true` (from `@EntityConfig`), the framework merges Spring Data's `AuditingEntityListener` into the same `@EntityListeners` annotation with user listeners placed *before* the auditing listener. That ordering is intentional: auditing observes the final state after user-side normalisation, so `@CreatedDate` / `@LastModifiedBy` reflect the post-listener view.
+
+===== When to use (2026 guidance)
+
+Prefer entity listeners over inline `@PrePersist` / `@PostLoad` callbacks in the entity when:
+
+* The same lifecycle logic is shared across several entities (timestamp normalisation, trimming, case-folding).
+* You want to unit-test the logic without a running persistence context — a listener is just a POJO.
+* You're building a reusable cross-cutting concern (auditing, soft-delete timestamping, PII masking).
+
+Keep listener bodies tight — simple field assignments, string normalisation, transient-field computation, lightweight defaulting. Anything requiring external resources (another service call, cache lookup, event publication) belongs in the application service layer, not in a lifecycle callback: the callback runs inside the flush and any IO there risks deadlocks and transaction bloat.
+
+CAUTION: Listener classes must be top-level or `static` nested classes, must have a public no-arg constructor, and **cannot be Spring-managed beans** — JPA instantiates them via reflection, so `@Autowired` fields are `null`. For dependency injection into listener logic, use `ApplicationContext.getBean(...)` via a static Spring-context accessor, or move the logic to a Spring-side event listener on `ApplicationEventPublisher` outcomes instead.
+
+==== `secondaryTables = {...}` — multi-table entity mapping
+
+`@Persistence(secondaryTables = {...})` splits the physical storage of one logical entity across several tables linked by a shared primary key. It is a legacy-database integration tool — for greenfield schemas prefer a single table per entity.
+
+Each entry is a `@SecondaryTableRef(name, pkJoinColumn)` nested annotation: `name` is the secondary table, `pkJoinColumn` is the FK column in the secondary table that references the primary table's PK (empty means "let Hibernate default it"). Per-field routing is expressed with the field-level `@InSecondaryTable("<table-name>")` marker — the framework then emits `@Column(table = "<table-name>")` on the generated entity field. Fields without `@InSecondaryTable` stay in the primary table. An `@InSecondaryTable` naming a table the entity does not declare in `secondaryTables` is a compilation error on the field, naming the field, the table, and the declared tables.
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.*;
+import org.jspecify.annotations.Nullable;
+import java.util.UUID;
+
+@GenerateEntity
+@Persistence(secondaryTables = @SecondaryTableRef(
+    name = "legacy_employee_details",
+    pkJoinColumn = "employee_id"))
+public record LegacyEmployee(
+    @Nullable UUID id,
+    String name,
+    @InSecondaryTable("legacy_employee_details") @Nullable String bio,
+    @InSecondaryTable("legacy_employee_details") @Nullable String avatarUrl) {}
+----
+
+The generated entity carries `@SecondaryTable(name = "legacy_employee_details", pkJoinColumns = @PrimaryKeyJoinColumn(name = "employee_id"))` on the class, `@Column(table = "legacy_employee_details")` on `bio` / `avatarUrl`, and leaves `name` in the primary table.
+
+The generated Flyway or Liquibase migration follows the same split: it creates `legacy_employee_details` keyed by `employee_id` (the owner's primary-key column name when `pkJoinColumn` is empty), moves the `bio` and `avatar_url` columns into it, and adds a foreign key from that key to the owner table's primary key with `ON DELETE CASCADE`, so deleting an employee row also removes its secondary row. A unique constraint or index whose columns all moved to one secondary table moves with them.
+
+User-authored `@Column` attributes are preserved — when a field carries both `@InSecondaryTable("X")` and an explicit `@Column(length = N)`, the framework merges them into one annotation (`@Column(length = N, table = "X")`). An explicit `@Column(table = "Y")` from the user always wins over `@InSecondaryTable("X")`.
+
+Multiple secondary tables can coexist:
+
+[source,java]
+----
+@Persistence(secondaryTables = {
+    @SecondaryTableRef(name = "company_details", pkJoinColumn = "company_id"),
+    @SecondaryTableRef(name = "company_history", pkJoinColumn = "company_id")
+})
+public record Company(
+    @Nullable UUID id,
+    String name,
+    @InSecondaryTable("company_details") @Nullable String logoUrl,
+    @InSecondaryTable("company_history") @Nullable String lastImportedAt) {}
+----
+
+[NOTE]
+====
+Hibernate inserts and updates across secondary tables in a single flush when the primary entity is persisted, but **every secondary row incurs its own JOIN on read**. Multi-table mapping is an integration tool, not a performance tool — for write-heavy or large-column workloads, consider `@Embedded` value objects, JSON columns (`@JdbcTypeCode(SqlTypes.JSON)`), or a separate entity with an explicit `@OneToOne` relationship instead.
+====
+
+WARNING: A `@Formula`-backed attribute is read-only SQL and cannot live in a secondary table — the framework emits a compile-time warning if you combine `@Formula` with `@InSecondaryTable` and drops the table routing.
+
+==== `restorable = true` — restorable soft-deleted entities
+
+`@Persistence(restorable = true)` declares that soft-deleted rows of the entity are intended to be restorable. The flag requires `@EntityConfig(softDelete = true)` on the same type — without soft delete, the processor emits a compile-time error, because a hard-deleted row cannot be restored.
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.*;
+import org.jspecify.annotations.Nullable;
+import java.util.UUID;
+
+@GenerateStack(path = "/drafts", entity = @EntityConfig(softDelete = true))
+@Persistence(restorable = true)
+public record Draft(@Nullable UUID id, String title, @Nullable String content) {}
+----
+
+The combination maps to:
+
+* `@EntityConfig(softDelete = true)` — Hibernate's `@SoftDelete` on the generated entity; delete operations flip the `deleted` column rather than issuing a physical `DELETE`, and all queries automatically filter soft-deleted rows out.
+* `@Persistence(restorable = true)` — a user-intent marker captured on the entity's resolved persistence config. The flag declares that restoring soft-deleted rows is a supported operation for this entity.
+
+WARNING: `@Persistence(restorable = true)` without `@EntityConfig(softDelete = true)` is a compile-time error. The processor emits:
++
+[source,text]
+----
+@Persistence(restorable = true) requires @EntityConfig(softDelete = true) — a hard-deleted row cannot be restored.
+----
+
+=== `@Convert` Passthrough and Field-Level Encryption
+
+The framework treats JPA's standard `@jakarta.persistence.Convert` as a **passthrough** — user-placed `@Convert` annotations on record components are copied verbatim onto the corresponding generated entity field. The processor never strips the annotation and never tries to interpret the converter class.
+
+[source,java]
+----
+import jakarta.persistence.AttributeConverter;
+import jakarta.persistence.Convert;
+
+public class UpperCaseConverter implements AttributeConverter<String, String> {
+    @Override public String convertToDatabaseColumn(String attribute) { return attribute.toUpperCase(); }
+    @Override public String convertToEntityAttribute(String dbData) { return dbData; }
+}
+
+@GenerateStack
+public record Document(@Nullable UUID id, @Convert(converter = UpperCaseConverter.class) String title) {}
+----
+
+Auto-detection for JSON columns, element collections, and relationships is suppressed when `@Convert` is present — the user's converter takes precedence.
+
+==== Encrypted fields (`infrastructure/spring/spring-crypto`)
+
+The framework ships a dedicated module with AES-GCM `AttributeConverter` implementations for the most common PII types:
+
+[cols="1,3"]
+|===
+| Converter | Entity-side type ↔ DB column
+
+| `EncryptedStringConverter`
+| `String` ↔ `VARCHAR` (Base64 IV + ciphertext)
+
+| `EncryptedUuidConverter`
+| `UUID` ↔ `VARCHAR` (Base64 IV + 16 bytes)
+
+| `EncryptedInstantConverter`
+| `Instant` ↔ `VARCHAR` (Base64 IV + 16 bytes)
+|===
+
+[source,java]
+----
+@GenerateStack
+public record Customer(
+    @Nullable UUID id,
+    String name,
+    @Convert(converter = EncryptedStringConverter.class) @Nullable String ssn) {}
+----
+
+Configuration (the only runtime knob — in line with Design Principle #8):
+
+[source,yaml]
+----
+ultima-nexus:
+  crypto:
+    key: ${CRYPTO_KEY}   # Base64 AES-128/192/256 key, from Vault / AWS KMS / Secrets Manager
+----
+
+`CryptoAutoConfiguration` reads the property in its constructor and installs an `AesGcmCipher` into the static `CryptoKeyHolder`. JPA-managed converters read the cipher from the holder on each conversion — this static bridge is the idiomatic 2026 workaround for the fact that JPA instantiates converters reflectively outside the Spring container.
+
+===== 2026 best-practice invariants
+
+* **Fresh IV per call.** `AesGcmCipher.encrypt(...)` generates a 96-bit IV from `SecureRandom` every time. Reusing an IV with the same key breaks GCM's confidentiality guarantee, so the cipher refuses to cache or reuse IVs.
+* **IV prefixed to ciphertext, then Base64.** One database column, no auxiliary IV column, no extra migration burden. The 128-bit GCM authentication tag is appended by the cipher — tampering with the stored value causes `decrypt(...)` to throw before returning plaintext.
+* **Key length 128 / 192 / 256 bits.** The cipher validates and rejects other lengths at construction.
+* **Key from Spring environment, not source code.** The configuration reads `ultima-nexus.crypto.key` via `@Value`. In production, source it from Vault, AWS Secrets Manager, or a KMS envelope — never commit a key to git, never bake it into the container image.
+* **Opt-in per field.** Converters are not marked `autoApply = true` — encryption is a deliberate decision for each column.
+
+WARNING: Field-level encryption **breaks SQL predicates** on encrypted columns (each row encrypts to a different ciphertext for the same plaintext thanks to the random IV). You cannot `WHERE ssn = ?` any more. For equality lookups on encrypted data, encrypt a deterministic HMAC of the plaintext in a sibling column, or move the query to a full-row lookup by a non-sensitive column.
+
+TIP: Key rotation is out of scope for the built-in cipher — the module is focused on the day-1 encryption recipe. When you rotate keys, decrypt with the old cipher, re-encrypt with a new `AesGcmCipher` instance, and update the `CryptoKeyHolder` reference. Production deployments should layer envelope encryption (per-row data key wrapped by a KMS-managed key) on top of this primitive — the cipher itself stays the same, only the key-management path changes.
+
+=== `@Formula` Passthrough — Computed Read-Only Columns
+
+Hibernate's `@org.hibernate.annotations.Formula` maps an attribute to a raw SQL expression evaluated at `SELECT` time. The framework treats `@Formula` as a **passthrough**: user-placed `@Formula` on a record component is copied verbatim onto the generated entity field, and the usual column-level inferences (`@Column(nullable = ...)`, `@Column(length = ...)`, `@Embedded`, `@Enumerated`, `@NaturalId`) are **suppressed** for that field.
+
+The suppression is deliberate — a `@Formula`-backed attribute is not stored in the database, so Hibernate either rejects a coexisting `@Column` or silently ignores it. The generated entity stays exactly what a developer would hand-author: one annotation, no redundant metadata.
+
+When `@Formula` is combined with a *conflicting* intent — `@BusinessKey`, an `@Embeddable` value object, or an enum type — the framework still suppresses the conflicting inference, but also emits a **compile-time warning** via the annotation processor's `Messager`, so the mismatch surfaces in your build output. Clean `@Formula` usage (the common case, where only the redundant `@Column` inference is suppressed) remains silent.
+
+[source,java]
+----
+import org.hibernate.annotations.Formula;
+import org.jspecify.annotations.Nullable;
+import java.util.UUID;
+
+@GenerateStack(path = "/invoices")
+public record Invoice(
+    @Nullable UUID id,
+    int subtotal,
+    int tax,
+    @Formula("subtotal + tax") @Nullable Integer total) {}
+----
+
+The generated `InvoiceEntity` keeps the `subtotal` and `tax` columns as regular mapped fields, and the `total` field carries only `@Formula("subtotal + tax")`. Every `SELECT` issued by Hibernate appends the SQL expression and binds the result to the attribute.
+
+==== When to use `@Formula`
+
+* Lightweight derived values that belong to the **read model** — totals, flags, status summaries computed from other columns.
+* Denormalised lookups via a correlated sub-select when you want the JPA attribute available without adding a DB column.
+* Reporting attributes that must always match the underlying data — the DB is the source of truth; no Java-side cache can drift.
+
+==== When **not** to use `@Formula`
+
+* The value must be **written back** → use `@ColumnTransformer(read = "...", write = "...")` instead.
+* The column is a real DB-generated `GENERATED ALWAYS AS (...)` → prefer Hibernate's `@GeneratedColumn` so the framework emits the correct DDL.
+* The expression is expensive and runs on every fetch → consider materialising the value in a real column updated by a database trigger, or a Hibernate `@Cacheable` view.
+
+==== Dialect portability
+
+The SQL inside `@Formula(...)` is executed as-is by the database. The framework is PostgreSQL-first — the examples in this documentation (`subtotal + tax`, `UPPER(name)`) are portable, but expressions that use PostgreSQL-only functions (`jsonb_path_exists`, `string_agg(... ORDER BY ...)`, window functions) will break on other dialects. If the entity must support multiple databases, either stick to ANSI SQL inside the formula or provide per-dialect formula variants through `@DialectOverride.Formula`.
+
+WARNING: `@Formula` expressions are **not** parsed or validated by Hibernate at startup — a typo surfaces as a SQL error on the first SELECT that reads the attribute. Lazy-fetch the attribute (via `@Basic(fetch = FetchType.LAZY)` with bytecode enhancement) or ship integration tests that exercise the formula if the entity is rarely read in full.
+
+== `@GenerateStack` (Tier 2)
+
+[cols="1,3"]
+|===
+| Package | `dev.daymor.ultimanexus.jvm.annotation`
+| Target | `ElementType.TYPE`
+| Retention | `RetentionPolicy.CLASS` (readable from a bundling annotation shipped in a JAR)
+| Parameters | `value` / `path` (alias pair), `operations`, `entity` (accepts `@EntityConfig`)
+|===
+
+Generates a **complete hexagonal CRUD stack** from a single annotation: entity, repository, output port, service, input adapter, and controller.
+Entity-related configuration (table name, versioning, auditing, inheritance) is grouped in the `entity` attribute via `@EntityConfig`.
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateStack
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+This generates seven classes:
+
+* `CompanyEntity` -- JPA entity with builder, identity methods
+* `CompanyRepository` -- Spring Data JPA interface
+* `CompanyOutputPort` -- the composed port *interface* the service injects
+* `CompanyPersistenceAdapter` -- `@Component` implementing `CompanyOutputPort`, delegating to the repository
+* `CompanyService` -- `@Service` delegating to output port
+* `CompanyInputAdapter` -- `@Component` with Adaptable chains
+* `CompanyController` -- `@RestController` at `/companies` (with paginated `GET /` returning `Page<CompanyEntity>`)
+
+=== Selective Operations
+
+By default, all CRUD operations are generated.
+Use the `operations` attribute to restrict which operations are included:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.CrudOperation;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+
+@GenerateStack(operations = {CrudOperation.SAVE, CrudOperation.FIND_BY_ID})
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+Available operations: `SAVE`, `SAVE_INTERNAL`, `FIND_BY_ID`, `FIND_ALL`, `EXISTS_BY_ID`, `UPDATE_BY_ID`, `PATCH_BY_ID`, `DELETE_BY_ID`.
+
+[[save-internal]]
+=== Saving without a create endpoint (`SAVE_INTERNAL`)
+
+Some rows are created only by a custom endpoint that decides who may create what: an invitation, an import, a
+workflow step. Listing `SAVE` would expose a generated `POST` that bypasses that decision, and leaving it out removes
+the generated save altogether, forcing a hand-written insert.
+`CrudOperation.SAVE_INTERNAL` keeps the save inside the application:
+
+[source,java]
+----
+@GenerateStack(operations = {CrudOperation.SAVE_INTERNAL, CrudOperation.FIND_BY_ID, CrudOperation.FIND_ALL})
+public record Share(@Nullable UUID id, UUID playlistId) {}
+----
+
+The generated service (`ShareService.save`), input port, output port and the store adapter keep their save on every
+persistence backend (JPA, Spring Data JDBC, jOOQ, R2DBC), with the usual validation, events, caching, observation and
+ownership handling. No transport exposes it:
+
+* no REST `POST` (blocking or reactive), so the collection route answers `405` and the OpenAPI document has no create
+  operation;
+* no `save` in the generated typed client, GraphQL mutation, gRPC method, message consumer or CLI command;
+* no generated REST functional-test seeding through a `POST`; the generated tests seed through the store.
+
+Your own controller calls the generated service. When both `SAVE` and `SAVE_INTERNAL` are listed, `SAVE` wins and the
+save is exposed. `@Bulk` with `SAVE_ALL` is refused on an entity whose save is internal, because a bulk save is a
+create over a transport: list the `@Bulk` operations without `SAVE_ALL`. The example `example-spring-persistence-jdbc`
+(entity `Voucher`, controller `VoucherIssueController`, `VoucherInternalSaveFT`) shows the pattern end to end.
+
+`SAVE_INTERNAL` needs no other operation next to it. On an `@OwnedBy` entity (reactive R2DBC stores take the
+scope-taking ports) the service saves as the owner the caller's scope decides, `service.save(scope, entity)`. An
+`@OwnedBy` entity with a `@StateMachine` needs the by-id write its transitions write through even when it lists no
+`UPDATE_BY_ID` or `DELETE_BY_ID`: the generated store then fulfils the whole owned write port (update, delete and
+exists, each narrowed by the scope) without any of them being exposed by a route or the service. The example
+`example-spring-reactive` (entity `Handover`, `HandoverInternalSaveFT`) shows it.
+
+[NOTE]
+====
+`FIND_ALL` is enabled by default and emits a paginated `GET /` endpoint backed by
+`?page=`, `?size=`, `?sort=`, `?total=` query parameters.
+See xref:#queryable[`@Queryable(pagination = ...)`] for configuration.
+====
+
+=== Custom REST Path
+
+By default, the REST path is auto-derived from the class name (e.g., `Company` becomes `/companies`).
+Override with the `path` attribute:
+
+[source,java]
+----
+@GenerateStack(path = "/api/v2/companies")
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+=== Custom Table Name
+
+By default, the table name is the snake_case form of the class name (e.g., `Company` becomes `company`).
+Override with the `tableName` attribute:
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(tableName = "tbl_companies"))
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+[#patch]
+== `@Patch` (Tier 2)
+
+[cols="1,3"]
+|===
+| Package | `dev.daymor.ultimanexus.jvm.annotation`
+| Target | `ElementType.TYPE`
+| Retention | `RetentionPolicy.CLASS`
+| Parameters | `value` / `allowed` (alias pair), `mergeNullSemantic`, `pointerCheck`, `maxOperationsPerRequest`
+|===
+
+Configures the partial-update (`PATCH /\{id}`) surface of a `@GenerateStack` (or `@GenerateApplication`) entity.
+The annotation declares which wire formats the endpoint accepts and how `null`-valued fields are interpreted under the partial-DTO strategy.
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+import dev.daymor.ultimanexus.jvm.annotation.Patch;
+import dev.daymor.ultimanexus.jvm.annotation.PatchStrategy;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateStack
+@Patch(allowed = {
+    PatchStrategy.MERGE_DTO, PatchStrategy.MERGE_PATCH, PatchStrategy.JSON_PATCH
+})
+public record Company(@Nullable UUID id, String name, @Nullable List<String> aliases) {}
+----
+
+The framework recognises three wire-format strategies, each paired with a distinct HTTP `Content-Type`:
+
+[cols="1,2,2"]
+|===
+| Strategy | Wire format | Reference
+
+| `MERGE_DTO` (default)
+| `application/json`
+| Framework default -- equivalent to the historical `PATCH /\{id}` behaviour
+
+| `MERGE_PATCH`
+| `application/merge-patch+json`
+| https://datatracker.ietf.org/doc/html/rfc7396[RFC 7396]
+
+| `JSON_PATCH`
+| `application/json-patch+json`
+| https://datatracker.ietf.org/doc/html/rfc6902[RFC 6902] (uses https://datatracker.ietf.org/doc/html/rfc6901[RFC 6901] paths)
+|===
+
+`@Patch` is opt-in but assumed: every `@GenerateStack` entity behaves as if it had a bare `@Patch` (= accept only `MERGE_DTO`) unless an explicit annotation customises the surface.
+
+See xref:patch-strategies.adoc[PATCH Strategies] for the full reference -- when to pick each strategy, the wire-format examples, the JSON Pointer rules, the per-strategy HTTP error codes, the configuration properties, and the required body-deserializer module.
+
+[#bulk]
+== `@Bulk` (Tier 2)
+
+[cols="1,3"]
+|===
+| Package | `dev.daymor.ultimanexus.jvm.annotation`
+| Target | `ElementType.TYPE`
+| Retention | `RetentionPolicy.CLASS`
+| Parameters | `operations`, `defaultStrategy`, `maxItemsPerRequest`, `maxAffectedRows`, `filterRequiredPolicy`, `idempotencyRequired`, `dryRunEnabled`
+|===
+
+Adds bulk and filtered-write endpoints to a `@GenerateStack` (or `@GenerateApplication`) entity.
+A bare `@Bulk` enables the safe public-API set: body-driven `SAVE_ALL` plus the predicate-driven `UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED`.
+The remaining body-driven operations (`UPDATE_ALL`, `PATCH_ALL`, `DELETE_ALL_BY_ID`, `DELETE_ALL`) are opt-in.
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.Bulk;
+import dev.daymor.ultimanexus.jvm.annotation.BulkOperation;
+import dev.daymor.ultimanexus.jvm.annotation.BulkSafety;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+import dev.daymor.ultimanexus.jvm.annotation.Queryable;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateStack
+@Queryable(filterable = true)
+@Bulk(operations = {
+    BulkOperation.SAVE_ALL, BulkOperation.UPDATE_FILTERED, BulkOperation.PATCH_FILTERED,
+    BulkOperation.DELETE_FILTERED
+}, maxAffectedRows = 1000, filterRequiredPolicy = BulkSafety.ENFORCE)
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+Selecting any `*_FILTERED` operation requires `@Queryable(filterable = true)` on the same record; the build fails at compile time otherwise.
+Per-entity caps and safety policies override the application-wide `ultima-nexus.bulk.*` runtime configuration; `INHERIT` (for the policy knobs) and a negative value (for the caps) defer to the runtime configuration.
+
+See xref:bulk-operations.adoc[Bulk &amp; Filtered-Write Operations] for the full reference -- the two operation families, the request shapes, the safety posture, the runtime properties, and dry-run / idempotency-key behaviour.
+
+[#queryable]
+== `@Queryable` (Tier 2)
+
+[cols="1,3"]
+|===
+| Package | `dev.daymor.ultimanexus.jvm.annotation`
+| Target | `ElementType.TYPE`
+| Retention | `RetentionPolicy.CLASS` (readable from a bundling annotation shipped in a JAR)
+| Parameters | `pagination`, `filterable`, `fields`, `cursor`, `projections`, `hateoas`, `count`, `aggregate`, `defaultExpand`, `cqrs`
+|===
+
+Configures the read-side query surface of a `@GenerateStack` type: pagination strategy, filtering, projections, HATEOAS, count, aggregation, baseline fetch graph, and the optional CQRS read/write split (`cqrs = true`, see xref:cqrs.adoc[CQRS Read/Write Split]).
+The annotation is additive on top of `@GenerateStack` -- the `FIND_ALL` operation is always paginated whether or not `@Queryable` is present.
+
+=== Pagination -- `pagination = "OFFSET"` (default)
+
+Without `@Queryable`, `@GenerateStack` already emits an offset-paginated `GET /` endpoint:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateStack
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+Resulting endpoint:
+
+[source]
+----
+GET /companies?page=1&size=20&sort=name,asc&total=true
+----
+
+Response body (JSON):
+
+[source,json]
+----
+{
+  "content": [...],
+  "pageRequest": {
+    "page": 1,
+    "size": 20,
+    "mode": "OFFSET",
+    "requestTotal": true
+  },
+  "totalElementsOrNull": 125
+}
+----
+
+Setting `pagination = "OFFSET"` explicitly is a no-op:
+
+[source,java]
+----
+@GenerateStack
+@Queryable(pagination = "OFFSET")
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+=== Pagination query parameters
+
+The generated endpoint accepts the following query parameters, bound by the framework's `PageRequestArgumentResolver`:
+
+[cols="1,1,3"]
+|===
+| Parameter | Default | Description
+
+| `page`
+| `1`
+| 1-indexed page number.
+
+| `size`
+| `ultima-nexus.pagination.default-size` (default: `20`)
+| Page size; clamped to `ultima-nexus.pagination.max-size` (default: `100`).
+
+| `sort`
+| (unsorted)
+| Repeatable. Format: `field,direction[,ignoreCase]`. Example: `?sort=name,asc&sort=createdAt,desc`. Direction is `asc` (default) or `desc`. The optional third token `ignoreCase` enables case-insensitive ordering.
+
+| `total`
+| `ultima-nexus.pagination.default-request-total` (default: `false`)
+| When `true`, the response includes `totalElementsOrNull` (total count across all pages). Set to `false` to skip the count query when not needed -- offset queries pay for the count even when not used.
+|===
+
+Runtime overrides live under `ultima-nexus.pagination.*` in `application.properties` -- see xref:ROOT:configuration.adoc[Configuration].
+
+=== Generated layer surface
+
+When `FIND_ALL` is enabled (the default), the following classes implement framework-pagination interfaces from the `application-contract-pagination`, `application-port-input-pagination`, `application-port-output-pagination`, `adapter-input-pagination`, `spring-data-pagination`, `spring-service-pagination`, and `spring-web-mvc-pagination` modules:
+
+[cols="1,3"]
+|===
+| Generated class | Pagination contract
+
+| `CompanyRepository`
+| `extends RepositoryFindAll<UUID, CompanyEntity>` -- bridges Spring Data `Pageable` / `Page` to framework `PageRequest` / `Order` / `Page`.
+
+| `CompanyOutputPort`
+| `implements OutputPortFindAll<CompanyEntity>` -- emits `Page<CompanyEntity> findAll(PageRequest, Order<CompanyEntity>)`.
+
+| `CompanyService`
+| `implements ServiceFindAll<UUID, CompanyEntity>` -- transactional read-only delegation.
+
+| `CompanyInputAdapter`
+| `implements InputAdapterFindAll<FindAllQuery<CompanyEntity>, UUID, CompanyEntity, ResponseEntity<?>>` -- identity input adapter, `ResponseEntityAdapter.ok()` output adapter (Adaptable pipeline).
+
+| `CompanyController`
+| `implements MvcControllerFindAll<UUID, CompanyEntity>` -- `@GetMapping({"", "/"})` delegating to the input adapter.
+|===
+
+The contract types (`PageRequest`, `Order<T>`, `Sort<T>`, `Direction`, `Page<T>`, `OffsetPage<T>`, `FindAllQuery<T>`) are pure Java with no Spring dependency -- they live in `application-contract-pagination` and can be consumed by any backend that implements the SPI.
+
+=== Cursor pagination -- `pagination = "CURSOR"`
+
+Cursor-based pagination is keyset-driven: each row in a returned page carries a per-row cursor (the keyset identifying its position), and the next/previous page is requested by passing one of those cursors back as an opaque token.
+Cursor pagination is stable under concurrent inserts and deletes -- it is the right choice for infinite-scroll feeds, long-lived exports, and any endpoint where "page 5 changed under me" matters.
+
+[source,java]
+----
+@GenerateStack
+@Queryable(pagination = "CURSOR")
+public record Article(@Nullable UUID id, @Nullable String title, @Nullable Instant publishedAt) {}
+----
+
+The same generated controller works for both modes -- the runtime decides offset vs cursor based on the query parameters.
+Setting `pagination = "CURSOR"` is a documentation hint; with or without it, clients can opt into cursor mode per-request.
+
+==== Cursor query parameters
+
+|===
+| Parameter | Effect
+
+| `cursor=true`
+| Requests the *initial* cursor-mode page (no boundary cursor yet).
+The persistence backend chooses the starting position; for Spring Data this corresponds to `ScrollPosition.keyset()`.
+Required as the first call in a cursor-mode session.
+
+| `after=<token>`
+| Returns the page *after* the row identified by the opaque cursor token.
+The token is a base64-encoded keyset emitted by the framework on a previous response.
+
+| `before=<token>`
+| Returns the page *before* the row identified by the opaque cursor token.
+
+| `size=<int>`
+| Page size, clamped to `ultima-nexus.pagination.max-size`.
+Honoured in both offset and cursor mode.
+
+| `sort=<field>,asc\|desc[,ignoreCase]`
+| Ordering directives; for cursor mode the sort properties define the keyset.
+Spring Data automatically appends an id-tiebreaker when one is missing.
+
+| `total=true\|false`
+| Whether to populate `totalElementsOrNull` on the response.
+Defaults to `ultima-nexus.pagination.default-request-total`.
+|===
+
+If both `after` and `before` are supplied, `after` wins -- forward progress takes precedence.
+
+==== Cursor response shape
+
+A cursor-mode response is a `CursorPage<T>` JSON object:
+
+[source,json]
+----
+{
+  "content":  [ { "id": "...", "title": "..." }, { "id": "...", "title": "..." } ],
+  "cursors":  [ { "keyset": { "title": "Alpha",   "id": "..." } },
+                { "keyset": { "title": "Bravo",   "id": "..." } } ],
+  "pageRequest": { "page": 1, "size": 2, "mode": "CURSOR_NEXT", ... },
+  "totalElementsOrNull": null
+}
+----
+
+`cursors[i].keyset` mirrors row `content[i]`.
+To advance, encode the last keyset to an opaque token and request `?after=<token>`; to retreat, encode the first keyset and request `?before=<token>`.
+The default `Base64CursorEncoder` exposes `encode(Cursor)` -- inject the `CursorEncoder` bean to produce tokens server-side, or replace the default with a signed/encrypted alternative by registering your own `@Bean CursorEncoder`.
+
+==== Replacing the default encoder
+
+[source,java]
+----
+@Bean
+public CursorEncoder cursorEncoder() {
+
+    // your signed/encrypted/HMAC implementation
+    return new MySignedCursorEncoder(secret);
+}
+----
+
+The framework's `@ConditionalOnMissingBean` backs off automatically; the resolver and the FT helpers pick up the replacement transparently.
+
+=== Filtering, projections, count, HATEOAS
+
+The remaining `@Queryable` attributes (`filterable`, `fields`, `projections`, `hateoas`, `count`) are part of the wider query surface and are not yet implemented by the code generator.
+The annotation accepts them so source code remains forward-compatible.
+
+== `@GenerateApplication` (Tier 3)
+
+[cols="1,3"]
+|===
+| Package | `dev.daymor.ultimanexus.jvm.annotation`
+| Target | `ElementType.TYPE`
+| Retention | `RetentionPolicy.CLASS`
+| Parameters | `value` / `defaults` (alias pair -- accepts `@EntityConfig`), `defaultOperations`, `applicationName`, `defaultPath`, `defaultTablePrefix`
+|===
+
+Generates a **complete Spring Boot application** from a class containing inner record/interface/class definitions.
+Application-wide entity defaults (versioning, auditing, suffix, inheritance) are set via `@EntityConfig`.
+For each inner type, a full CRUD stack is generated.
+Additionally, a `@SpringBootApplication` main class is generated.
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.annotation.EntityConfig;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateApplication;
+import dev.daymor.ultimanexus.jvm.annotation.GenerateStack;
+import org.jspecify.annotations.Nullable;
+
+import java.util.UUID;
+
+@GenerateApplication(@EntityConfig(versioned = true, auditable = true))
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, @Nullable String name) {}
+
+    @GenerateStack(path = "/depts")
+    public record Department(@Nullable UUID id, @Nullable String title) {}
+}
+----
+
+Inner types may optionally carry `@GenerateStack` to override the per-entity operations, path, or table name.
+Inner types without `@GenerateStack` inherit the `defaultOperations` from `@GenerateApplication`.
+
+== `@EntityConfig` (Nested Configuration)
+
+`@EntityConfig` is a nested annotation that groups entity-related configuration.
+It is not used standalone -- it is embedded inside `@GenerateEntity`, `@GenerateStack`, and `@GenerateApplication`.
+
+[cols="1,3"]
+|===
+| Attribute | Description
+
+| `tableName`
+| Database table name (default: auto-derived from class name via snake_case).
+
+| `entitySuffix`
+| Suffix for the generated entity class (default: `"Entity"`).
+
+| `packageName`
+| Target package for generated classes (default: same as source).
+
+| `versioned`
+| Add `@Version` field for optimistic locking (default: `false`).
+
+| `auditable`
+| Add audit fields (`createdAt`, `lastModifiedAt`, `createdBy`, `lastModifiedBy`) (default: `false`).
+
+| `softDelete`
+| Add Hibernate `@SoftDelete` for logical deletion (default: `false`).
+
+| `inheritance`
+| JPA inheritance strategy: `NONE`, `SINGLE_TABLE`, `JOINED`, `TABLE_PER_CLASS`, `MAPPED_SUPERCLASS` (default: `NONE`).
+
+| `discriminatorColumn`
+| Discriminator column name for inheritance (default: `"dtype"`).
+
+| `discriminatorValue`
+| Discriminator value for child entities (default: auto).
+
+| `parent`
+| Parent entity type for inheritance hierarchies (default: `void.class` -- no parent).
+|===
+
+Example with all features enabled:
+
+[source,java]
+----
+@GenerateStack(entity = @EntityConfig(
+    tableName = "companies",
+    versioned = true,
+    auditable = true,
+    softDelete = true
+))
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+=== Alias Pairs
+
+`@GenerateEntity` supports `value` / `entity` as aliases:
+
+[source,java]
+----
+// Shorthand
+@GenerateEntity(@EntityConfig(versioned = true))
+// Equivalent to
+@GenerateEntity(entity = @EntityConfig(versioned = true))
+----
+
+`@GenerateApplication` supports `value` / `defaults` as aliases:
+
+[source,java]
+----
+// Shorthand
+@GenerateApplication(@EntityConfig(versioned = true, auditable = true))
+// Equivalent to
+@GenerateApplication(defaults = @EntityConfig(versioned = true, auditable = true))
+----
+
+== Tier 1 Annotations (Fine-Grained)
+
+For advanced use cases, individual layer annotations are available.
+Each generates a single class for one architectural layer:
+
+[cols="2,3"]
+|===
+| Annotation | Generates
+
+| `@GenerateRepository`
+| Spring Data JPA repository interface
+
+| `@GenerateOutputPort`
+| `@Component` output port class
+
+| `@GenerateService`
+| `@Service` class
+
+| `@GenerateInputAdapter`
+| `@Component` input adapter class
+
+| `@GenerateController`
+| `@RestController` class
+|===
+
+All Tier 1 annotations accept an `operations` attribute.
+`@GenerateController` also accepts a `path` attribute.
+
+NOTE: Tier 1 annotations require `@GenerateEntity` to also be present for the entity class.
+`@GenerateStack` and `@GenerateApplication` include entity generation automatically.
+
+== `CrudOperation` Enum
+
+The `CrudOperation` enum defines the available operations for selective code generation:
+
+[cols="1,2"]
+|===
+| Value | HTTP Mapping
+
+| `SAVE` | `POST /`
+| `SAVE_INTERNAL` | none: the service, ports and store save exist, no transport exposes them
+| `FIND_BY_ID` | `GET /\{id}`
+| `FIND_ALL` | `GET /?page=&size=&sort=&total=`
+| `EXISTS_BY_ID` | `HEAD /\{id}`
+| `UPDATE_BY_ID` | `PUT /\{id}`
+| `PATCH_BY_ID` | `PATCH /\{id}`
+| `DELETE_BY_ID` | `DELETE /\{id}`
+|===
+
+== Gradle Configuration
+
+=== Entity Only (`@GenerateEntity`)
+
+[source,kotlin]
+----
+dependencies {
+    compileOnly(projects.annotationJvm)
+
+    // Standard processor
+    annotationProcessor(projects.processorJava)
+    // Or Hibernate-aware (recommended)
+    annotationProcessor(projects.processorJavaHibernate)
+}
+----
+
+Every source set compiling against the annotated classes -- the test suites included -- needs the annotation module on its compile classpath, because javac reads the class-retained annotations again from those classes. A module whose annotated types or profiles another module uses exposes it with `compileOnlyApi` instead; see xref:ROOT:annotation-topology.adoc#_sharing_a_profile_between_modules[Sharing a profile between modules].
+
+=== Full CRUD (`@GenerateStack` or `@GenerateApplication`)
+
+[source,kotlin]
+----
+dependencies {
+    compileOnly(projects.annotationJvm)
+
+    // Hibernate-aware CRUD/Application processor (recommended)
+    annotationProcessor(projects.processorJavaSpringHibernate)
+}
+----
+
+TIP: Each processor module transitively includes its dependencies, so you only need to declare one `annotationProcessor` dependency.

@@ -1,0 +1,9 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.crypto.key",
+      "type": "java.lang.String",
+      "description": "The AES-GCM key encrypting protected fields, Base64-encoded: 16, 24 or 32 bytes."
+    }
+  ]
+}

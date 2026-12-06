@@ -1,5 +1,0 @@
-name: sakura-boot-cache
-version: 'latest'
-title: Sakura Boot — cache
-nav:
-  - modules/ROOT/nav.adoc

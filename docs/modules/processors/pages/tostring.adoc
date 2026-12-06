@@ -1,0 +1,128 @@
+= Safe `toString` Generation
+:description: Every generated entity and DTO gets a masking-aware toString() that honours @Masked, summarises collections by size, and renders relationships by id only — so a stray log line can never leak a password, token, or a multi-megabyte collection dump.
+:toc:
+:toclevels: 3
+
+Java's canonical record `toString` dumps **every** component verbatim. For a record that carries a password, an API key, a tax id, or a large collection, that is a latent data-leak and a log-noise hazard: one `log.info("saving {}", entity)` and the secret is in your log aggregator forever.
+
+The framework removes that hazard by **generating a replacement `toString()`** on every generated entity class and every generated DTO record. The replacement is safe by default — no annotation required — and honours xref:security.adoc[`@Masked`] for fields you explicitly mark sensitive.
+
+== What gets generated
+
+For each generated entity and DTO, the framework emits:
+
+[source,java]
+----
+@Override
+public String toString() {
+    return SafeToStringWriter.of("EmployeeEntity")
+        .field("id", id)
+        .field("firstName", firstName)
+        .maskedField("apiKey", apiKey, MaskStrategy.LAST_FOUR)
+        .relationshipField("department", department, related -> related.getId())
+        .collectionField("roles", roles)
+        .mapField("attributes", attributes)
+        .build();
+}
+----
+
+The rendered string keeps the familiar record visual shape — `ClassName(field1=value1, field2=value2, ...)` — so it reads exactly like the canonical record output a developer expects, only safe.
+
+== Rendering rules
+
+[cols="1,2,2"]
+|===
+| Component kind | How it renders | Why
+
+| Plain scalar
+| `name=Ada`
+| Same as canonical `toString`.
+
+| Null value
+| `name=null`
+| Rendered explicitly, never omitted, so a missing value is visible.
+
+| `@Masked` field
+| `apiKey=***CDEF` (per the chosen `MaskStrategy`)
+| The raw value never reaches the string. Masking runs through the same `MaskApplier` that drives `@RestrictedField`, so a field masked in the wire body is masked in logs too.
+
+| Collection (`List` / `Set` / `Collection`) or to-many relationship
+| `roles=[size=3]`
+| The contents are never inspected — avoids dumping a lazily-loaded collection (which would also trigger a database fetch) and keeps log lines bounded.
+
+| `Map`
+| `attributes=[size=2]`
+| Same size-summary treatment as collections.
+
+| To-one relationship
+| `department=DepartmentEntity(id=uuid-...)`
+| Only the related entity's id is read. This breaks the infinite recursion that bidirectional relationships would otherwise cause, and avoids fetching the whole related graph.
+|===
+
+== Masking a field
+
+Mark any sensitive component with xref:security.adoc[`@Masked`]. The generated `toString` then renders that component through the chosen strategy:
+
+[source,java]
+----
+@GenerateEntity
+public record Profile(
+    @Nullable UUID id,
+    String username,
+    @Masked(strategy = MaskStrategy.LAST_FOUR) String apiKey,
+    Map<String, Object> attributes) {}
+----
+
+`Profile`'s generated `toString` renders `apiKey` as `***CDEF` (trailing four characters preserved), `username` verbatim, and `attributes` as `[size=N]`. The column still **persists and serialises normally** — masking is a `toString` / logging concern, not a wire concern. (To also redact the field on the HTTP wire for unauthorised principals, use xref:security.adoc[`@RestrictedField`] instead.)
+
+A bare `@Masked` defaults to `MaskStrategy.FULL` (`***`). The full strategy table is in the xref:security.adoc[security guide].
+
+=== Custom masking functions
+
+`@Masked(custom = MyMask.class)` plugs in a user-supplied `MaskFunction` (a single-method SPI). The generated `toString` instantiates it via its public no-arg constructor and calls it instead of the built-in strategy:
+
+[source,java]
+----
+public final class LicensePlateMask implements MaskFunction {
+
+    @Override
+    public String mask(final String value) {
+
+        return value.length() < 3 ? "***" : "***" + value.substring(value.length() - 3);
+    }
+}
+----
+
+[source,java]
+----
+@Masked(custom = LicensePlateMask.class) String plate
+----
+
+== Reusing the writer in your own code
+
+`SafeToStringWriter` (in the `application-tostring` module) is a public, dependency-light fluent builder. Any hand-written class can use it for the same guarantees:
+
+[source,java]
+----
+@Override
+public String toString() {
+    return SafeToStringWriter.of("Account")
+        .field("id", id)
+        .maskedField("iban", iban, MaskStrategy.LAST_FOUR)
+        .collectionField("transactions", transactions)
+        .build();
+}
+----
+
+The writer is null-safe on every method: a `null` value renders as `field=null`, and a `null` passed to `maskedField` short-circuits to `field=null` without ever invoking the masking function.
+
+== Design notes
+
+* **Safe by default, no annotation required.** The masking-aware `toString` is *always* generated on entities and DTOs. The alternative — leaving Java's canonical record `toString` in place — is the PII leak this feature exists to prevent, so there is no opt-out flag.
+* **No reflection.** The generated method names each field explicitly. This keeps it native-image friendly (no `ReflectionToStringBuilder`) and gives compile-time safety: rename a field and the generated `toString` is regenerated in lock-step.
+* **Pairs with logging.** When a generated log statement renders an entity, the `@Masked` fields are already redacted by this `toString` — the two features share the same `MaskApplier`, so masking is consistent across `toString`, logs, and error responses.
+
+== See also
+
+* xref:security.adoc[Security] — `@Masked`, `@RestrictedField`, and the full `MaskStrategy` table
+* xref:generated-code.adoc[Generated Code] — the complete shape of a generated entity and DTO

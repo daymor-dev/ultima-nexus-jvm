@@ -1,0 +1,234 @@
+= Notifications (`NotificationPort`)
+:description: A channel-neutral contract for sending notifications and receiving replies. One port carries mail, SMS, push, chat, and webhook; each channel is a pluggable backend, so adding a channel never adds a second port.
+:toc:
+:toclevels: 3
+
+Notifications let an application tell a user or another system that something happened — a welcome message, a confirmation, an alert — and receive messages back. Both directions run over a *channel-neutral* contract: one port carries every channel, and each concrete channel is a pluggable backend selected per send.
+
+== The neutral contract
+
+Sending goes through `NotificationPort`, which takes a vendor-neutral `Notification` and reports a `NotificationResult`:
+
+[source,java]
+----
+public interface NotificationPort {
+    NotificationResult notify(Notification notification);
+}
+----
+
+A `Notification` carries the channel to deliver over, the recipients in that channel's own addressing, an optional subject, a plain text body, an optional rich body, attachments, and free-form metadata:
+
+[source,java]
+----
+Notification notification = Notification.builder(NotificationChannel.MAIL, "user@example.com")
+    .subject("Welcome")
+    .textBody("Thanks for signing up.")
+    .metadata("campaign", "onboarding")
+    .build();
+
+NotificationResult result = notificationPort.notify(notification);
+----
+
+No mail, SMS, push, chat, or HTTP type appears anywhere in the contract. Every channel library lives only in the infrastructure module that implements its backend, so swapping a backend never changes calling code.
+
+== One port, many channels
+
+`NotificationChannel` selects which backend delivers a notification. A mail send and an SMS send are the same call with a different channel, which is what lets a single write fan out across several channels without rebuilding its content:
+
+[source,java]
+----
+Notification sms = notification.withChannel(NotificationChannel.SMS);
+----
+
+Channels differ in the fields they honour, and that is deliberate. Mail is the richest, carrying a subject, both body forms, and attachments; SMS carries only the text body; push carries the subject as a title plus the metadata as its data payload; chat renders the body with the backend's own formatting; and the webhook channel posts the whole notification as JSON. *A backend ignores what its channel has no concept of rather than failing*, so one neutral shape is safe to fan out.
+
+== Success, failure, and errors
+
+A send is fire-and-confirm. `NotificationResult.delivered()` means the backend accepted the notification for delivery — not that the recipient read it. The `messageId` is the provider's own identifier when it returned one, which is what correlates a send with a later reply.
+
+The two failure modes are deliberately distinct:
+
+* A refusal the backend *can* attribute — a rejected recipient — is reported as a failed `NotificationResult`, so a fan-out across several channels reports per-channel outcomes instead of aborting at the first refusal.
+* A transport error it *cannot* attribute — an unreachable server, a refused credential — is thrown as `NotificationException`. Backends translate their own library exceptions into this one, so callers never catch a provider type.
+
+== Templates stay out of the core
+
+`NotificationTemplatePort` renders a named template into a subject and bodies:
+
+[source,java]
+----
+RenderedTemplate rendered = templatePort.render("welcome", Map.of("name", "Ada"));
+----
+
+A send names a *logical* template and supplies a model; the active backend resolves that name — to a view, a string bundle, or a template hosted by the provider — and returns the rendered result. No template-engine type appears in the contract, so the engine is swappable. Templating matters most for mail but is not mail-specific: the same logical name may resolve to a different rendering per channel.
+
+== The webhook channel
+
+The webhook channel posts the neutral notification as JSON to a configured endpoint. It is the lowest-common-denominator channel and the escape hatch for any provider with no first-class backend of its own:
+
+[source,java]
+----
+NotificationPort port = new WebhookNotificationSender(httpClientPort, "notifications", "/hooks");
+----
+
+The backend owns no transport of its own — the request goes out through the framework's xref:http-client.adoc[`HttpClientPort`], so whatever timeouts, retries, and circuit-breaking that client is configured with apply to webhook notifications unchanged. The endpoint is addressed as a *logical service* rather than an absolute URL, so the target moves between environments through configuration alone.
+
+Attachment bytes are deliberately not inlined in the JSON body. A webhook body is a JSON document, and embedding arbitrary binary content would bloat it unpredictably, so each attachment travels as a descriptor — name, media type, and size — while the content stays out of the payload.
+
+== The provider-API channels
+
+The SMS, push, and chat channels each deliver through a provider's REST API. Like the webhook channel, none of them owns a transport: every request goes out through the framework's xref:http-client.adoc[`HttpClientPort`], addressing a *logical service* rather than an absolute URL, so timeouts, retries, circuit-breaking, and per-environment endpoints are configured once and apply to every channel.
+
+[source,java]
+----
+NotificationPort sms = new SmsNotificationSender(httpClientPort, "twilio", "/Messages.json", "+15550001111");
+NotificationPort push = new PushNotificationSender(httpClientPort, "push", "/messages:send");
+NotificationPort chat = new ChatNotificationSender(httpClientPort, "chat", "/webhook");
+----
+
+Each backend maps the neutral notification onto the shape its provider accepts:
+
+[cols="1,2,2", options="header"]
+|===
+| Channel | What a recipient is | How the notification maps
+
+| SMS
+| A destination number
+| No subject field exists, so a subject is *prefixed onto the body* rather than dropped. Attachments are ignored.
+
+| Push
+| A device registration token
+| The subject becomes the alert title, the text body the alert body, and the metadata the silent data payload the device hands to the application. Attachments are ignored.
+
+| Chat
+| A conversation — a channel or direct-message target
+| The subject is prefixed onto the text, which doubles as the notification preview and the fallback for clients that cannot render markup. The rich body travels beside it for clients that can.
+|===
+
+All three providers address exactly one destination per request, so a notification sent to several recipients becomes one request each. *The send is reported as delivered only when every recipient succeeded* — a caller told `delivered()` must be able to rely on it for all addressees, so the first refusal is returned as the result and reported with the recipient it concerns.
+
+== Auto-configuration
+
+The mail backend is registered automatically as the application's `NotificationPort` when the channel is configured:
+
+[source,properties]
+----
+spring.mail.host=smtp.example.com
+spring.mail.port=587
+ultima-nexus.notification.mail.from=no-reply@example.com
+----
+
+The server connection itself is Spring's own `spring.mail.*` configuration; only what the framework adds on top of it lives under `ultima-nexus.notification.*`. The origin address is configured rather than set per notification because a mail server accepts only the senders it is authorised for.
+
+Registration is conditional in three ways, so nothing is imposed on an application that does not want it: the backend appears only when a mail transport is available and an origin address is configured, and it *backs off entirely* when the application declares a `NotificationPort` of its own. Declaring your own bean is therefore all it takes to substitute a different channel backend, a fan-out across several channels, or a custom implementation.
+
+An application that does not configure the channel simply gets no notification port rather than a failing context.
+
+== Sending from an entity
+
+`@SendNotification` on a `@GenerateStack` entity generates the send for you, so a notification is a declaration rather than hand-written plumbing. The declared channels, recipient, subject, and body are rendered from the entity's fields at send time, and the send fans out to every declared channel in declaration order.
+
+How the send is wired depends on whether the entity keeps a relational store:
+
+* *Store-keeping* — the entity persists as usual, and the send runs _after the write commits_. A notification therefore never fires for a write that rolled back: a database row can be taken back, a message cannot.
+* *Store-free* — the entity has no database behind it, and the generated output adapter fulfils its write ports by delivering the notification instead of persisting. This is the "a core can run with no database" path.
+
+Both paths deliver through the same neutral `NotificationPort`, so the channel backend, the auto-configuration, and the field-restriction rules above apply unchanged.
+
+== Receiving messages
+
+Inbound messages arrive through `InboundNotificationPort` carrying an `InboundNotification`, the mirror of the outbound carrier. Each provider posts its own payload shape; the inbound backend parses that into the neutral record, so the use case behind the port is written once and works for every provider and every channel.
+
+An inbound message splits into two halves. `InboundSource` is the provider envelope — the channel it arrived on, the sender, and the provider's message identifier — and the rest is the content. The envelope is a type of its own because deduplication looks only at the identity of a message, never at its content:
+
+[source,java]
+----
+InboundNotification inbound
+    = InboundNotification.builder(NotificationChannel.MAIL, "sender@example.com", "provider-message-id")
+        .recipient("support@example.com")
+        .subject("Re: Your invoice")
+        .textBody("Thanks, received.")
+        .build();
+----
+
+`channel()`, `from()`, and `messageId()` still read straight off the record, so the split costs the caller nothing.
+
+The message identifier is *required* on an inbound message, unlike its outbound counterpart, because it is what makes receiving idempotent: providers retry a delivery until it is acknowledged, so the same message arriving twice must be recognised and skipped rather than processed again. A provider that supplies no identifier of its own has one derived by its inbound backend.
+
+NOTE: Inbound delivery is modelled as a provider posting structured JSON to an endpoint, which is real-time and needs no polling thread. Mailbox polling over IMAP or POP3 is not the default.
+
+=== The webhook receiver
+
+`notification-inbound-webhook` turns a provider's delivery into a single call on the port. A delivery endpoint is public, so `InboundWebhookReceiver` applies three rules, in the order that keeps it cheapest to attack:
+
+. *Authenticity.* The provider signs the raw request body with a shared secret; `WebhookSignatureVerifier` recomputes the digest and compares it in constant time, so a comparison cannot leak the expected value one byte at a time. A body that does not verify is discarded before anything else happens.
+. *Idempotency.* Providers deliver at least once — a receipt whose acknowledgement is lost is sent again. An `InboundMessageLedger` records each message identifier as it is first seen, so a retry is acknowledged without running the work twice.
+. *Prompt acknowledgement.* The handling runs on the supplied executor rather than the request thread, because a provider treats a slow response as a failure and redelivers, turning one slow use case into a stream of duplicates.
+
+[source,java]
+----
+InboundWebhookReceiver receiver = new InboundWebhookReceiver(inboundNotificationPort,
+    new WebhookSignatureVerifier(signingSecret), new InMemoryInboundMessageLedger(),
+    Executors.newVirtualThreadPerTaskExecutor());
+
+InboundWebhookReceiver.Outcome outcome = receiver.receive(rawBody, signatureHeader, inbound);
+----
+
+Pass the *raw* body exactly as received: re-serialising a parsed object changes whitespace and key order, which changes the digest and rejects a genuine delivery.
+
+`Outcome` distinguishes the three cases. Acknowledge the provider for both `ACCEPTED` and `DUPLICATE` — a duplicate that goes unacknowledged is simply redelivered — and refuse a `REJECTED` one.
+
+The bundled ledger keeps a bounded window of identifiers per instance, which suits a single node. An application behind a load balancer should supply an implementation backed by a shared store, so a retry routed to another instance is still recognised. Leaving the signing secret blank accepts every delivery, which suits only a provider that cannot sign at all.
+
+== The reactive peers
+
+Both directions have a reactive peer over `java.util.concurrent.Flow`, so a reactive write never blocks waiting on a mail server or a provider API:
+
+[source,java]
+----
+Flow.Publisher<NotificationResult> result = reactiveNotificationPort.notify(notification);
+----
+
+The publisher emits exactly one result and then completes. Streaming progress is deliberately not modelled: a send is fire-and-confirm, so there is no intermediate state between "submitted" and "accepted" for a backend to report. Backends built on a reactive HTTP transport map onto this natively; a blocking backend is wrapped on a bounded scheduler by its own infrastructure adapter, never by the caller.
+
+`ReactiveNotificationSender` is the reactive backend for the provider-REST channels, issuing the send through the framework's `ReactiveHttpClientPort` so a reactive write never blocks a thread waiting on a provider:
+
+[source,java]
+----
+ReactiveNotificationPort port
+    = new ReactiveNotificationSender(reactiveHttpClientPort, ProviderEndpoint.of("chat", "/webhook"));
+
+Flow.Publisher<NotificationResult> result = port.notify(notification);
+----
+
+It reuses each channel's wire shape from that channel's own blocking backend rather than restating it, so the two stacks cannot drift apart in what they put on the wire. The error split of the blocking contract is preserved exactly: a refusal the provider can attribute is *emitted as a failed result*, while only an unattributable transport error reaches the subscriber as an error signal.
+
+Two boundaries are deliberate. *Mail is rejected* by this backend — it travels over a mail transport rather than HTTP, so it has no provider request to build. And *one send addresses one recipient*: fanning out reactively would mean choosing a concurrency and failure-combination policy on the caller's behalf, so a notification to several recipients is submitted as one send each by the caller that owns that decision.
+
+=== The channel whose client is blocking
+
+SMTP has no non-blocking client to delegate to: mail goes out through a `JavaMailSender`, whose API is synchronous. `OffloadingReactiveNotificationSender` fulfils the same `ReactiveNotificationPort` over any blocking backend by deferring the send and running it on a scheduler meant for blocking work, so a reactive application never holds an event-loop thread waiting on a mail server:
+
+[source,java]
+----
+ReactiveNotificationPort port = new OffloadingReactiveNotificationSender(mailNotificationPort);
+
+Flow.Publisher<NotificationResult> result = port.notify(notification);
+----
+
+A reactive application gets this bean automatically: the auto-configuration registers a `ReactiveNotificationPort` wrapping whichever `NotificationPort` is in force — the mail backend, the application's own, or the logging fallback — and registers nothing on a servlet application, which injects the blocking port directly. A channel that *does* have a reactive client should use `ReactiveNotificationSender` above instead; offloading moves the block off the event loop, it does not remove it.
+
+== One dependency
+
+`starter-spring-notification` pulls in the contract, the auto-configuration and the mail backend together, plus the reactive port on a reactive application:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-notification:<version>")
+----
+
+Configuring `ultima-nexus.notification.mail.from` is then enough to send. Without it a logging port is registered instead, so an entity that declares a send starts and runs while the missing backend stays visible in the logs. The provider-REST channels (chat, SMS, push, webhook) stay opt-in behind their own modules, because each needs its own provider credentials rather than a shared default.
+
+== Framework-agnostic design
+
+The notification surface follows the same discipline as every other output adapter in the framework. The contract is a neutral port in the application layer; the concrete channel is just the first of potentially several backends behind it. Adding a channel means adding a backend behind the same port, never a second unrelated port — which is exactly why the core is a `NotificationPort` over a channel discriminator rather than a mail-shaped sender.

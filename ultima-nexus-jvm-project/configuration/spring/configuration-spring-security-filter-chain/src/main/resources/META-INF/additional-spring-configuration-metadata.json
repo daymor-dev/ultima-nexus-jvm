@@ -1,0 +1,31 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.security.federated.mode",
+      "type": "java.lang.String",
+      "description": "How a federated sign-in ends: session opens a browser session; broker hands an installed client a one-time code it redeems for the application's own credential.",
+      "defaultValue": "session"
+    },
+    {
+      "name": "ultima-nexus.security.filter-chain.permit-health",
+      "type": "java.lang.Boolean",
+      "description": "Whether the actuator health endpoint, its groups and their additional probe paths are reachable without a credential, as Spring Boot's own default chain leaves them. The endpoint still shows only the status unless management.endpoint.health.show-details says otherwise.",
+      "defaultValue": true
+    }
+  ],
+  "hints": [
+    {
+      "name": "ultima-nexus.security.federated.mode",
+      "values": [
+        {
+          "value": "session",
+          "description": "End the provider flow in a browser session."
+        },
+        {
+          "value": "broker",
+          "description": "End the provider flow in a one-time code for an installed client."
+        }
+      ]
+    }
+  ]
+}

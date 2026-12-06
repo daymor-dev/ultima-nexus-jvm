@@ -1,0 +1,26 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_hazard id uuid not null, name varchar not null, PRIMARY KEY (id)
+002 create_beacon id uuid not null, name varchar not null, PRIMARY KEY (id)
+003 create_survey id uuid not null, reference varchar not null, PRIMARY KEY (id)
+004 create_survey_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_survey_file_owner_source (owner_id, source_id)
+005 create_waypoint id uuid not null, name varchar not null, region_id uuid, search_vector tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(name, ''))) STORED, PRIMARY KEY (id), INDEX idx_waypoint_region_id (region_id)
+006 create_waypoint_hazard waypoint_id uuid not null, hazard_id uuid not null, PRIMARY KEY (waypoint_id, hazard_id), INDEX idx_waypoint_hazard_hazard_id (hazard_id)
+007 create_region id uuid not null, name varchar not null, PRIMARY KEY (id)
+008 create_region_chart_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_region_chart_file_owner_source (owner_id, source_id)
+009 create_region_chart_current owner_id uuid not null, source_id uuid not null, PRIMARY KEY (owner_id)
+010 add_foreign_keys fk_waypoint_region_id FOREIGN KEY (region_id) REFERENCES region (id) ON DELETE SET NULL, fk_waypoint_hazard_waypoint_id FOREIGN KEY (waypoint_id) REFERENCES waypoint (id) ON DELETE CASCADE, fk_waypoint_hazard_hazard_id FOREIGN KEY (hazard_id) REFERENCES hazard (id) ON DELETE CASCADE
+011 create_buoy id uuid not null, name varchar not null, deleted boolean not null, PRIMARY KEY (id)
+012 create_mast id uuid not null, name varchar not null, deleted boolean not null, PRIMARY KEY (id)
+013 create_lighthouse id uuid not null, name varchar not null, PRIMARY KEY (id)
+014 create_lighthouse_mast lighthouse_id uuid not null, mast_id uuid not null, PRIMARY KEY (lighthouse_id, mast_id), INDEX idx_lighthouse_mast_mast_id (mast_id)
+015 add_foreign_keys fk_lighthouse_mast_lighthouse_id FOREIGN KEY (lighthouse_id) REFERENCES lighthouse (id) ON DELETE CASCADE, fk_lighthouse_mast_mast_id FOREIGN KEY (mast_id) REFERENCES mast (id) ON DELETE CASCADE
+016 create_signal id uuid not null, code varchar not null, created_at timestamptz, last_modified_at timestamptz, created_by varchar, last_modified_by varchar, PRIMARY KEY (id)
+017 create_tide id uuid not null, station varchar not null, "level" integer not null, PRIMARY KEY (id)
+018 create_lantern id uuid not null, code varchar not null, note varchar not null, deleted boolean not null, PRIMARY KEY (id), UNIQUE (code)
+019 create_hoist id uuid not null, name varchar not null, PRIMARY KEY (id)
+020 create_harbor id uuid not null, name varchar not null, PRIMARY KEY (id)
+021 create_pier id uuid not null, label varchar not null, harbor_id uuid, PRIMARY KEY (id), INDEX idx_pier_harbor_id (harbor_id)
+022 create_crane id uuid not null, label varchar not null, PRIMARY KEY (id)
+023 create_crane_hoist crane_id uuid not null, hoist_id uuid not null, PRIMARY KEY (crane_id, hoist_id), INDEX idx_crane_hoist_hoist_id (hoist_id)
+024 add_foreign_keys fk_pier_harbor_id FOREIGN KEY (harbor_id) REFERENCES harbor (id) ON DELETE SET NULL, fk_crane_hoist_crane_id FOREIGN KEY (crane_id) REFERENCES crane (id) ON DELETE CASCADE, fk_crane_hoist_hoist_id FOREIGN KEY (hoist_id) REFERENCES hoist (id) ON DELETE CASCADE

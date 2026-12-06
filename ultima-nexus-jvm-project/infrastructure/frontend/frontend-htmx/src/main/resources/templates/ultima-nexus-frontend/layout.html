@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en" th:lang="${unLanguage}" xmlns:th="http://www.thymeleaf.org"
+      th:attr="data-un-appearance=${unAppearance}"
+      th:fragment="layout(header, content)">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="color-scheme" th:content="${unColorScheme}" content="light dark"/>
+    <title th:text="${title}">Ultima Nexus</title>
+    <link rel="stylesheet" th:href="@{/ultima-nexus-frontend/theme.css}"/>
+    <link rel="stylesheet" th:href="@{/ultima-nexus-frontend/structure.css}"/>
+    <script th:src="@{/webjars/htmx.org/dist/htmx.min.js}"></script>
+    <script th:src="@{/webjars/htmx.org/dist/ext/sse.js}"></script>
+</head>
+<!--/* Every htmx request inherits this header: a page kept by a session sends the anti-forgery token
+     with each hx-post / hx-delete, which the security chain requires of a change carried by a cookie.
+     Absent when the chain keeps no session, since there is then no token to send. */-->
+<body th:hx-headers='${_csrf} ? |{"${_csrf.headerName}": "${_csrf.token}"}|'>
+<nav class="un-nav" th:if="${unNav != null and not #lists.isEmpty(unNav)}">
+    <a th:each="entry : ${unNav}" th:href="@{${entry.path()}}" th:text="${entry.title()}">View</a>
+</nav>
+<fieldset class="un-appearance" th:if="${unAppearance != null}">
+    <legend th:text="${unAppearanceLabel}">Appearance</legend>
+    <label th:each="option : ${unAppearanceOptions}">
+        <input type="radio" name="appearance" th:value="${option.token()}"
+               th:checked="${option.token() == unAppearance}"
+               th:attr="hx-post=@{/ultima-nexus-frontend/appearance(appearance=${option.token()})}"/>
+        <span th:text="${unAppearanceNames.get(option)}">System</span>
+    </label>
+</fieldset>
+<main class="un-page">
+    <header class="un-header">
+        <th:block th:replace="${header}"/>
+    </header>
+    <th:block th:replace="${content}"/>
+</main>
+</body>
+</html>

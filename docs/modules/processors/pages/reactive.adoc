@@ -1,0 +1,627 @@
+= Reactive Stack (WebFlux + R2DBC)
+:description: The framework's opt-in non-blocking stack — a reactive WebFlux REST surface over a reactive R2DBC persistence backend, driven from the same annotations as the blocking stack, with a JDK-native Flow.Publisher core that depends on no reactive library.
+:toc:
+:toclevels: 3
+
+The reactive stack is the non-blocking peer of the default blocking stack. The same `@GenerateStack` entity that produces a Spring MVC controller over a JPA repository produces a Spring WebFlux controller over an R2DBC adapter when its transport and persistence are declared reactive — and every layer in between (input ports, service, output ports) is the reactive peer of its blocking counterpart, returning `java.util.concurrent.Flow.Publisher` instead of a materialised value.
+
+== Why it is opt-in
+
+Virtual threads already make the blocking stack scale for the great majority of CRUD workloads, so reactive is never forced. The reactive stack exists for the cases that genuinely benefit from a non-blocking, back-pressured pipeline — high-concurrency I/O, streaming reads, and fan-out to slow downstream services — and is selected per entity through dedicated annotations, so a single application can run a blocking core and a reactive core side by side (in separate deployments, since Spring serves either WebFlux or MVC, not both at once).
+
+== The reactive annotations
+
+[cols="1,3"]
+|===
+| Annotation | Effect
+
+| `@ExposeReactiveRest`
+| Reactive WebFlux REST input — the peer of `@ExposeRest`. The generated controller returns `Mono<ResponseEntity<?>>` for single resources and `Flux` for collection reads.
+
+| `@PersistR2dbc`
+| Reactive R2DBC persistence output — the peer of `@PersistJpa` / `@PersistJooq`. See xref:r2dbc-persistence.adoc[Reactive R2DBC Persistence].
+
+| `@CallHttpReactive`
+| Reactive outbound HTTP output — the peer of `@CallHttp`. Each write is sent through a reactive `WebClient` backend instead of persisting.
+
+| `@ExposeReactiveMessaging`
+| Reactive message-driven I/O — the peer of `@ExposeMessaging`. Inbound generates reactive Spring Cloud Stream `Function<Flux<Message>, Mono<Void>>` consumers that drive writes from a broker; outbound generates a database-free reactive producer that publishes each write as an event. See <<reactive-messaging>>.
+|===
+
+These compose onto `@GenerateStack` exactly like their blocking peers:
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveRest
+@PersistR2dbc
+public record Reading(@Nullable UUID id, String sensor) {}
+----
+
+This single record generates a reactive `ReadingEntity` (a plain `@Table` POJO mapped by Spring Data R2DBC), a reactive `ReadingService` (`@Service`, returning `Flow.Publisher` with reactive transaction demarcation), a reactive `ReadingController` (`@RestController`, returning `Mono` / `Flux`), and a reactive `ReadingOutputPort` (`@Repository`, over `R2dbcEntityTemplate`).
+
+On a project built from the reactive or performance archetype, both annotations are the *default* and can be omitted: the build tells the processor which stack it assembled, and an entity that names no adapter of its own gets the reactive input and the R2DBC output to match. Naming an adapter explicitly still wins, so a single entity can opt back to a blocking surface. The example above spells both out because it stands alone.
+
+=== Reactive outbound HTTP
+
+`@CallHttpReactive` makes an entity's writes call a downstream service instead of persisting — the entity keeps no rows. Each create, update and delete is sent through the neutral `ReactiveHttpClientPort`, fulfilled by the `WebClient` backend, to `ultima-nexus.http.services.<service>.base-url` plus the annotation's `path` (updates and deletes append the id). A create is given its id before it is sent.
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveRest
+@CallHttpReactive(service = "pricing", path = "/quotes")
+public record Quote(@Nullable UUID id, String reference, String currency) {}
+----
+
+[source,properties]
+----
+ultima-nexus.http.services.pricing.base-url = http://pricing.internal:8080
+ultima-nexus.http.services.pricing.read-timeout = 3s
+----
+
+The service's `connect-timeout` and `read-timeout` bound every call, and the client is built the way Spring Boot builds its `WebClient.Builder`: on Boot's connector and settings, with every `WebClientCustomizer` bean — Boot's codecs and observation, and yours — applied last, so your own customization wins — see xref:http-client.adoc#timeouts[HTTP Client — Timeouts] and xref:http-client.adoc#reactive-client[Reactive client].
+
+A call the service refuses — any non-success status — or cannot answer signals an `HttpClientException`, exactly as the blocking `HttpClientPort` throws one, so the write fails instead of being reported as done. The caller receives `502 Bad Gateway` with a safe message; see xref:infrastructure:error-responses.adoc#downstream-http-failures[Downstream HTTP failures]. The reactive starter brings the `WebClient` backend and the service resolution with it.
+
+`@GenerateTests` proves the call against a real downstream server: the generated functional test starts a WireMock container, resolves every logical service to it, and asserts both that a create reaches the service and that a create the service answers `503` is refused to the caller with `502 Bad Gateway`.
+
+== The JDK-native reactive contract
+
+The framework's reactive ports — both the input ports a service implements and the output ports an adapter fulfils — all return `java.util.concurrent.Flow.Publisher`, the Reactive Streams contract built into the JDK since Java 9. The application core therefore depends on *no* reactive library: Project Reactor lives only inside the generated infrastructure (the controller, the R2DBC adapter, the WebClient backend), which bridges Reactor to `Flow.Publisher` at its boundary with `ReactorFlow` (module `reactor-flow`). The `application-port-input-reactive` and `application-port-output-reactive` modules depend only on the domain and the neutral contracts, so they *cannot* import Reactor or Spring — the agnosticism is enforced structurally, not by convention.
+
+== How the layers fit together
+
+[cols="1,2,2"]
+|===
+| Layer | Blocking | Reactive
+
+| Controller
+| `MvcController*` → `ResponseEntity<?>`
+| `ReactiveController*` → `Mono<ResponseEntity<?>>` / `Flux`
+
+| Service
+| `Service*` → value, `@Transactional`
+| `ReactiveService*` → `Flow.Publisher`, writes in an in-chain transaction
+
+| Input port
+| `InputPort*` → value
+| `ReactiveInputPort*` → `Flow.Publisher`
+
+| Output port
+| `OutputPort*` → value
+| `ReactiveOutputPort*` → `Flow.Publisher`
+
+| Persistence adapter
+| JPA repository / jOOQ DSL
+| R2DBC `R2dbcEntityTemplate`
+|===
+
+Reactor stays inside the infrastructure layer. The controller bridges the service's `Flow.Publisher` to a `Flux` with `ReactorFlow.toFlux(...)`, maps it to a `ResponseEntity`, and lets WebFlux render the `Mono` / `Flux`; the reactive services use it to compose the not-found rule below. The ports and the domain stay on `java.util.concurrent.Flow` and never see it.
+
+== One Reactor chain across the `Flow` ports
+
+Everything a request carries on its Reactor subscription — the reactive transaction above all — has to reach the database client beneath the ports. Reactor's own `JdkFlowAdapter` does not allow that: a publisher converted to `Flow.Publisher` and back is subscribed through a plain `Flow.Subscriber`, which carries no context. `ReactorFlow` is the conversion the framework uses instead. A Reactor publisher it exposes as `Flow.Publisher` comes back from `ReactorFlow.toFlux(...)` / `toMono(...)` as the *same* publisher, so controller, service and adapter stay one subscription and the context flows through unchanged. A `Flow.Publisher` or `Flow.Subscriber` written against the JDK alone still works with it; only such a genuinely foreign end sees no context, because it never had one.
+
+Hand-written reactive code that implements a port or calls one should convert with `ReactorFlow` as well. Code that crosses with `JdkFlowAdapter` works, but anything below that crossing runs outside the caller's transaction.
+
+== Transactions
+
+`@Transactional` cannot demarcate a method that returns `Flow.Publisher`: Spring adapts the return value with `JdkFlowAdapter`, so the transaction is opened *around* the body and never reaches it. The reactive services therefore open their transactions inside their own chain, through `ReactiveServiceTransactional` and the `ReactiveWriteTransaction` seam the generated service is given. Every statement of a write — the existence check in front of a delete, the load in front of a patch, the scope check in front of a link, and the domain event an `@Events` entity publishes — runs on one connection and commits or rolls back as one.
+
+Reads run without a transaction. A reactive store loads nothing lazily, so a read transaction buys nothing, and it holds a pooled connection for the whole call.
+
+`configuration-spring-webflux-service` registers the `ReactiveWriteTransaction`, bound to the application's `ReactiveTransactionManager` — or, in a reactive application with no transactional store, passing writes through unchanged. Declare your own `ReactiveWriteTransaction` bean to change the transaction attributes. A hand-written reactive service that implements a framework write interface implements `getWriteTransaction()` and returns the injected seam:
+
+[source,java]
+----
+@Service
+public class OrderService implements ReactiveServiceSave<UUID, OrderEntity> {
+
+    private final OrderOutputPort outputPort;
+
+    private final ReactiveWriteTransaction writeTransaction;
+
+    public OrderService(final OrderOutputPort outputPort, final ReactiveWriteTransaction writeTransaction) {
+
+        this.outputPort = outputPort;
+        this.writeTransaction = writeTransaction;
+    }
+
+    @Override
+    public ReactiveOutputPortSave<OrderEntity> getReactiveOutputPortSave() {
+
+        return outputPort;
+    }
+
+    @Override
+    public ReactiveWriteTransaction getWriteTransaction() {
+
+        return writeTransaction;
+    }
+}
+----
+
+A reactive entity gets the same per-entity CRUD surface a blocking one gets — find-by-id, exists-by-id, find-all, save, update, PATCH and delete — plus the filtered `/count`, the grouped `/aggregate` (see xref:application:aggregation.adoc#_reactive_stack[Aggregation]) and the same correlation id on every log line. What it does not get are the surfaces built on machinery the reactive stack has no peer for: HATEOAS and caching. It does get every bulk operation, the predicate-driven ones included, with idempotency-key replay (see xref:#reactive-bulk[Bulk writes]). Full-text querying is there: a `@Searchable` entity filters by `searchVectorMatches` like the blocking stacks (see xref:r2dbc-persistence.adoc[R2DBC persistence]).
+
+== Addressing a row that is not there
+
+A read, an update or a delete that names an id the store does not hold answers `404` with a problem detail, exactly as on the blocking stack:
+
+[source,json]
+----
+{
+  "type": "about:blank",
+  "title": "not_found",
+  "status": 404,
+  "detail": "Manifest not found with id: 0d1e…"
+}
+----
+
+This is not free on a reactive stack, and each operation needed a different thing to get there:
+
+* **A read** completes empty when the row is absent. Left alone the controller renders that as a bare `404` with no body, so the service turns the empty completion into a `NotFoundException` signal and the exception advice renders the problem detail.
+* **An update** writes through `R2dbcEntityTemplate`, which will happily *insert* a row for an id the store does not hold. Without a check, updating an unknown id would silently create it and answer `200`. The service checks existence first, so an unknown id is a `404`.
+* **A delete** that matches no row is not an error to the database. Without a check the caller would get `204`, as if the delete had done something. The service checks existence first here too.
+
+A reactive write cannot throw — the caller has no stack to catch on — so the rule is expressed as an error signal on the publisher rather than an exception, and lands as the same response either way.
+
+== Reading a collection
+
+`GET /` answers in whichever of two shapes the client asks for, because they are the same query rendered for two different readers:
+
+[cols="1,3"]
+|===
+| `Accept: application/json` (the default)
+| The page envelope — `content`, the `pageRequest` that produced it, and `totalElementsOrNull` when the request asked for a total. This is what a paging UI needs, and it is byte-for-byte the shape the blocking stack returns.
+
+| `Accept: text/event-stream`
+| The rows as they arrive, one server-sent event each, with no envelope and no count query. This is what a streaming client needs, and it never materialises the result set on the heap.
+|===
+
+The envelope costs exactly what it costs on the blocking stack: the row query always, and the count query only when `?total=true` and the entity opted into counting. An entity that never opted into counting answers with no total rather than issuing a query it was never asked to generate.
+
+Both shapes honour the same pagination parameters — `?page=`, `?size=`, `?sort=`, `?total=`, `?cursor=`, `?after=`, `?before=` — because both stacks read them with one parser. Cursor mode works reactively too: the R2DBC backend translates the cursor into the lexicographic keyset predicate that seeks straight to the boundary row, so a deep page costs no more than a shallow one and a concurrent insert cannot shift the window under a paging client.
+
+[source,bash]
+----
+curl 'http://localhost:8080/manifests?cursor=true&sort=reference,asc&size=20'   # first page + cursors
+curl 'http://localhost:8080/manifests?after=<token>&sort=reference,asc&size=20' # the page after it
+----
+
+== Partial updates
+
+`PATCH /\{id}` accepts the same three wire formats the blocking stack accepts — RFC 7396 merge-patch, RFC 6902 JSON Patch, and the partial-DTO form — and merges them with the same per-entity applier. Nothing about parsing or applying a patch is transport-specific, so the reactive stack reuses that machinery rather than carrying a parallel copy of it; only the composition around it is reactive.
+
+The `If-Match` / `If-Unmodified-Since` precondition is honoured as on the blocking stack, and a precondition that rejects the loaded row answers `412`. `DELETE` honours the same two headers: the service loads the stored row (through the writable scope for an owned entity) and deletes only while the precondition holds, `404` for an unknown id. `If-Match` decides alone when both headers are present (RFC 9110 sections 13.1.4 and 13.2.2); a conditional `PUT` or `DELETE` against a store with no read side answers `501` with `precondition_not_supported`. See xref:etags.adoc#_reactive_stack_webflux_and_r2dbc[Conditional Requests]. A `PUT` naming `If-Unmodified-Since` is checked the same way: the service loads the stored row inside the write's transaction, tests its last-modification instant, and writes only if the date holds (RFC 9110 section 13.1.4); an owned entity loads it through the same writable scope the write uses. The load, the check, the merge and the persist compose on one publisher inside one read-write reactive transaction.
+
+NOTE: RFC 6902 `remove` cannot apply to a primitive field. A primitive has no absent state to remove to, so the operation is rejected rather than silently writing a default; make the field a wrapper type if it needs to be removable.
+
+== Compare-and-set writes
+
+An updatable R2DBC entity's service also offers `updateByIdIf(id, expected, model)`: it replaces the row only while the stored row still matches `expected`, in one `UPDATE … WHERE id = ? AND <condition>`, and completes empty when nothing matched. It is how server code spends a single-use token or claims a queued job without two concurrent callers both succeeding. See xref:application:compare-and-set.adoc[Compare-and-set writes].
+
+== Correlation id and the acting principal
+
+Every log record a reactive request emits carries `http.request.id`, resolved exactly as on the servlet stack — the caller's `X-Request-ID` when supplied, otherwise the trace-id of a W3C `traceparent` so an upstream trace is adopted rather than forked, otherwise a fresh UUID — and echoed back on the response.
+
+Getting there is not the same mechanism, though, and the difference is worth knowing. A servlet request runs on one thread, so a thread-local is enough. A reactive request is a chain of operators that Netty may run on different event-loop threads, and a thread-local set at the start is simply not there by the time a later operator logs. The id therefore lives in the Reactor context — the one thing that travels with the request — and a registered `ThreadLocalAccessor` restores it into the MDC around each operator, so an ordinary `log.info(...)` sees it without knowing the request is reactive.
+
+The authenticated principal travels the same way, for the same reason. Micrometer Tracing supplies `traceId` / `spanId` and the filter above supplies the request id; the acting user is the one correlation field the platform does not provide on either stack, so the framework binds it — into the MDC on a servlet request, into the Reactor context on a reactive one, with its own accessor mirroring it into the MDC around each hop. An anonymous request binds nothing at all rather than an empty value, so a public endpoint's log records simply carry no `user.name` key.
+
+[#reactive-soft-delete]
+== Soft delete and restore
+
+`@EntityConfig(softDelete = true)` works on a reactive entity persisted with `@PersistR2dbc`, and `@Persistence(restorable = true)` adds the restore and the trash, exactly as on the blocking stack.
+
+Spring Data R2DBC has no soft delete of its own (Hibernate's `@SoftDelete` maps an ORM entity, and the R2DBC adapter maps none), so the framework maps the flag itself:
+
+* The generated entity declares a `deleted` boolean column marked `@InsertOnlyProperty`. It is written `false` when the row is created and never by an entity write afterwards, so an update built from a stale read cannot bring a deleted row back. The runtime `R2dbcSoftDelete` is the only writer of the flag.
+* The migration creates the column (`deleted boolean not null`; a table that already holds rows gets it with `false`). The R2DBC backend contributes it, so it needs neither the Hibernate processor nor the JPA stack.
+* `DELETE /\{id}` is one `UPDATE ... SET deleted = true WHERE id = ? AND deleted = false`. Its row count is the existence check: an id that is unknown or already deleted answers `404`, and nothing can change the row between a check and the write.
+* Every read is confined to the visible rows by one standing criteria the query executor, the aggregate executor and the conditional writer are each constructed with, so the page, the cursor, the filtered `/count`, `/aggregate`, the link surfaces and `If-Match` writes cannot return or change a hidden row. A reference pointing at a soft-deleted target reads as absent. A write to a hidden row answers `404` and leaves it hidden.
+
+For a restorable entity two endpoints join the surface, with the same contract as the blocking stack:
+
+[cols="2,1,4"]
+|===
+| Endpoint | Success | Notes
+
+| `POST /\{id}/restore`
+| `204`
+| One `UPDATE ... SET deleted = false WHERE id = ? AND deleted = true`; `404` when no deleted row carries the id.
+
+| `GET /deleted`
+| `200`
+| Streams the trash in identifier order, mapped like a page. The roles for `GET` apply.
+|===
+
+The security rules are the entity's own: the `POST` is a write and the `GET` is a read, so `writeRoles` and `readRoles` apply with no extra declaration. The generated functional test mixes in `FTSoftDeleteRestoreTest`, the same suite the blocking stack runs, and the Vaadin frontend lists the trash and restores through the bounded reactive bridge.
+
+`softDelete` on a reactive entity without an R2DBC store is a compile-time error: there is no row to flag, so the declaration would read as honoured while a delete does whatever the store-free output does.
+
+[#reactive-owned-soft-delete]
+=== Soft delete on an owned reactive entity
+
+`softDelete` works on an `@OwnedBy` reactive entity too, and the owner scope applies to every operation the soft delete adds. Nothing ambient survives Reactor, so the owned ports already take the caller's `OwnershipScope` as an argument; the soft delete adds two scope-taking peers of the plain restore and trash ports:
+
+* `ReactiveOutputPortRestoreByIdOwned` / `ReactiveInputPortRestoreByIdOwned` - `restoreById(scope, id)`;
+* `ReactiveOutputPortFindAllDeletedOwned` / `ReactiveInputPortFindAllDeletedOwned` - `findAllDeleted(scope)`.
+
+The generated adapter puts the owner criteria in the one statement that hides, shows or lists the row: `UPDATE ... SET deleted = true WHERE id = ? AND <owner criteria> AND deleted = false` for the delete, the same with `deleted = true` for the restore, and a `SELECT` carrying the owner criteria for the trash. So a courier hides, restores and lists their own rows, and a row that belongs to somebody else answers `404` exactly like an id that does not exist - the restore never reveals that it is real, and the trash never lists it. The scope-less overloads act in the closed scope, which finds nothing, so a call site that forgets the scope is denied rather than widened. The restore and the trash run in the caller's writable scope: a row merely shared with the caller, or published to everybody, is not the caller's to bring back and is not in their trash. By-id lookups and existence checks exclude the deleted rows like every other read.
+
+`example-spring-reactive` shows it on `Jotting`; `JottingSoftDeleteOwnershipFT` proves with two couriers of the same role that neither can restore, list, read or delete the other's jotting, and `JottingMessagingRestoreOwnershipFT` proves the same for the broker restore.
+
+== Capabilities the reactive stack does not implement
+
+Three declarations are rejected on a reactive entity rather than accepted and quietly ignored, because none has a reactive implementation and each would otherwise read as honoured:
+
+`@Cached`:: Spring's cache abstraction stores whatever a method returns. A reactive service returns a publisher — an unsubscribed recipe for a value, not the value — so caching one stores the recipe and replays it: every "hit" re-runs the query it was meant to avoid, and a publisher that can only be subscribed once errors on the second hit instead. Neither failure shows up at compile time, and the only symptom is throughput that never improves. The service tier is therefore refused; the HTTP `Cache-Control` half is a response header, not a stored value, and is supported with `@Cached(service = CacheTier.OFF)` (see xref:cache.adoc#reactive[`@Cached` on the reactive stack]).
+
+`@Observed`:: The observation is opened and closed around the method's return. A reactive service returns its publisher *before* any work runs, so the recorded observation would time assembly rather than execution — a metric that looks healthy precisely because it measures nothing. A reactive request is still covered by the `http.server.requests` observation, and the reactive correlation-id and user-context filters keep its log records traceable.
+
+`@Secured(fieldAccess = true)`:: Per-field authorization is registered against the entity's generated DTO, and the reactive REST adapter serializes the entity itself — so the lookup never matches. The restriction would be accepted and never applied, and every restricted field would be disclosed in full to every caller while the endpoint still answered `200`. Entity-wide roles are unaffected (see below).
+
+All three are compile-time errors naming the alternative: remove the declaration, or move the entity to the blocking stack where the capability is implemented.
+
+`@TenantScoped` is not among them: the R2DBC adapter states the tenant column in every statement, reading the tenant from the Reactor context of the pipeline that subscribes it, and routes every checkout to the tenant's schema under the schema strategy (see xref:multi-tenancy.adoc#_reactive_tenancy[Multi-Tenancy -- Tenancy on the reactive stack]).
+
+Everything else applies on both stacks — events, history, state machines, file attachments, messaging, the GraphQL surface (whose resolver answers publishers here — see xref:graphql.adoc#graphql-reactive[GraphQL on the reactive stack]), and `@Secured`'s entity-wide `readRoles` / `writeRoles` / `deleteRoles` / `preAuthorize`. The reactive filter chain authenticates a request, and the framework resolves that request's principal for its own consumers too, so principal-stamped logging and authorization checks behave as they do on the blocking stack. Only the per-field opt-in is refused.
+
+
+[#reactive-actions]
+== Business actions (`@Action`) and schedules (`@Schedule`)
+
+A reactive entity serves `@Action` methods of every shape on the same routes, with the same HTTP contract, as the blocking stack, so a client written against one works against the other. Each action gets a use case that answers a publisher and a controller endpoint (`\{Entity}ActionController`):
+
+[cols="2,2,3"]
+|===
+| Shape | Route | Answer
+
+| Self-mutation (returns the entity)
+| `POST /\{id}/<segment>`
+| `200` with the stored row. The use case loads the row, runs the method on its source view and writes the result back in one reactive transaction; an unknown id is `404`.
+
+| Void or query (returns another type)
+| `POST` or `GET /\{id}/<segment>`
+| `204` with `Cache-Control: no-store`, or `200` with the value. Nothing is written.
+
+| Static factory
+| `POST /<segment>`
+| `201` with a `Location` naming the new row.
+
+| Static query
+| `GET /<segment>`
+| `200` with the value; the use case reaches no store.
+
+| Bulk (`@Action(bulk = true)`)
+| `POST /<segment>?<filter>`
+| `200` with a `BulkResult` carrying the number of rows written. The typed filter selects the rows; they are written one after another in one transaction. A filter that matches more than 10,000 rows writes nothing and answers `422`: a silent partial run is worse than a refused one.
+|===
+
+An action that touches the state a `@StateMachine` owns is refused with `409` and writes nothing, exactly as on the blocking stack. `roles` on the action become a `@PreAuthorize`, answered `401` or `403`, and each endpoint documents its `200`/`201`/`204`, `400`, `401`/`403`, `404`, `409`, `422` and `500` responses in OpenAPI. A method a `@Transition` backs keeps its guarded use case and is served by the transitions controller.
+
+On an `@OwnedBy` entity an instance action loads and writes inside the caller's ownership scope, so a row the caller may not touch is `404` and the method never runs for it.
+
+Three combinations are compile-time errors, each naming the alternative, because nothing on the reactive stack would honour them:
+
+* an `async` action, whose `202` job protocol is the blocking stack's operation responder (defer the work with a `ReactiveJobHandler`);
+* a static factory or a bulk action on an `@OwnedBy` entity, whose created or matched rows would be written outside the caller's ownership scope;
+* a bulk action on an entity that is not `@Queryable(filterable = true)`, since the filter is what selects its rows.
+
+An `@Action(idempotent = true)` is accepted: an action that saves its result (an instance action, a static factory or a bulk action) is stamped with the reactive `@Idempotent` marker and documents the `Idempotency-Key` header and the `422` for a key reused with another body, exactly as the blocking action controller does. It replays under the contract of xref:#_idempotency_key_replay[Idempotency-Key replay]: per caller, method, path and key, with a body hash. A void or query action writes nothing and is not stamped, as on the blocking stack. The action does not need `@ApiMeta(idempotent = true)` on the entity. Example: `Locker.relabel` of `example-spring-reactive`, `LockerActionIdempotencyFT`.
+
+A mutating action - a self-mutation, a `void` action or a static factory - is also carried over reactive messaging; see <<reactive-messaging-actions>>.
+
+`@Schedule` works on a reactive entity too. The generated `\{Entity}ScheduleRegistrar` hands the scheduling port the use case's publisher, so a run ends when the publisher terminates and no thread waits for it; see xref:application:scheduling.adoc#reactive-schedules[Scheduling on the reactive stack]. `starter-spring-reactive` brings the scheduling configuration, so the application declares no `@EnableScheduling`.
+
+[#reactive-bulk]
+== Bulk writes (`@Bulk`)
+
+A reactive entity serves the body-driven bulk operations on the same routes and with the same wire contract as the blocking stack, so a client written against one - the generated offline repository included - works against the other unchanged.
+
+[source,java]
+----
+@GenerateStack
+@PersistR2dbc
+@ExposeReactiveRest
+@Bulk(operations = {
+    BulkOperation.SAVE_ALL, BulkOperation.UPDATE_ALL, BulkOperation.PATCH_ALL, BulkOperation.DELETE_ALL_BY_ID
+})
+public record Voucher(@Nullable UUID id, @NotBlank String code, BigDecimal balance) {}
+----
+
+[cols="2,2,3"]
+|===
+| Operation | Route | Behaviour per item
+
+| `SAVE_ALL`
+| `POST /api/vouchers/bulk`
+| Creates the row through the service's own `save`; reported `CREATED`.
+
+| `UPDATE_ALL`
+| `PUT /api/vouchers/bulk`
+| Replaces the row the item's `id` names through `updateById`; reported `UPDATED`. An item with no `id`, or one naming an absent row (`404`), is refused alone.
+
+| `PATCH_ALL`
+| `PATCH /api/vouchers/bulk`
+| Item `n` of a `{"items": [{"id": ..., "patch": ...}]}` envelope patches the row its `id` names through `applyPatchById`, in the dialect of the `Content-Type` (`application/merge-patch+json` or `application/json-patch+json`); reported `UPDATED`. An `id` that is not of the entity's identifier type refuses the whole request with `400`.
+
+| `DELETE_ALL_BY_ID`
+| `DELETE /api/vouchers/bulk`
+| The items are identifiers; a row that is there is deleted through `deleteById` and reported `DELETED`, an identifier whose row is not there is reported `SKIPPED`. A delete request carries no strategy override and no strict handling, as on the blocking stack.
+|===
+
+A `SAVE_ALL` body is `{"items": [...], "clientIds": [...]}`. The answer is a `BulkResult`: one outcome per item, in request order, carrying the `clientId` the client sent, a `status` (`CREATED`, `UPDATED`, `DELETED`, `FAILED` or `SKIPPED`), the written row as the same response type the single write answers with, or the `error` that refused it. The status is `200` when every item was written and `207` when some were refused. The `Prefer` directives (`return=`, `handling=strict`) and the `?dryRun` / `?limit` query parameters mean what they mean in xref:bulk-operations.adoc[Bulk & Filtered-Write Operations]; the item cap is `ultima-nexus.bulk.safety.max-items-per-request`, 100 by default, and a request over it is refused whole with `400`.
+
+An operation needs the single-row write it runs over to be exposed (`UPDATE_ALL` needs update, `PATCH_ALL` needs patch, `DELETE_ALL_BY_ID` needs delete, and the predicate-driven ones also find-all); listing it without that write is a compile-time error.
+
+Each item takes the path the single write takes, so the write guards of `@Secured`, the preparation of the write, and the `@Events` and `@History` of the write apply to every item. Before anything is written a create or replace body is validated item by item with the groups a single write uses - the default group plus the create group for `SAVE_ALL`, the default group for `UPDATE_ALL`, and the entity's own validation groups (`@GenerateDto(validationGroups = ...)`) when it declares them - so one invalid item answers `400` naming its field by position (`items[2].code`) and nothing is written. On an `@OwnedBy` entity every item is claimed for the caller before the first is written: an omitted owner is the caller, and a foreign owner refuses the whole request with `403`; for a replace, a patch or a delete, a row the caller may not write answers `404` for the whole request and nothing is written (a patch is applied to its row as a dry run first, so a patch that does not apply refuses the whole request too).
+
+The transaction boundary follows the effective `BulkStrategy`:
+
+[cols="1,3"]
+|===
+| Strategy | Behaviour on the reactive stack
+
+| `ALL_OR_NOTHING`
+| One transaction for the series. The first refused item rolls everything back; it is reported `FAILED` and every other item `SKIPPED`.
+
+| `PARTIAL` (default)
+| One transaction per item. A refused item changes nothing and the rest commit.
+
+| `BEST_EFFORT`
+| One outer transaction with a savepoint per item. A refused item is rolled back to its savepoint and reported `FAILED`; the others commit together with the outer transaction. Compared with `PARTIAL` the survivors are one atomic unit and the connection is held once.
+|===
+
+`BEST_EFFORT` opens each savepoint with `PROPAGATION_NESTED`, which needs a reactive transaction manager that can: Spring's `R2dbcTransactionManager` does (nested transactions through R2DBC savepoints since Spring Framework 6.0.10; https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/r2dbc/connection/R2dbcTransactionManager.html, read 2026-10-23), and it is the manager the R2DBC starter configures. A manager that cannot open a savepoint makes Spring refuse the nested transaction (`NestedTransactionNotSupportedException`); the request then fails with an error that names the requirement (a savepoint-capable manager such as `R2dbcTransactionManager`, or another strategy), so no item is silently run without its isolation. A test with a manager that does not allow nested transactions proves it. An application with no transaction manager at all (a store-free stack) has no transaction to isolate, which holds for every strategy alike.
+
+Items run one after another, so an outcome's position never depends on timing. An exception that is neither a domain refusal nor a data-access failure is a defect and fails the whole request.
+
+=== Idempotency-Key replay
+
+A bulk request, and a single write of an entity declaring `@ApiMeta(idempotent = true)` (`POST`, `PUT`, `PATCH`, `DELETE` on one row, stamped with the reactive `@Idempotent` marker), carrying an `Idempotency-Key` header is replay-safe on the reactive stack too, and so is an `@Action(idempotent = true)` endpoint that saves its result (see xref:#reactive-actions[Business actions]). The first request runs and its response (status, body, content type) is remembered; a repeat with the same key and the same body answers that stored response without running again, with `Cache-Control: no-store`. A response with a status of `400` or above is not remembered, so a refused request can be retried with the same key.
+
+What the stored response is keyed by is the caller, the method, the path and the key, so two callers who happen to use the same key never see each other's response. The hash of the request body is stored with it: the same key with a *different* body answers `422 Unprocessable Content` and runs nothing. A duplicate that arrives while the first is still running has nothing to replay yet, so it is refused with `409 Conflict` (an RFC 9457 problem body and a `Retry-After` header) and runs nothing, exactly as on the blocking stack, which keys and checks its bulk replay the same way (see xref:bulk-operations.adoc[Bulk operations]); the client retries with the same key and is answered from the store once the first request has finished. The claim is made on the `ReactiveIdempotencyStore` (atomically, so it holds across instances whenever the store is shared), lapses after `ultima-nexus.idempotency.in-flight-timeout`, and is given back when the request fails or is cancelled, so a request that died cannot block its key.
+
+[cols="2,1,3"]
+|===
+| Property | Default | Meaning
+
+| `ultima-nexus.idempotency.enabled`
+| `true`
+| Switches the replay off (no store and no filter are registered) when `false`.
+
+| `ultima-nexus.idempotency.ttl`
+| `PT10M`
+| How long the in-memory store remembers a response.
+
+| `ultima-nexus.idempotency.max-size`
+| `10000`
+| The most responses the in-memory store remembers at once; the oldest makes room.
+|===
+
+The default store is bounded and per application instance, so a retry that reaches another instance is not replayed. For a multi-instance deployment define a bean of `ReactiveIdempotencyStore` (`lookup(key)` and `store(key, response)`, both returning a `Mono`) backed by a shared store such as Redis or a database; it replaces the default and the filter uses it unchanged. The interface is separate from the blocking `IdempotencyStore`, so a reactive application never needs the servlet stack.
+
+[#reactive-filtered-writes]
+=== OpenAPI and the typed client
+
+The bulk handlers of a reactive controller carry the same OpenAPI as the blocking ones: `@ApiResponses` with `200` and `207` answering the `BulkResult` schema, the problem-detail failures (`400`, `401`, `403`, `404`, `415`, `422` where the operation can answer it, `500`), the `Prefer` header, the `@Operation` and security requirement of the entity and, for an `@ApiMeta(idempotent = true)` entity, the `Idempotency-Key` parameter. The predicate-driven writes document `422` for the unfiltered-write policy and the affected-row cap, and a bulk operation of an idempotent entity documents `422` for a key reused with another body, on both stacks. This follows the current guidance for partial-success bulk endpoints: answer a request-level refusal with its own status and an RFC 9457 problem detail, and `207` with a per-item body for a mixed batch (https://oneuptime.com/blog/post/2026-02-02-rest-bulk-api-partial-success/view and the RFC 9457 summary at https://ecorpit.com/rfc-9457-problem-details-api-error-handling-2026/, read 2026-10-23). `starter-spring-api-openapi-reactive` brings the springdoc WebFlux starter that reads the annotations (see xref:openapi.adoc#reactive[OpenAPI on the reactive stack]); a test on the generated `/v3/api-docs` of the example asserts them.
+
+The generated Kotlin client is shared by both stacks: its `saveAll(items, clientIds)` posts the same `{"items": [...], "clientIds": [...]}` envelope to the same route, so a reactive entity gets it exactly as a blocking one does (an integration test on the generator asserts it for a reactive entity).
+
+=== Predicate-driven writes
+
+`UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED` and `DELETE_ALL` are served on the same routes, with the same typed filter, `Prefer` and query directives and the same `BulkResult` answer (an `affectedRows` count, no per-item outcomes) as on the blocking stack:
+
+[cols="2,2,3"]
+|===
+| Operation | Route | Behaviour
+
+| `UPDATE_FILTERED`
+| `PUT /api/crates?<filter>`
+| One template body replaces every matched row, keeping each row's identity (id, version, state). `Prefer: missing=default` keeps a row's value wherever the template leaves an attribute out.
+
+| `PATCH_FILTERED`
+| `PATCH /api/crates?<filter>`
+| One patch document (`application/merge-patch+json`, `application/json-patch+json` or the partial DTO) is applied to every matched row.
+
+| `DELETE_FILTERED`, `DELETE_ALL`
+| `DELETE /api/crates?<filter>`
+| Every matched row is deleted. A request that names no filter is refused with `422` unless the unfiltered-write policy (the `DELETE_ALL` entry when the entity lists `DELETE_ALL`, otherwise `DELETE_FILTERED`) is relaxed or the request carries `?confirmEmpty=true`.
+|===
+
+The filter, the limits and the answer mean what they mean on the blocking stack: `ultima-nexus.bulk.safety.max-affected-rows` (or `@Bulk(maxAffectedRows)`, or a lower `Prefer: max-affected=N`) caps the rows one request may write, and a request that matches more is refused whole with `422` before anything is written; `?limit=N&order=<column>` writes only the first `N` rows in that order; `?dryRun=true` (or `Prefer: tx=rollback`) runs the writes in a transaction that is rolled back and reports the count they would have written. An operation needs what it runs over to be exposed (`UPDATE_FILTERED` needs update and find-all, `PATCH_FILTERED` patch and find-all, `DELETE_FILTERED` and `DELETE_ALL` delete and find-all) and the entity must declare `@Queryable(filterable = true)`; listing one without that is a compile-time error naming what is missing.
+
+.Decision: predicate-driven writes run row by row on R2DBC
+A Spring Data R2DBC `update(Entity.class).matching(query).apply(update)` or `delete(Entity.class).matching(query).all()` is one statement that answers the affected-row count (https://docs.spring.io/spring-data/relational/reference/r2dbc/entity-persistence.html, read 2026-10-23). It is the fastest way to write many rows, and it is not what the reactive stack uses, because that statement bypasses everything the single-row write does: the optimistic-lock version, the write guards of `@Secured`, the `@Events` and `@History` of the write, and the narrowing to the rows an `@OwnedBy` caller may write, where a replacement must also be claimed for the caller before it is stored. R2DBC has no cascade and no entity-callback-aware bulk statement to fall back on. The blocking stack takes the same load-then-write path whenever any of that applies (cascading relationships, a bounded request, ownership); on the reactive stack it is the path for every entity. So the matching rows are read through the entity's own filtered find, capped, and each is written through `updateById`, `applyPatchById` or `deleteById`, all inside one transaction opened with `TransactionalOperator`, which makes the whole request atomic as the single statement is on the blocking stack. The price is one statement per matched row, bounded by the affected-row cap. A `PUT`, `PATCH` or `DELETE` that must rewrite a very large share of a table belongs in a migration or a job, not in an HTTP request.
+
+On an `@OwnedBy` entity the find and every write are narrowed to the rows the caller may write: a filter that matches only another caller's rows writes nothing and answers `affectedRows: 0`.
+
+`starter-spring-reactive` brings `spring-webflux-bulk` and `configuration-spring-webflux-bulk`. A hand-written reactive controller implements `ReactiveControllerSaveAll` (or `ReactiveControllerSaveAllOwned`), `ReactiveControllerUpdateAll`, `ReactiveControllerPatchAll`, `ReactiveControllerDeleteAllById`, `ReactiveControllerUpdateFiltered`, `ReactiveControllerPatchFiltered` or `ReactiveControllerDeleteFiltered`, and its service the matching `ReactiveServiceSaveAll`, `ReactiveServiceUpdateAll`, `ReactiveServicePatchAll`, `ReactiveServiceDeleteAllById`, `ReactiveServiceUpdateFiltered`, `ReactiveServicePatchFiltered` or `ReactiveServiceDeleteFiltered` (each with an `...Owned` variant for an owned entity).
+
+== Running a reactive application
+
+A reactive application depends on the reactive starter, which bundles the reactive ports, the WebFlux service and controller base interfaces, the R2DBC persistence runtime, and Spring Boot's WebFlux and Data R2DBC starters:
+
+[source,kotlin]
+----
+// build.gradle.kts
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-reactive:${'$'}{version}")
+    runtimeOnly(libs.r2dbc.postgresql)
+}
+----
+
+When the application is built with the Gradle application bundle, declare the reactive application type instead of wiring the starter by hand — the bundle then selects the reactive starter and the ORM-free reactive processor automatically:
+
+[source,properties]
+----
+# gradle.properties
+ultimaNexusJvm.applicationType=spring-rest-api-reactive
+----
+
+Spring Boot's `spring-boot-starter-data-r2dbc` auto-configures the `R2dbcEntityTemplate` and the reactive transaction manager from the application's `ConnectionFactory`, so no framework configuration class is needed. Because an R2DBC entity is a plain POJO (no ORM to create the table at runtime), apply the generated migrations with Flyway or Liquibase over a JDBC URL set through `spring.flyway.url` (or `spring.liquibase.url`) — see xref:migrations.adoc[Migrations]. A migration is forward-only, so re-running it through `spring.sql.init` on every start fails once the tables exist; a migration runner records what it applied instead.
+
+== The main class needs no file
+
+An application whose main class is a plain `@SpringBootApplication` does not write it. Name the class to the compiler and the application processor generates it, in that class's package (Spring Boot recommends the root package above the application's other classes, so component, entity and repository scanning all start there):
+
+[source,kotlin]
+----
+// build.gradle.kts
+tasks.named<JavaCompile>("compileJava") {
+    options.compilerArgs.add("-Aultimanexus.application.class=com.example.shop.ShopApplication")
+}
+----
+
+The option belongs on the main compilation only (`compileJava`): other compilations run no processor that reads it, and a build compiled with `-Werror` rejects an option no processor recognises.
+
+A Kotlin application passes the same option to KSP; the Kotlin application processor generates the same Java main class:
+
+[source,kotlin]
+----
+ksp { arg("ultimanexus.application.class", "com.example.shop.ShopApplication") }
+----
+
+The generated class names no exception handler. The problem-detail handler is registered by the stack's own auto-configuration -- `ReactiveControllerExceptionHandler` on WebFlux, `ControllerExceptionHandler` on Spring MVC -- so the same generated class is correct on a reactive and on a servlet application. The build fails with a clear message when the option is not a valid class name in a named package, or when a class of that name already exists (delete the hand-written one, or drop the option). A class that needs more than the plain annotation stays hand-written, or comes from an `@GenerateApplication` host.
+
+Generated tests that need the application class (the performance suite) use the class named by the option. `example-spring-reactive`, `example-spring-query` and `example-spring-kotlin` have no hand-written main class.
+
+== Mixing reactive and blocking is rejected
+
+A reactive input adapter runs on a non-blocking event loop and must be backed by reactive output adapters. The processor enforces this: pairing a reactive input (`@ExposeReactiveRest` or `@ExposeReactiveMessaging`) with a blocking output (`@PersistJpa`, `@PersistJooq`, `@CallHttp`, `@ExposeMessaging`) is a compile-time error, because a blocking call on the event loop would stall it. The reverse — a reactive output under a blocking input — compiles with a warning, since the blocking thread merely waits on the reactive result and gains nothing.
+
+[#reactive-messaging]
+== Reactive message-driven I/O (`@ExposeReactiveMessaging`)
+
+`@ExposeReactiveMessaging` is the reactive, non-blocking peer of `@ExposeMessaging`, and like it carries a `direction` — `INBOUND` (the default) generates reactive Spring Cloud Stream consumers that drive writes from a broker; `OUTBOUND` generates a database-free reactive producer that publishes each write as a domain event; `BOTH` does both.
+
+=== Inbound — message-driven writes
+
+The inbound direction makes the framework generate reactive consumers instead of a controller, so a broker message drives the write end to end without ever blocking the event loop. It composes onto `@GenerateStack` exactly like the REST peer, and pairs with a reactive output (`@PersistR2dbc`):
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveMessaging
+@PersistR2dbc
+public record Telemetry(@Nullable UUID id, String metric) {}
+----
+
+This generates a `TelemetryReactiveMessageConsumers` `@Configuration` registering a reactive command dispatcher plus one function bean per enabled write operation:
+
+[source,java]
+----
+@Bean
+public Function<Flux<Message<EventMessage>>, Mono<Void>> telemetrySave(
+        ReactiveMessageCommandDispatcher<UUID, Telemetry> dispatcher) {
+    return dispatcher.saveFunction();
+}
+----
+
+A reactive consumer is idiomatically a `Function<Flux<Message<…>>, Mono<Void>>` ending in a completion `Mono`, not a `Consumer<Flux<…>>`: the framework gives Spring Cloud Stream a reference to subscribe to, and a refused or failing message is logged at error level and skipped inside the function, so the binding keeps its subscriber and the next message is still consumed. The binder's retry and dead-letter handling applies to imperative message handlers only, and an error escaping a reactive function would cancel the binding until restart. The dispatcher unwraps each message, rebuilds the model through the application serializer, restores the message's tenant for the reactive command's duration, and drives the entity's reactive `save` / `updateById` / `deleteById` use case over the reactive output ports — the same use case a reactive controller would call.
+
+[#reactive-messaging-patch-bulk]
+=== Inbound - merge patch and bulk
+
+The reactive peers of the blocking `patchConsumer` and the body-driven bulk consumers are generated into the same `\{Entity}ReactiveMessageConsumers` configuration, each only when the entity carries the operation:
+
+[cols="2,3,3"]
+|===
+| Function bean | Condition | Drives
+
+| `telemetryPatch`
+| the entity exposes `PATCH_BY_ID` over R2DBC and its messaging input carries it
+| `ReactiveInputPortApplyPatchById`, merging the partial body with the entity's generated `PatchApplier`
+
+| `telemetrySaveAll`, `telemetryUpdateAll`, `telemetryDeleteAll`
+| `@Bulk` enables `SAVE_ALL`, `UPDATE_ALL`, `DELETE_ALL_BY_ID`, the entity exposes the single-row operation each builds on, and `bulkDelivery` is not `NONE`
+| `ReactiveInputPortSaveAll`, `ReactiveInputPortUpdateAll`, `ReactiveInputPortDeleteAllById`
+|===
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveMessaging
+@PersistR2dbc
+@Bulk(operations = {BulkOperation.SAVE_ALL, BulkOperation.UPDATE_ALL, BulkOperation.DELETE_ALL_BY_ID})
+public record Telemetry(@Nullable UUID id, String metric) {}
+----
+
+A patch message carries the partially populated model in its payload and the id of the row in `EventMessage.entityId()`; the dispatcher wraps the rebuilt body in a merge patch and applies it unconditionally, because only a request/response transport can evaluate an `If-Match` precondition. A bulk message carries a JSON array: the item models for `saveAll` and `updateAll`, the id values for `deleteAll`.
+
+The bulk functions apply the same `BulkLimits` the reactive REST controller resolves from the `@Bulk` block - so the two transports share one cap on the batch size - and the delivery semantic `@ExposeReactiveMessaging(bulkDelivery = ...)` declares. With `ATOMIC` (the default) the batch runs all-or-nothing and a batch with a failed item errors the dispatcher's `Mono` with a `BulkMessageException`, so nothing is partly written and the failure is never lost; with `BEST_EFFORT` the items that succeed commit and each failed one is logged at `WARN`. Every item of a `saveAll` or `updateAll` batch, and the rebuilt model of a patch, passes the entity's write checks as the configured principal first: a restricted field it may not write, or a violated constraint, refuses the whole message before anything is written.
+
+The save, update, delete, patch and bulk dispatchers act exactly as the action dispatcher does, through one shared acting context (`ReactiveInboundActing`). The message's tenant is restored for the command's reactive duration and released on every terminal signal, and the command runs as the configured `ultima-nexus.messaging.consumer.principal`, written to the Reactor context of the command's own subscription. On an `@OwnedBy` entity the dispatcher is also handed the ownership scope of that principal, which it passes to the scope-taking ports as an argument, so a message patches, files, replaces or deletes only the principal's own rows and an id belonging to somebody else answers as an id that does not exist. Because the principal is in the Reactor context, an audit stamp (`createdBy`, `modifiedBy`) and the author of each `@History` revision record that principal for a message-driven write too, exactly as they record the signed-in caller of a REST write.
+
+Errors follow the CRUD functions: a refused or failing message is logged at error level and skipped, and the next message is consumed, because Spring Cloud Stream applies its retry and dead-letter handling to imperative message handlers only. A deployment that needs a dead-letter destination applies it to the `Mono` returned by `ReactivePatchCommandDispatcher.onPatch` or `ReactiveBulkCommandDispatcher.onSaveAll`, `onUpdateAll` and `onDeleteAll`.
+
+A soft-deleting, restorable entity also gets a restore function (`dossierRestore`), driving `ReactiveInputPortRestoreById` (see xref:#reactive-soft-delete[Soft delete and restore]): the message carries the id of the soft-deleted row in `EventMessage.entityId()` and no payload, and a restore that matches no deleted row is refused and logged like any other refused message. The `deleteFunction` of such an entity hides the row, so a delete message followed by a restore message round-trips it. On an `@OwnedBy` entity the dispatcher drives `ReactiveInputPortRestoreByIdOwned` in the scope of the configured principal (see xref:#reactive-owned-soft-delete[Soft delete on an owned reactive entity]), so a message restores only that principal's own rows.
+
+[#reactive-messaging-actions]
+=== Inbound - business actions
+
+An entity that declares `@Action` methods and exposes `@ExposeReactiveMessaging` gets one more function bean per mutating action, next to the CRUD ones. It is the peer of the blocking `Consumer<Message<EventMessage>>` action consumer, and the HTTP endpoint is not needed:
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveMessaging
+@PersistR2dbc
+public record Telemetry(@Nullable UUID id, String metric) {
+
+    @Action
+    public Telemetry rename(final String newMetric) {
+        return new Telemetry(id, newMetric);
+    }
+}
+----
+
+generates, in `TelemetryReactiveMessageConsumers`:
+
+[source,java]
+----
+@Bean
+public Function<Flux<Message<EventMessage>>, Mono<Void>> telemetryRename(
+        InboundEventMessageMapper mapper, TelemetryRenameUseCase useCase,
+        ObjectProvider<InboundTenantBinder> tenantBinder,
+        ObjectProvider<ReactiveInboundPrincipalBinder> principalBinder,
+        ObjectProvider<MessagingPrincipal> principal) {
+    return new ReactiveActionCommandDispatcher<>(mapper, TelemetryRenameCommand.class, useCase::invoke, ...)
+        .function("rename");
+}
+----
+
+The message payload is the action's command record (`{"id": "...", "newMetric": "..."}` for an instance action, only the parameters for a static factory). The dispatcher rebuilds it, subscribes to the reactive use case the REST controller would call, and discards the result: a messaging command is fire-and-forget, so the read shapes (a query, a static query) and the filter-driven bulk action are not bound. Bind the function by name in `ultima-nexus.messaging.functions`, for example `telemetryRename`.
+
+The action acts as the configured `ultima-nexus.messaging.consumer.principal`. Nothing ambient survives Reactor, so the principal is written to the Reactor context of the action's own subscription; on an `@OwnedBy` entity the use case reads the ownership scope from there, which makes a row the principal does not own answer as one that does not exist - the method never runs for it. Each message's tenant is restored for the action's reactive duration and released on every terminal signal.
+
+Errors follow the CRUD functions. A message whose payload cannot be rebuilt, whose row does not exist or is not owned, or whose use case fails is logged at error level and skipped, and the next message is consumed. Spring Cloud Stream applies its retry, error channel and dead-letter handling to imperative message handlers only and leaves error handling in a reactive function to Reactor's own operators, so a deployment that needs a dead-letter destination wraps the dispatcher's `onCommand` publisher with them.
+
+The binder (Kafka, RabbitMQ, or the test binder) is a runtime choice named nowhere in the generated code: the application sets `ultima-nexus.messaging.functions` (which translates into `spring.cloud.function.definition`) to the bound function names and the destination bindings, exactly as for the blocking peer. The reactive starter bundles the reactive message-driven runtime and the inbound mapper, so adding a binder is all an application supplies.
+
+=== Outbound — database-free reactive producer
+
+The outbound direction makes the generated reactive output adapter publish each write as a domain event instead of persisting it, so the reactive core runs with no store. It pairs with a reactive input (`@ExposeReactiveRest`) that drives the write:
+
+[source,java]
+----
+@GenerateStack
+@ExposeReactiveRest
+@ExposeReactiveMessaging(direction = "OUTBOUND")
+public record Pulse(@Nullable UUID id, String signal) {}
+----
+
+A reactive `POST` flows through the reactive service into the generated reactive output adapter, which assigns a `UUID` when the id is absent and publishes a `PulseCreatedEvent` through the `ReactiveEventPublisherPort` — the reactive peer of the `EventPublisherPort` publication seam, returning a `Flow.Publisher<Void>` that completes when the event has been handed to the backend. The default in-process backend forwards to Spring's `ApplicationEventPublisher`, so a `@TransactionalEventListener` or `@EventListener` receives the event; a reactive broker backend takes over by declaring its own `ReactiveEventPublisherPort`. Because the entity never persists, identity is assigned in the adapter, so a store-free reactive producer is restricted to a `UUID` id — the same constraint the blocking messaging output places.
+
+== File attachments
+
+`@StoreFile` on a reactive entity generates a non-blocking WebFlux file sub-resource controller instead of the servlet one, chosen automatically from the adapter plan. The upload streams a `FilePart` to the store chunk by chunk, the download streams a `Flux<DataBuffer>` back, and the metadata row is persisted through R2DBC — so the reactive file stack blocks no thread and pulls in no servlet or ORM dependency. See xref:file-storage.adoc#_reactive_stack[File Attachments — Reactive stack].
+
+== See also
+
+* xref:r2dbc-persistence.adoc[Reactive R2DBC Persistence (`@PersistR2dbc`)]
+* xref:file-storage.adoc[File Attachments (`@StoreFile`)]
+* xref:transports.adoc[Transports & Persistence as Peer Adapters]
+* xref:http-client.adoc[Outbound HTTP Client (`@CallHttp`)]

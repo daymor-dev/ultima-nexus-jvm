@@ -1,0 +1,1593 @@
+= Modules Overview
+:description: Complete catalog of all Ultima Nexus JVM framework modules.
+
+Ultima Nexus JVM consists of 491 modules, grouped here by hexagonal architecture layer. The artifact id of each module is its name; all share the group `dev.daymor.ultimanexus.jvm`. The example applications under `example-project/` are not published. The bill of materials `ultima-nexus-jvm-bom` is published alongside them and manages the version of every module; see xref:bom.adoc[Bill of Materials].
+
+[cols="2,1"]
+|===
+|Group |Modules
+
+|Domain
+|1
+
+|Annotations
+|1
+
+|Annotation Processors
+|18
+
+|Application
+|60
+
+|Adapter
+|21
+
+|Infrastructure
+|160
+
+|Configuration (Spring auto-configuration)
+|97
+
+|Starters
+|55
+
+|Test Support
+|72
+
+|Kotlin Multiplatform
+|6
+
+|===
+
+== Domain
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `domain-identifiable`
+| Defines the Identifiable contract for uniquely identified entities.
+
+|===
+
+== Annotations
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `annotation-jvm`
+| Cross-JVM annotations for compile-time code generation.
+
+|===
+
+== Annotation Processors
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `processor-java-common`
+| Shared utilities for annotation processors.
+
+| `processor-java-dto`
+| Generates domain-model impls, DTO records, and MapStruct mappers from user-annotated types.
+
+| `processor-java-graphql`
+| Application-framework-neutral GraphQL emission: the SDL schema renderer and writer, the published surface, the type and relationship naming a generated resolver builds on, and the roles each field of a secured entity requires.
+
+| `processor-java-grpc`
+| Application-framework-neutral gRPC emission: the .proto contract renderer and the service implementation driving the entity's input ports, bound into a host framework's component model through the transport-binding SPI.
+
+| `processor-java-hibernate`
+| Hibernate-proxy-aware compile-time code generation.
+
+| `processor-java-jdbc`
+| Plain-POJO entity emission for the blocking Spring Data JDBC persistence backend, carrying Spring Data relational @Table / @Id / @Column mapping annotations so JdbcAggregateTemplate maps the table without an ORM, keeping JDBC entity generation fully separate from the JPA processor.
+
+| `processor-java-jooq`
+| Plain-POJO entity emission for the jOOQ persistence backend (vendor-neutral; no JPA mapping annotations), keeping jOOQ entity generation fully separate from the JPA processor.
+
+| `processor-java-jpa`
+| Plain JPA 3.2 emission (vendor-neutral).
+
+| `processor-java-r2dbc`
+| Plain-POJO entity emission for the reactive R2DBC persistence backend, carrying Spring Data R2DBC @Table / @Id / @Column mapping annotations so R2dbcEntityTemplate maps the table without an ORM, keeping reactive entity generation fully separate from the JPA processor.
+
+| `processor-java-spring-application`
+| Tier 3 annotation processor generating a complete application.
+
+| `processor-java-spring-hibernate`
+| Hibernate-aware CRUD and application code generation.
+
+| `processor-java-spring-stack`
+| Tier 2 annotation processor generating a complete hexagonal stack.
+
+| `processor-java-spring-test`
+| @GenerateTests annotation processor emitting unit, integration, functional and performance test classes that implement the framework's test-base interfaces.
+
+| `processor-java-spring`
+| Spring hexagonal layer code generators.
+
+| `processor-kotlin-stack`
+| Kotlin symbol processor emitting the CRUD stack.
+
+| `processor-source-javac`
+| Java annotation-processing backend of the source model.
+
+| `processor-source-ksp`
+| Kotlin symbol-processing backend of the source model.
+
+| `processor-source-model`
+| Language-neutral view of annotated source types.
+
+|===
+
+== Application
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `application-exception`
+| Base exception types and error definitions for business logic.
+
+| `application-tostring`
+| Safe toString rendering utility honouring @Masked, collection summarisation, and cycle protection.
+
+| `application-contract-account`
+| Local account contracts: the Account record and the AccountDirectory hook an application implements over its own account entity, the output ports of the sign-in state, sign-in sessions and refresh-token families, the AccountPolicy and PasswordBlocklist hooks, the AccountEvents listener, and the messages and refusals of the sign-in and refresh flows, all on Flow.Publisher so a blocking and a reactive stack share them.
+
+| `application-contract-action`
+| Transport-neutral contracts for business-action use cases.
+
+| `application-contract-ai`
+| Outbound AI contracts: the AiCompletionPort / AiStructuredPort / EmbeddingPort / VectorStorePort seams and the vendor-neutral AiPrompt / VectorDocument / VectorQuery / AiClientException carriers that decouple the generated AI output adapter from any concrete AI client.
+
+| `application-contract-async`
+| Transport-neutral contracts for asynchronous operation jobs.
+
+| `application-contract-batch`
+| Batch contracts: the source-agnostic BatchJobPort launch seam and the vendor-neutral BatchJobRequest / BatchJobResult / BatchJobException carriers that decouple the generated batch-trigger endpoints from any concrete batch engine (Spring Batch, ...). A job is launched by name with engine-neutral parameters and tracked through the async-job store; where its data comes from or goes to — a file, a source database, a message topic, a custom reader — is the job's own concern, not the port's.
+
+| `application-contract-bulk`
+| Bulk contracts: BulkResult, BulkItemOutcome, BulkItemStatus, BulkItemError, BulkRequest, BulkLimits, BulkUpdatableFiltered, BulkPatchableFiltered, BulkDeletableFiltered (BulkOperation, BulkStrategy, BulkSafety live in annotation-jvm).
+
+| `application-contract-cache`
+| Cache contracts: EntityCache<I, M> SPI, CacheKeyGenerator<I> SPI, CacheRegion + CacheStatistics records for the vendor-neutral application-cache port.
+
+| `application-contract-changefeed`
+| Change-feed contracts: the ChangeEvent a client receives, the ChangeFeedPort a subscriber connects to as a Flow.Publisher, and the ChangeFeedPublisher seam the framework pushes committed changes into for the vendor-neutral live change-feed surface.
+
+| `application-contract-client`
+| Typed-client contracts: the vendor-neutral ClientTransport send seam plus the ClientRequest / ClientResponse / ClientMethod / ClientMiddleware / ClientException carriers that let a generated consumer-facing API client run against any HTTP backend (Spring RestClient, JDK HttpClient, ...) with no Spring or HTTP-library type in the generated code.
+
+| `application-contract-config`
+| Externalized-configuration contracts: the ConfigSourcePort lookup seam plus the vendor-free environment-variable and properties-file sources, so any JVM application reads externalized configuration through one neutral contract whether or not it runs on Spring Boot.
+
+| `application-contract-discovery`
+| Service-discovery contracts: the ServiceResolverPort / ReactiveServiceResolverPort resolution seam and the vendor-neutral ServiceInstance carrier plus InstanceSelector load-balancing strategy that turn a logical service name into a callable base URL.
+
+| `application-contract-embedding`
+| Embedding indexer contracts: the EmbeddingSource an application implements to list its rows with a version, load their text and say which still exist, and the EmbeddingDefinition that bounds how they are embedded.
+
+| `application-contract-enrichment`
+| Background AI enrichment contracts: the EnrichmentSource an application implements to say which rows lack a value, which fields the model may see, how a batch answer splits into rows and how a valid value is stored, and the EnrichmentDefinition that bounds it.
+
+| `application-contract-event`
+| Domain-event contracts: EntityEvent snapshot carrier, EventPublisherPort outbound seam, and the EventType / EventPhase enums for the vendor-neutral event-publishing surface.
+
+| `application-contract-featureflag`
+| Feature-flag contracts: the FeatureFlagPort and ReactiveFeatureFlagPort evaluation seams, the FlagContext carrying the targeting key and tenant a decision is made against, the FlagDecision reporting whether a capability is on and why, and the FlagRule describing a named flag's enablement, tenant scoping and percentage rollout for the vendor-neutral feature-flag surface.
+
+| `application-contract-file`
+| File-storage contracts: the FileStoragePort store/retrieve/delete seam and the vendor-neutral FileStorageRequest / FileRef / FileContent / FileStorageException carriers that decouple the generated multipart endpoints from any concrete object store (local filesystem, S3-compatible cloud, ...), and the ImageRenditionPort / ImageRenditionSpec seam an image renderer implements.
+
+| `application-contract-filter`
+| Filter contracts: FilterRequest, FilterCriterion, FilterableFieldRegistry (Operator lives in annotation-jvm).
+
+| `application-contract-graphql`
+| GraphQL contracts: the neutral GraphQlError classification a resolver reports failures through, the Connection/Edge/PageInfo cursor-pagination shape with its clamped ConnectionRequest, and the BatchLoaderPort that keeps a relationship field from issuing N+1 queries.
+
+| `application-contract-history`
+| Audit-history contracts: the HistoryRecord one committed write appends, the HistoryStrategy choosing full snapshots or field diffs, the HistoryQuery scoping a trail read, and the HistoryPort / HistoryWriterPort seams every persistence backend implements as a peer.
+
+| `application-contract-http`
+| Outbound HTTP-client contracts: the HttpClientPort send seam and the vendor-neutral HttpRequest / HttpResponse / HttpMethod / HttpClientException carriers that decouple the generated output adapter from any concrete HTTP client.
+
+| `application-contract-job`
+| Durable background-job contracts: the JobRequest a producer enqueues, the JobDefinition a JobHandler or ReactiveJobHandler declares (retry schedule, per-attempt deadline, concurrency, key policy), the Job status record a client reads, the JobQueuePort and its Flow-based peer producers and clients call, and the JobStorePort a relational or reactive backend implements with claim, lease, retry, give-up and restart-recovery transitions.
+
+| `application-contract-link`
+| Link contracts: Linkable capability and LinkRequest record.
+
+| `application-contract-logging`
+| Logging contracts: LoggingContext (MDC port) + CorrelationKeys for request-scoped log correlation.
+
+| `application-contract-metrics`
+| Metrics contracts: MetricsRecorder (vendor-neutral counter/timer port) + OperationMetricNames for per-operation business metrics.
+
+| `application-contract-notification`
+| Channel-neutral notification contracts: the NotificationPort / ReactiveNotificationPort send seams, the InboundNotificationPort / ReactiveInboundNotificationPort receive seams, the NotificationTemplatePort rendering seam, and the vendor-neutral Notification / NotificationResult / NotificationAttachment / InboundNotification carriers that decouple the generated notification adapter from any concrete mail, SMS, push, chat, or webhook backend.
+
+| `application-contract-pagination`
+| Pagination contracts: PageRequest, Page, CursoredPage, Sort, Order, Direction, Pageable, FindAllQuery, CursorEncoder.
+
+| `application-contract-patch`
+| Patch contracts: Patch sealed interface, MergeDtoPatch, MergePatch, JsonPatch, JsonPatchOperation, PatchApplier SPI, ScalarAssignment, AssignmentKind.
+
+| `application-contract-persistence`
+| Persistence-behavior contracts: PersistenceBehavior (vendor-neutral around-the-output-port SPI) + PersistencePolicy / RetryPolicy value model for retry, read-replica routing, and port-boundary metrics.
+
+| `application-contract-privacy`
+| Data-privacy contracts: the SubjectDataPort answering an access or erasure request across a subject's whole reference graph, the SubjectExport it returns, the ErasureReport distinguishing what was erased from what a LegalHoldPort lawfully withheld, and the SubjectKeyStorePort whose key destruction makes a crypto-shred irreversible.
+
+| `application-contract-projection`
+| Projection contracts: Projection marker for read-only views.
+
+| `application-contract-readable`
+| Readable contracts: Readable, Existable, ListReadable.
+
+| `application-contract-resilience`
+| Inbound-resilience contracts: ResilienceGate (vendor-neutral at-the-operation-boundary SPI) + ResiliencePolicy value model for bulkhead concurrency, load shedding, and call timeouts, with a JDK-only SemaphoreResilienceGate default.
+
+| `application-contract-saga`
+| Saga contracts: the SagaCoordinatorPort / ReactiveSagaCoordinatorPort orchestration seam, the SagaStep action/compensation pair with pivot semantics, and the SagaLogPort durable record that lets an interrupted saga resume.
+
+| `application-contract-schedule`
+| Transport-neutral contracts for scheduled and recurring tasks.
+
+| `application-contract-security`
+| Security contracts: Principal record, SecurityContextAccessor SPI, FieldAuthorizer SPI, RestrictedFieldRegistry SPI.
+
+| `application-contract-statemachine`
+| Vendor-neutral state-machine contracts: the immutable TransitionTable that evaluates an entity's (state, event) -> state graph, the TransitionResult carrier, and the StateTransition request, decoupling the generated guarded-transition code from any concrete state-machine engine.
+
+| `application-contract-tenancy`
+| Multi-tenancy contracts: TenantContext per-thread holder, TenantIdentifierResolver + TenantResolutionSource ports, and the TenantStrategy enum for the vendor-neutral tenancy port surface.
+
+| `application-contract-ui`
+| Frontend UI contracts: the vendor-neutral, page-oriented UI model (UiApp / UiPage / UiView / UiField / UiAction / UiNavigation) plus the UiDataBinding data-source seam and the UiTheme token vocabulary that let a generated frontend render on any JVM backend (Vaadin Flow, htmx + Thymeleaf, ...) with no Vaadin, htmx, or Spring type in the neutral model. Frontend-logic and UI/UX are kept as separate layers.
+
+| `application-contract-webhook`
+| Managed-webhook contracts: the WebhookSubscriptionPort an external consumer registers a delivery endpoint through, the WebhookDispatchPort that signs and sends one attempt, the WebhookDeliveryPort recording every attempt so a failure is queryable and replayable, and the StandardWebhookSigner producing the Standard Webhooks signature a consumer verifies authenticity with.
+
+| `application-contract-writable`
+| Writable contracts for command DTOs and mutation mappers, and the checks a command transport runs on the model it writes.
+
+| `application-port-input-action`
+| Transport-neutral input ports for business-action use cases.
+
+| `application-port-input-bulk`
+| Input port interfaces for body-driven bulk write use cases (saveAll, updateAll, patchAll, deleteAllById).
+
+| `application-port-input-filter`
+| Input port interfaces for filtered query use cases and predicate-driven bulk writes.
+
+| `application-port-input-link`
+| Input port interfaces for link-side use cases.
+
+| `application-port-input-pagination`
+| Input port interfaces for paginated query use cases.
+
+| `application-port-input-projection`
+| Input port interfaces for projected query use cases.
+
+| `application-port-input-reactive`
+| Reactive input port interfaces returning java.util.concurrent.Flow.Publisher, the use-case entry points a reactive application service implements by delegating to the matching reactive output ports, keeping the reactive core free of any web or persistence framework.
+
+| `application-port-input-readable`
+| Input port interfaces for query use cases (find, exists).
+
+| `application-port-input-writable`
+| Input port interfaces for command use cases (save, update, delete).
+
+| `application-port-output-bulk`
+| Output port interfaces for body-driven bulk write operations (saveAll, updateAll, patchAll, deleteAllById).
+
+| `application-port-output-export`
+| Output port contract for streaming tabular exports (columns, rows, masking, paged row walking).
+
+| `application-port-output-filter`
+| Output port interfaces for filtered read-side queries and predicate-driven bulk writes.
+
+| `application-port-output-link`
+| Output port interfaces for link-side persistence operations.
+
+| `application-port-output-pagination`
+| Output port interfaces for paginated read-side persistence operations.
+
+| `application-port-output-projection`
+| Output port interfaces for projected read-side persistence operations.
+
+| `application-port-output-reactive`
+| Reactive output port interfaces returning java.util.concurrent.Flow.Publisher, the vendor-neutral reactive contract a non-blocking persistence adapter fulfils.
+
+| `application-port-output-readable`
+| Output port interfaces for read-side persistence operations.
+
+| `application-port-output-writable`
+| Output port interfaces for write-side persistence operations.
+
+|===
+
+== Adapter
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `adapter-serializer`
+| Base serializer interfaces for object-to-bytes conversion.
+
+| `adapter`
+| Composable type adaptation and transformation chain primitives.
+
+| `adapter-input-action`
+| Transport-generic input adapter for business-action endpoints.
+
+| `adapter-input-bulk`
+| Input adapter interfaces for body-driven bulk write request handling.
+
+| `adapter-input-filter`
+| Input adapter interfaces for filtered read-side queries and predicate-driven bulk writes.
+
+| `adapter-input-link`
+| Input adapter interfaces for link / unlink request handling.
+
+| `adapter-input-pagination`
+| Input adapter interfaces for paginated read-side request handling.
+
+| `adapter-input-projection`
+| Input adapter interfaces for projected read-side request handling.
+
+| `adapter-input-readable`
+| Input adapter interfaces for read-side request handling.
+
+| `adapter-input-writable`
+| Input adapter interfaces for write-side request handling.
+
+| `web-account-flux`
+| Local account routes for the reactive stack: WebFlux controllers over the stack-neutral account services for sign-in, refresh, sign-out, registration, address confirmation, password recovery and change, username and address change, re-authentication and account deletion, with the cookie carrier of a browser, the cross-site refusal and the problem answers that reveal nothing about which accounts exist.
+
+| `web-account-mvc`
+| Local account routes for the servlet stack: Spring MVC controllers over the stack-neutral account services for sign-in, refresh, sign-out, registration, address confirmation, password recovery and change, username and address change, re-authentication and account deletion, with the cookie carrier of a browser, the cross-site refusal and the problem answers that reveal nothing about which accounts exist. Every call waits for the service on the request's own thread, never longer than the configured bound, and answers 503 when the bound passes.
+
+| `web-account`
+| Local account web contract shared by the servlet and the reactive stack: the request bodies of every account route, the cookie carriers of a browser (an HttpOnly, Secure, SameSite=Strict refresh cookie scoped to the account routes), the fetch-metadata decision that tells a browser from a native client and refuses a cross-site call, the mapping of every refusal to an RFC 9457 problem that does not reveal which accounts exist, the language of a request, the caller an access token names and the answers both stacks build the same way.
+
+| `web-exception`
+| Exception types following RFC 9457 Problem Detail for HTTP APIs.
+
+| `web-hateoas`
+| Vendor-neutral HATEOAS response-decoration contracts: LinkContribution SPI and the LinkBag container generated controllers translate into the active hypermedia format.
+
+| `adapter-output-bulk`
+| Output adapter interfaces for body-driven bulk write response transformation.
+
+| `adapter-output-filter`
+| Output adapter interfaces for filtered read-side queries and predicate-driven bulk writes.
+
+| `adapter-output-pagination`
+| Output adapter interfaces for paginated read-side response transformation.
+
+| `adapter-output-projection`
+| Output adapter interfaces for projected read-side response transformation.
+
+| `adapter-output-readable`
+| Output adapter interfaces for read-side response transformation.
+
+| `adapter-output-writable`
+| Output adapter interfaces for write-side response transformation.
+
+|===
+
+== Infrastructure
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `account-core`
+| Local account core: the stack-neutral services of the account module on Flow.Publisher. PasswordHashing (Argon2id at the OWASP minimum or above, rehash on sign-in), PasswordPolicy, SignInService (per-account exponential backoff, one refusal for every cause, a dummy hash generated at start-up), TokenIssuer, RefreshFamilies (rotation, reuse detection, an absolute family lifetime), SessionGenerationCheck (the TokenClaimCheck that makes the ver claim revoke), StepUp and the bootstrap administrator, and the credential flows: one-time codes (hashed, single use, short lived), registration and verification that do not reveal which addresses are registered, password recovery, password, username and address changes, account deletion with the application's erasure, the default English mail composer and the federated link policy.
+
+| `account-store`
+| Local account stores: the JDBC and R2DBC implementations of the account directory, sign-in state, sign-in session, refresh-token, one-time-code and federated-link ports over the module's tables, with single-statement atomic counters and conditional updates (the rotation claim, the one-time code redemption, the password-hash replacement), the expiry purges of the refresh-token, one-time-code and hand-off-code tables, and the idempotent schema script the framework migration chain ships as the account table id.
+
+| `ai-embedding-indexer`
+| Embedding indexer: keeps the vectors of a collection in step with its rows. It finds the new, changed and missing rows an EmbeddingSource lists, queues them in bounded batches on the durable job queue within the AI embedding quota, embeds them through the vector store, removes the vectors of rows that are gone, counts only live rows and is safe to run twice.
+
+| `ai-enrichment`
+| Background AI enrichment engine: finds the rows an EnrichmentSource says lack a value, queues them in bounded batches on the durable job queue within the AI quota, asks the governed structured AI port, stores the valid answers and reports the rest, and is safe to run twice.
+
+| `ai-quota`
+| Outbound AI quota governor: an ordered model chain with per-model requests/tokens per minute and per day, persisted per-day counters behind the AiUsageLedger port, provider-timezone reset, 429 blocks and request spacing, embeddings pinned to one model, and governed wrappers that implement the AI ports so an application keeps injecting the same ports.
+
+| `pgvector-core`
+| The shared core of the pgvector store: the table settings (dimension, distance metric, index type, embedding model), the idempotent DDL for the extension, table and index, the named-parameter statements for upsert, similarity search and delete, and the codec between a document and its vector literal and metadata JSON, so the JDBC and R2DBC adapters run identical SQL.
+
+| `pgvector-jdbc`
+| Blocking pgvector store: the JdbcPgVectorStore keeping embeddings in a PostgreSQL vector(N) column through any DataSource, so JPA, jOOQ and plain JDBC applications share one VectorStorePort implementation, with the initializer provisioning the extension, table and index.
+
+| `spring-ai-client`
+| Spring AI backend: the ChatClient-backed AiCompletionPort / AiStructuredPort, the EmbeddingModel-backed EmbeddingPort, and the VectorStore-backed VectorStorePort that fulfil the vendor-neutral AI contracts, translating each call and any failure back into the neutral contract.
+
+| `client-transport-jdk`
+| JDK HttpClient typed-client transport: the JdkHttpClientTransport that fulfils the vendor-neutral ClientTransport with only the JDK java.net.http.HttpClient and a pluggable ClientCodec, so a generated typed client runs in a standalone or multi-repo consumer with no Spring and no pinned JSON library.
+
+| `client-transport-rest`
+| RestClient typed-client transport: the RestClientTransport that fulfils the vendor-neutral ClientTransport for a generated typed client used inside a Spring application, resolving a logical service to its base URL, binding path variables and query parameters, and decoding an RFC 9457 problem document from a failed response into the neutral ClientException.
+
+| `discovery-spring-cloud`
+| Spring Cloud discovery backend: the DiscoveryClientServiceResolver and its reactive peer that fulfil the vendor-neutral ServiceResolverPort by asking a Spring Cloud DiscoveryClient which instances currently serve a logical name, so any registry it supports (Consul, Eureka, Kubernetes) resolves a @CallHttp service without regenerating code.
+
+| `dsljson-pagination`
+| Ultima Nexus JVM DSL-JSON Pagination - registers writers for framework Page/CursorPage types so DSL-JSON can serialise generic record-based pagination responses without relying on its runtime analyser.
+
+| `dsljson-patch`
+| DSL-JSON-backed BodyDeserializer adapter for the PATCH parser SPI.
+
+| `dsljson-security`
+| Ultima Nexus JVM DSL-JSON Security - field-level @RestrictedField adapter for DSL-JSON: wraps the runtime-discovered per-DTO writer/reader to mask unauthorized reads and reject unauthorized writes.
+
+| `dsljson-serializer`
+| High-performance serialization implementation using DSL-JSON.
+
+| `event-consumer-messaging`
+| Message-driven input: MessageCommandDispatcher turns an inbound EventMessage into the matching write use case (save / update / delete) through the entity's input ports, reusing the application's serializer to rebuild the model. Broker-neutral - the generated consumer beans bind it to a Spring Cloud Stream destination, so Kafka or RabbitMQ is a runtime binder choice.
+
+| `event-outbox`
+| Transactional outbox event backend: EventOutboxPublisher persists each domain event to the un_event_outbox table inside the write transaction, and a scheduled OutboxRelay forwards unprocessed rows to the delegate broker and marks them processed for at-least-once delivery.
+
+| `event-publisher-broker`
+| Vendor-neutral broker support shared by every external event backend: DefaultEventMessageMapper flattens an EntityEvent into the serialized EventMessage wire shape using the application's chosen serializer, so Kafka, RabbitMQ, and the outbox relay reuse one mapping.
+
+| `event-publisher-kafka`
+| Kafka event backend: KafkaEventPublisher fulfils the EventPublisherPort by flattening each domain event to the shared EventMessage shape and sending it through Spring Boot's auto-configured KafkaTemplate, keyed by entity id and routed to a per-entity-type topic.
+
+| `event-publisher-rabbitmq`
+| RabbitMQ event backend: RabbitEventPublisher fulfils the EventPublisherPort by flattening each domain event to the shared EventMessage shape and sending it through Spring Boot's auto-configured RabbitTemplate, routed to a configurable exchange with an entity-type.change routing key.
+
+| `export-csv`
+| CSV export backend: the CsvExportPort that fulfils the vendor-neutral ExportPort by writing RFC 4180 delimiter-separated text straight to the caller's stream, one row at a time, with no third-party CSV dependency.
+
+| `export-excel`
+| Excel export backend: the ExcelExportPort that fulfils the vendor-neutral ExportPort by streaming an .xlsx workbook through Apache POI's SXSSF windowed writer, so memory stays bounded by the row window rather than by the size of the export.
+
+| `export-pdf`
+| PDF export backend: the PdfExportPort that fulfils the vendor-neutral ExportPort by rendering the rows as a paginated table with a repeating header row, so a printed export stays readable across page breaks.
+
+| `featureflag-core`
+| Feature-flag backend-neutral core: the ConfigFeatureFlagProvider evaluating a named rule's enablement, tenant allow-list and percentage rollout, the RolloutBucket assigning a stable bucket from the subject's targeting key so a rollout never flickers between requests, and the TenantFlagContextFactory building the evaluation subject from the resolved tenant.
+
+| `featureflag-openfeature`
+| Managed feature-flag backend over the OpenFeature standard: the OpenFeatureFlagProvider evaluating the neutral FeatureFlagPort through an OpenFeature client, so any vendor shipping an OpenFeature provider - Unleash, LaunchDarkly, ConfigCat, GO Feature Flag - becomes a usable backend without the framework naming one.
+
+| `featureflag-store`
+| Feature-flag override stores: the JdbcFlagStore and R2dbcFlagStore persisting the runtime on/off overrides an operator puts over the configured flag defaults in one small table, with an idempotent upsert, so a flag can be switched without a restart and every instance reads the same state.
+
+| `file-audio-ffmpeg`
+| ffmpeg audio renderer: the FfmpegAudioRenditions that fulfils the vendor-neutral AudioRenditionPort by running ffprobe and ffmpeg as separate, fenced processes - local files and audio demuxers only, a bound on the input's duration and on each rendition's size, metadata stripped unless kept, a hard timeout - to encode the AAC-in-MP4 renditions an @AudioRenditions derivation declares, with the index at the front of the file so they stream.
+
+| `file-dedupe-jdbc`
+| Relational ledger behind @StoreFile(dedupe = CHECKSUM): the JdbcContentBlobs that counts, per content checksum, the files sharing one stored object, with a unique key on the checksum deciding which of two concurrent uploads of the same bytes keeps its object.
+
+| `file-image-ffmpeg`
+| ffmpeg image renderer: the FfmpegImageRenditions that fulfils the vendor-neutral ImageRenditionPort by running ffmpeg as a separate, fenced process - local files and image demuxers only, a decode-size bound, metadata stripped, a hard timeout - to crop, scale and encode the renditions an @ImageRenditions attachment declares (WebP, JPEG, PNG or AVIF). Needs ffmpeg 8 or later on the host to read HEIC and AVIF uploads.
+
+| `file-reconcile`
+| Stored-file reconciliation: the FileReconciler that compares what a file store holds (through the FileInventoryPort of any backend) with what the generated @StoreFile tables record, lists the stored files no row refers to and the rows whose file is missing, and with an explicit request removes the orphans older than a grace period. Dry-run by default; ships the 'files reconcile' command-line command and the JDBC and R2DBC readers of the file tables.
+
+| `file-storage-local-reactive`
+| Reactive local-filesystem file-storage backend: the ReactiveLocalFileStorage that fulfils the vendor-neutral ReactiveFileStoragePort by streaming byte chunks to and from a java.nio directory tree through non-blocking AsynchronousFileChannel I/O, so a WebFlux upload or download never blocks the event loop. The reactive twin of the blocking LocalFileStorage, with no cloud dependency.
+
+| `file-storage-local`
+| Local-filesystem file-storage backend: the LocalFileStorage that fulfils the vendor-neutral FileStoragePort by streaming objects to and from a java.nio directory tree rooted at a configured base path, one subdirectory per logical bucket, with no cloud dependency.
+
+| `file-storage-s3-reactive`
+| Reactive S3-compatible cloud file-storage backend: the ReactiveS3FileStorage that fulfils the vendor-neutral ReactiveFileStoragePort through the AWS SDK v2 async S3 client, streaming byte chunks up via AsyncRequestBody.fromPublisher and down via AsyncResponseTransformer.toPublisher so a WebFlux transfer never blocks the event loop. The reactive twin of the blocking S3FileStorage, speaking to any S3-compatible store selected entirely by configuration.
+
+| `file-storage-s3`
+| S3-compatible cloud file-storage backend: the S3FileStorage that fulfils the vendor-neutral FileStoragePort by streaming objects through the AWS SDK v2 S3 client. With an endpoint override and path-style access it speaks to any S3-compatible object store - AWS S3, Google Cloud Storage, Oracle Cloud, MinIO, Backblaze B2 - selected entirely by configuration.
+
+| `frontend-htmx`
+| htmx + Thymeleaf frontend backend: the HtmxViewSupport that builds the model for the shared list and form fragments, the HtmxColumn / HtmxField descriptors, the neutral-theme-to-CSS mapping and the HtmxThemeController that serves the resolved theme, the shared native-fragment layout with named slots, and the structural stylesheet, so a generated htmx frontend needs only a thin per-entity controller. Server-rendered pages within the backend's ceiling; richer views use Vaadin.
+
+| `frontend-vaadin`
+| Vaadin Flow frontend backend: the reusable base views (AbstractEntityListView / AbstractEntityFormView), the MainLayout navigation shell, the FrontendDataAccessor seam that keeps the views agnostic of in-process versus typed-client data access, and the VaadinThemeSupport mapping the neutral UiTheme onto the active base theme's custom properties (Lumo or Aura), so a generated Vaadin frontend needs only thin per-entity view glue.
+
+| `grpc-service-support`
+| gRPC service support: the GrpcErrorMapper classifying a framework exception into the standard gRPC status a generated client understands, the GrpcIdCodec converting an entity identifier between its key type and the text a protobuf message carries it as, the GrpcPublisherPump streaming a reactive publisher to a response observer under the caller's own demand, and the GrpcBatchCollector gathering a client-streamed request into the batch a bulk use case accepts, and the GrpcTenantInterceptor binding each call's tenant around every callback of the call.
+
+| `http-client-request-factory`
+| Request factory and RestClient builders for the framework's blocking HTTP clients: routes a cleartext http:// call to an HTTP/1.1 JDK client so it never attempts the deprecated h2c upgrade, while https:// keeps the HTTP/2 client Spring Boot configures, with Boot's timeouts, SSL bundle and redirect settings on both, and applies every RestClientCustomizer last so the application's own wins.
+
+| `http-client-rest`
+| RestClient HTTP-client backend: the RestClientHttpClient that fulfils the vendor-neutral HttpClientPort by resolving a logical service to its base URL and issuing the request through Spring's RestClient, translating the response and any failure back into the neutral contract.
+
+| `http-client-webclient`
+| WebClient reactive HTTP-client backend: the WebClientHttpClient that fulfils the vendor-neutral ReactiveHttpClientPort by resolving a logical service to its base URL and issuing the request through Spring's reactive WebClient, bridging the Reactor Mono back to a java.util.concurrent.Flow publisher so no Reactor type leaks into the application's reactive ports, plus the scheme-routing connector that keeps the JDK connector off the deprecated cleartext h2c upgrade, and the WebClient builders that apply every WebClientCustomizer last so the application's own wins, from the setup resolved once out of what Spring Boot registered.
+
+| `jackson-patch`
+| Jackson-backed BodyDeserializer adapter for the PATCH parser SPI.
+
+| `jackson-serializer`
+| Jackson ObjectMapper serialization and customization support.
+
+| `jdbc-expiry`
+| Blocking expiry purge: the JdbcExpiryPurger that deletes the expired rows of an @Expires entity in bounded, keyed batches over a Spring JdbcClient, so the JPA, Spring Data JDBC and jOOQ stacks share one purge that never deletes an unexpired row and never runs unbounded.
+
+| `jdbc-persistence`
+| Spring Data JDBC persistence runtime: the JdbcQueryExecutor that translates the framework-agnostic FilterRequest and FindAllQuery into a Spring Data Query with offset or keyset pagination over JdbcAggregateTemplate, so a generated JDBC output adapter stays thin and the application's ports stay free of any ORM shape.
+
+| `jooq-persistence`
+| jOOQ persistence runtime: the JooqQueryExecutor and JooqConditionFactory that translate the framework-agnostic FilterRequest and FindAllQuery into jOOQ Condition and offset / keyset-cursor pagination, so a generated jOOQ output adapter stays thin.
+
+| `jpa-cache`
+| Zero-source aggregator for the JPA L2 cache: pulls in the hibernate-jcache region-factory adapter and a JCache provider (Caffeine). An application drops this dependency and configures hibernate.cache.use_second_level_cache=true plus hibernate.cache.region.factory_class=jcache to activate the L2 cache annotations the framework generates on @Cached entities (@Cache(usage, region), @NaturalIdCache(region), and per-collection @Cache emissions on @OneToMany / @ManyToMany fields).
+
+| `mapstruct-config`
+| Framework-shipped @MapperConfig with default componentModel and null-handling defaults for every generated MapStruct mapper.
+
+| `notification-chat`
+| Chat notification backend: the ChatNotificationSender that fulfils the vendor-neutral NotificationPort for the chat channel by posting a text-and-blocks message to a team-chat provider's incoming-webhook endpoint through the framework's HttpClientPort, treating each recipient as a conversation the message is delivered to.
+
+| `notification-inbound-webhook`
+| Inbound webhook notification receiver: the InboundWebhookReceiver that turns a provider's delivery receipt into a single call on the vendor-neutral InboundNotificationPort, with constant-time HMAC signature verification, at-least-once delivery collapsed to one effective handling through an InboundMessageLedger, and the work run off the request thread so a provider is acknowledged before it times out and redelivers.
+
+| `notification-mail`
+| Mail notification backend: the MailNotificationSender that fulfils the vendor-neutral NotificationPort for the mail channel over Spring's JavaMailSender, carrying the subject, an alternative text and HTML body, and the neutral NotificationAttachment payloads as real MIME attachments, the richest of the notification channels.
+
+| `notification-push`
+| Push notification backend: the PushNotificationSender that fulfils the vendor-neutral NotificationPort for the push channel by posting a title-and-body message envelope to a device-messaging provider's REST API through the framework's HttpClientPort, addressing one device registration token per request.
+
+| `notification-reactive`
+| Reactive notification backend: the ReactiveNotificationSender that fulfils the vendor-neutral ReactiveNotificationPort for every provider-REST channel by issuing the send through the framework's ReactiveHttpClientPort, reusing each channel's own wire shape so a reactive write never blocks on a provider API, plus the offloading sender that fulfils the same port over a channel whose only client is blocking, such as SMTP.
+
+| `notification-sms`
+| SMS notification backend: the SmsNotificationSender that fulfils the vendor-neutral NotificationPort for the SMS channel by posting a form-encoded message to a provider's REST API through the framework's HttpClientPort, addressing each recipient individually as the providers require.
+
+| `notification-webhook`
+| Webhook notification backend: the WebhookNotificationSender that fulfils the vendor-neutral NotificationPort for the webhook channel by posting the neutral Notification as JSON through the framework's HttpClientPort, the lowest-common-denominator channel and the escape hatch for a provider with no first-class backend.
+
+| `observation-micrometer`
+| Micrometer observation aspect and convention applying framework-standard naming and tagging, plus per-entity @Logged tag propagation for the framework's logging observation handler.
+
+| `process-runner`
+| process runner: runs an external program to completion, fenced - its arguments as a list and never through a shell, standard input empty, both output streams collected in files, and a hard timeout after which it is killed. Shared by every adapter that wraps a command-line tool.
+
+| `r2dbc-ai-quota`
+| R2DBC AI usage ledger: the AiUsageLedger over DatabaseClient counting each model's requests and tokens per day with one atomic conditional UPDATE, plus the initializer provisioning the ultima_ai_usage table over the reactive connection factory.
+
+| `r2dbc-expiry`
+| Reactive expiry purge: the R2dbcExpiryPurger that deletes the expired rows of an @Expires entity in bounded, keyed batches over a Spring DatabaseClient and answers the run as a publisher, so a reactive application purges without holding a thread.
+
+| `r2dbc-history`
+| R2DBC reactive audit-history store: the R2dbcHistoryStore that reads an entity's recorded revisions from the shared entity_history table over a reactive DatabaseClient, fulfilling the neutral ReactiveHistoryPort so a WebFlux application reads its audit trail without blocking the event loop and without a mapped history entity hijacking the application's own repository scanning.
+
+| `r2dbc-job`
+| Reactive durable background-job store and worker: the R2dbcJobStore running the shared claim, lease, compare-and-set, retry, give-up, recovery and supersession statements over DatabaseClient without blocking, the ReactiveJobWorker subscribing each claimed attempt on a bounded job scheduler under its deadline so no event loop ever blocks, the DefaultReactiveJobQueue producers and clients call, and the initializer provisioning the table over the reactive connection factory.
+
+| `r2dbc-persistence`
+| R2DBC reactive persistence runtime: the R2dbcQueryExecutor and R2dbcCriteriaFactory that translate the framework-agnostic FilterRequest and FindAllQuery into a Spring Data Criteria and offset pagination over R2dbcEntityTemplate, plus the R2dbcAggregateExecutor behind the grouped aggregate surface, so a generated reactive R2DBC output adapter stays thin and the application's reactive ports stay free of any ORM shape.
+
+| `r2dbc-pgvector`
+| Reactive pgvector store: the R2dbcPgVectorStore keeping embeddings in a PostgreSQL vector(N) column over DatabaseClient without blocking, ranking by cosine, Euclidean or inner-product distance with an optional HNSW or IVFFlat index, keeping the embedding model with every row so vectors of different models are never compared, plus the initializer provisioning the extension, table and index over the reactive connection factory.
+
+| `r2dbc-privacy`
+| R2DBC reactive data-privacy store: the R2dbcSubjectKeyStore holding one encryption key per data subject over a reactive DatabaseClient and destroying it to make a crypto-shred irreversible, and the R2dbcSubjectTrailErasure clearing a subject's recorded audit values without blocking the event loop.
+
+| `r2dbc-startup`
+| Bounded R2DBC startup: the StartupBlocking helper every reactive schema initializer waits through, so a database that never answers fails startup after ultima-nexus.startup.timeout with a message naming what was being initialised, the database and the property to raise, instead of hanging the application; and the low-precedence connection-pool defaults that bound how long a request waits for a connection and how long a new connection may take to open.
+
+| `r2dbc-webhook`
+| R2DBC reactive managed-webhook store: the R2dbcWebhookSubscriptionStore holding the endpoints consumers registered, the R2dbcWebhookDeliveryStore recording what is owed and claiming due rows with SKIP LOCKED, the reactive pipeline and dispatcher fanning one event out to many endpoints concurrently without holding a thread per subscriber, the bridge offering each committed domain event to that pipeline, and the initializer provisioning both tables over the reactive connection factory.
+
+| `reactor-flow`
+| The one crossing between Project Reactor and java.util.concurrent.Flow. ReactorFlow converts a Reactor publisher to a Flow.Publisher and back without losing the subscriber context, so a reactive transaction, the security context or any other context value written by the transport still reaches the database client below a vendor-neutral port.
+
+| `relational-persistence`
+| Relational persistence runtime shared by the blocking JDBC and reactive R2DBC backends: the RelationalCriteriaFactory and RelationalKeysetCriteriaFactory that translate the framework-agnostic FilterRequest and cursor keyset into a Spring Data Criteria, so both backends' query executors stay thin and neither owns a private copy of the translation.
+
+| `saga-reactive`
+| Reactive saga coordinator: runs a saga's steps and compensations inside the reactive chain rather than blocking an event loop, applying the same ordering, pivot, and durable-log guarantees as the blocking coordinator.
+
+| `schedule-lock-shedlock`
+| ShedLock schedule-lock backend: the ShedLockScheduleLockPort that fulfils the vendor-neutral ScheduleLockPort, so a clustered schedule fires once across the cluster using whichever store the application already runs — a database, a cache, or any other ShedLock provider.
+
+| `spring-batch-file`
+| Spring Batch file-staging bridge: the BatchFileResource that stages a batch import upload through the vendor-neutral FileStoragePort into a local readable resource, and exposes an upload-on-close writable resource so a batch export writes to a staged file that is stored back through the port when the step completes. Keeps the batch job backend independent of the file storage feature - only this optional bridge depends on both.
+
+| `spring-batch-job`
+| Spring Batch job backend: the SpringBatchJobPort that fulfils the vendor-neutral BatchJobPort by resolving a named Spring Batch Job from the context, launching it with the JobOperator over the file coordinates carried as JobParameters, and mapping the resulting JobExecution back to a BatchJobResult.
+
+| `spring-cache-caffeine`
+| Caffeine adapter for the Spring Cache bridge: the CacheManagerCustomizer that applies per-region TTL / maximum-size builders to a CaffeineCacheManager, plus the immutable CaffeineRegionSpec carrier the auto-config module binds the framework's CacheProperties into.
+
+| `spring-cache-hybrid`
+| Hybrid two-tier cache bridge composing Caffeine (near) + Redis (far) into a single TwoTierCacheManager. Reads consult near first then far; writes invalidate near then write far and publish to a Redis pub/sub channel so every other JVM evicts its local near copy. Solves the cross-node consistency vs. microsecond-read tradeoff that single-tier Caffeine and single-tier Redis each force.
+
+| `spring-cache-redis`
+| Redis adapter for the Spring Cache bridge: the RedisCacheManagerBuilderCustomizer that applies per-region TTL policy to a RedisCacheManager via RedisCacheConfiguration, plus the immutable RedisRegionSpec carrier the auto-config module binds the framework's CacheProperties into. Lettuce-driver only per Spring's 2026 recommendation; Jedis is not supported.
+
+| `spring-cache`
+| Spring Cache bridge implementing the vendor-neutral EntityCache SPI on top of Spring's Cache / CacheManager abstraction; provides the default CacheKeyGenerator, CacheRegionResolver, and ImmutableCachePolicy used by the framework's cache codegen weave.
+
+| `spring-changefeed`
+| Change-feed backend: the SinkChangeFeed broadcaster fulfilling both ChangeFeedPort and ChangeFeedPublisher over a Reactor multicast sink, and the EntityEventChangeFeedBridge that turns each committed EntityEvent into a neutral ChangeEvent and fans it out to live subscribers.
+
+| `cli`
+| Command-line input transport: the CliCommandDispatcher that drives an entity's write use cases from arguments passed on the command line, rebuilding the model from a JSON body through the application serializer and calling the same write input ports a controller or a broker message would. The framework-owned picocli IFactory and top-level command aggregator wire every generated entity command group into a single one-shot runner, keeping the CLI transport independent of the REST and messaging transports.
+
+| `spring-crypto`
+| AES-GCM JPA AttributeConverters for field-level encryption.
+
+| `spring-data-bulk`
+| Repository fragments backing the body-driven bulk write batch primitives.
+
+| `spring-data-filter`
+| Filter-aware repository fragments: FilterRequest-to-Specification reads plus predicate-driven bulk writes.
+
+| `spring-data-link`
+| Spring Data fragment for the join entity backing a many-to-many link.
+
+| `spring-data-naturalid`
+| Spring Data fragment for the business-key (natural-id) lookup, loading through Hibernate's bySimpleNaturalId so the read benefits from the natural-id cache.
+
+| `spring-data-pagination`
+| Paginated repository interfaces bridging Spring Data Pageable/Page/Window to framework-agnostic PageRequest/Page.
+
+| `spring-data-projection`
+| Projected repository fragments returning Projection records via JPQL constructor expressions.
+
+| `spring-data-readable`
+| Repository interfaces for read-side persistence with JPA.
+
+| `spring-data-writable`
+| Repository interfaces for write-side persistence with JPA.
+
+| `spring-event-async`
+| Asynchronous domain-event delivery runtime: the @OnEntityEvent consumer meta-annotation (composing @Async("ultimaNexusEventExecutor") + @TransactionalEventListener) and the EventMdcTaskDecorator that propagates the request thread's SLF4J MDC onto the event executor thread so an off-thread listener keeps the originating correlation, user, and tenant context.
+
+| `spring-event`
+| In-process domain-event runtime: the SpringEventPublisher that forwards each EntityEvent to Spring's ApplicationEventPublisher so transaction-bound listeners receive it after the write transaction commits.
+
+| `spring-graphql-resolver`
+| GraphQL resolver support: the ConnectionAssembler that renders a framework page as a cursor connection, the GraphQlErrorMapper classifying a framework exception into a neutral GraphQlError for both the data-fetcher and subscription seams, and the bridge serving a GraphQL subscription from the same change feed the streaming transport uses.
+
+| `spring-health`
+| Actuator health contributors for framework-specific backends Spring Boot does not cover, starting with the transactional event outbox (unprocessed-backlog readiness check).
+
+| `spring-history-jpa`
+| Relational audit-history store: the JdbcHistoryStore fulfilling both the read and append-only write history ports over the shared entity_history table, and the initializer provisioning that table at startup over the application's data source.
+
+| `spring-history`
+| Audit-history backend-neutral core: the AuditedEntityRegistry naming which entities keep a trail, the EntityEventHistoryBridge recording one revision per committed change, the EntityStateExtractor reading an entity into the neutral recorded state, and the DisclosingHistoryPort applying the caller's field restrictions to every revision read back.
+
+| `spring-job-jdbc`
+| Relational durable background-job store: the JdbcJobStore recording each job and every transition it makes as one conditional statement over JdbcClient — idempotent enqueue, claim with a lease and FOR UPDATE SKIP LOCKED, compare-and-set completion, backoff retry, give-up, restart recovery and supersession — joining the caller's transaction on enqueue, and the initializer provisioning the table at startup over the application's data source.
+
+| `spring-job`
+| Durable background jobs, blocking runtime: the JobWorker claiming each declared kind's due jobs up to its concurrency and running them on virtual threads under a per-attempt deadline, recording success, a backoff retry or a give-up through one compare-and-set per transition and handing back what a stopped worker leaves behind; the DefaultJobQueue producers and clients call; one Micrometer observation per attempt; and the schema script and statements every relational or reactive store shares.
+
+| `spring-logging`
+| Micrometer ObservationHandler that emits structured SLF4J entry/exit/error records on every framework or Spring Boot HTTP observation, plus once-per-request correlation-id and authenticated-user MDC servlet filters.
+
+| `spring-persistence-routing`
+| Read-replica routing persistence backend: a routing datasource over Spring Framework's AbstractRoutingDataSource, a thread-local routing hint, and a read-routing PersistenceBehavior that sends side-effect-free reads to the replica while writes go to the primary.
+
+| `spring-persistence`
+| Persistence-behavior backends woven around the generated output port: a retry behavior over Spring Framework's native RetryTemplate and a port-boundary metrics behavior over the vendor-neutral MetricsRecorder. Each implements the neutral PersistenceBehavior SPI so a policy can wrap a port with transient-failure retry and store-round-trip metrics without touching the use case.
+
+| `spring-privacy-jpa`
+| Relational data-privacy store: the JdbcSubjectKeyStore holding one encryption key per data subject and destroying it to make a crypto-shred irreversible, the JdbcSubjectTrailErasure clearing a subject's recorded audit values while keeping the trail's shape, and the initializer provisioning both tables at startup over the application's data source.
+
+| `spring-privacy`
+| Data-privacy backend-neutral core: the SubjectDataRegistry naming which entities hold a subject's data, the AesGcmSubjectCipher whose per-subject key makes a crypto-shred irreversible, the SubjectErasureOrchestrator applying a strategy across the reference graph while honouring legal holds, and the ErasureReportFactory recording what was erased and what was withheld.
+
+| `spring-resilience`
+| Inbound-resilience backends: the MeteredResilienceGate recording admitted / shed / timed-out outcomes through the neutral metrics seam, the ResilienceServiceInterceptor applying a policy at the generated service boundary, and the ReactiveResilienceGuard doing the same for a WebFlux pipeline with real cancellation at the budget.
+
+| `spring-saga-jpa`
+| Relational saga log: the JdbcSagaLog persisting each saga execution and its per-step outcomes to the shared saga_log table so an interrupted transaction is resumed rather than left half-applied, and the initializer provisioning that table at startup.
+
+| `spring-security-jwt`
+| JWT-aware SecurityContextAccessor that hydrates Principal.claims() from the bound Jwt principal.
+
+| `spring-security-reactive`
+| Reactive SecurityContextAccessor: reads the acting principal from the Reactor context so field-level authorization, principal-stamped logging and every other reader of the neutral security seam see the same user on WebFlux that they see on the servlet stack.
+
+| `spring-security`
+| Spring Security implementations of the SecurityContextAccessor and FieldAuthorizer SPIs.
+
+| `spring-schedule`
+| Spring TaskScheduler backend for the transport-neutral scheduling port.
+
+| `spring-service-bulk`
+| Transactional service layer for body-driven bulk write use cases.
+
+| `spring-service-filter`
+| Transactional service layer for filtered read and write use cases.
+
+| `spring-service-link`
+| Transactional service layer for the link / unlink vocabulary on a join entity.
+
+| `spring-service-pagination`
+| Transactional service layer for paginated read-side use cases.
+
+| `spring-service-projection`
+| Transactional service layer for projected read-side use cases.
+
+| `spring-service-readable`
+| Transactional service layer for read-side use cases.
+
+| `spring-service-writable`
+| Transactional service layer for write-side use cases.
+
+| `spring-statemachine-history`
+| Relational TransitionHistoryPort implementation: appends one audit row per committed lifecycle transition to a shared transition_history table via JdbcTemplate, the default backend for @StateMachine(history = true), and its R2DBC peer that writes in the transition's reactive transaction.
+
+| `spring-tenancy-reactive`
+| Reactive tenant propagation: WebFilters binding the tenant resolved from the request, or from the authenticated caller's token, into the Reactor context and a ThreadLocalAccessor restoring it into the thread-confined TenantContext across thread hops, so tenant-scoped behaviour on the reactive stack sees the same tenant the servlet stack would.
+
+| `spring-tenancy`
+| Multi-tenancy runtime: a thread-local TenantContext, the once-per-request TenantFilter that resolves the tenant from the request (a header) and the ClaimTenantFilter that binds the tenant of the authenticated caller's token, each onto the context and logging MDC, the Hibernate CurrentTenantIdentifierResolver that scopes row-level persistence to the current tenant, the schema-per-tenant connection provider that routes each connection to the tenant's schema, and the adapter that publishes the tenant to the cache module's tenant-prefixed key generator.
+
+| `spring-web-adapter`
+| ResponseEntity adapter for HTTP response construction.
+
+| `spring-web-bulk`
+| Bulk/filtered-write cross-cutting utilities: request normaliser, response encoder, Prefer-header parser, safety validator, bulk item validator, idempotency hook.
+
+| `spring-web-dsljson-serializer`
+| DSL-JSON HttpMessageConverter integration for high-performance I/O.
+
+| `spring-web-exception`
+| Transport-neutral ProblemDetail utilities for RFC 9457 responses: the type-URI resolver, the field-level validation body both stacks render, and their bound properties.
+
+| `spring-web-mvc-action`
+| Controller interface for business-action endpoints (POST /\{id}/<action>).
+
+| `spring-web-mvc-async`
+| Runtime support for asynchronous operations. Ships an AsyncJobStore SPI (in-memory default plus a Redis backend), an AsyncOperationDispatcher that runs a long-running operation on the framework's managed virtual-thread executor while tracking the job, and a job-status controller the 202 Accepted response's Location header points at.
+
+| `spring-web-mvc-bulk`
+| Controller interfaces for body-driven bulk write endpoints on the /bulk sub-path.
+
+| `spring-web-mvc-deprecation`
+| Wire-level emission of RFC 9745 Deprecation, RFC 8594 Sunset, and RFC 8288 Link successor-version response headers, driven by an @DeprecatedApi annotation the framework's code generator stamps on every controller class whose entity carries @ApiMeta(deprecated = true).
+
+| `spring-web-mvc-exception`
+| Global exception handler with @ControllerAdvice support.
+
+| `spring-web-mvc-export`
+| Controller seam for on-demand export endpoints (GET /export.<format>), streaming the rows that match the list query through the selected ExportPort straight to the response.
+
+| `spring-web-mvc-feature-flag`
+| The runtime @FeatureGated marker the code generator stamps on a gated controller and the interceptor that evaluates it per request, answering 404 rather than 403 when the capability is off so an unreleased feature is never disclosed.
+
+| `spring-web-mvc-filter`
+| Controller interfaces for filtered read endpoints (GET) and filtered-write endpoints (PUT/PATCH/DELETE) on the collection path.
+
+| `spring-web-mvc-hateoas`
+| HATEOAS runtime: per-request link prefix cache, cursor-aware paged model, and the base helper the generated *LinkBuilder extends.
+
+| `spring-web-mvc-history`
+| Audit-history web transport: the MvcControllerHistory base serving an entity's recorded revisions at GET /\{id}/history (paginated, newest first) and a single past revision at GET /\{id}/history/\{revision}, read through the neutral disclosing HistoryPort and scoped to the caller's tenant, and the MvcControllerHistoryRestore base putting an entity back to a revision at POST /\{id}/history/\{revision}/restore through the entity's own replace.
+
+| `spring-web-mvc-idempotency`
+| Runtime Idempotency-Key dedup (draft-ietf-httpapi-idempotency-key-header-08). Ships a runtime-retained @Idempotent marker the framework's code generator stamps on every write method whose entity carries @ApiMeta(idempotent = true), an IdempotencyStore SPI, and a OncePerRequestFilter that replays the original response on retry and rejects key+body-hash collisions with 422 Unprocessable Content (per the IETF draft).
+
+| `spring-web-mvc-link`
+| Controller interface for link / unlink endpoints on a join entity.
+
+| `spring-web-mvc-pagination`
+| Controller interfaces for paginated read-only endpoints (GET).
+
+| `spring-web-mvc-privacy`
+| Data-privacy web transport: the MvcControllerPrivacy base answering a data subject's right of access at GET /privacy/subjects/\{id}/export and their right to erasure at POST /privacy/subjects/\{id}/erase, reporting a lawfully withheld erasure as 409 Conflict rather than silently leaving the retained data unmentioned.
+
+| `spring-web-mvc-projection`
+| Controller interfaces for projected read-only endpoints (GET).
+
+| `spring-web-mvc-rate-limit`
+| Wire-level token-bucket rate limiting (Bucket4j) on the servlet stack. A HandlerInterceptor reads the stack-neutral @RateLimited marker, consumes one token per request and rejects exhausted clients with 429 Too Many Requests + Retry-After + IETF RateLimit-* headers + an RFC 9457 problem body; ships the servlet RateLimitKeyResolver SPI and its default (USER / API_KEY / IP / TENANT), and a servlet filter limiting routes by path ahead of Spring Security (for filter-served routes no handler interceptor reaches). The policy, bucket-provider, route and trusted-proxy types it enforces come from the stack-neutral rate-limit module.
+
+| `spring-web-mvc-readable`
+| Controller interfaces for read-only endpoints (GET).
+
+| `spring-web-mvc-stream`
+| Change-feed web transport: the MvcControllerStream base that serves an entity's live change feed as a Server-Sent Events endpoint, subscribing to the neutral ChangeFeedPort and streaming each ChangeEvent as it commits, scoped to the caller's tenant.
+
+| `spring-web-mvc-webhook`
+| Managed-webhook web transport: the MvcControllerWebhookSubscription base giving external consumers a self-service registry under /webhooks/subscriptions — register an endpoint and receive its signing secret once, inspect how deliveries went, replay a failed one, rotate a lost secret, revoke a subscription — with every operation scoped to the calling tenant.
+
+| `spring-web-mvc-writable`
+| Controller interfaces for mutating endpoints (POST, PUT, DELETE).
+
+| `spring-web-pagination`
+| PageRequestArgumentResolver binding ?page=/?size=/?sort=/?after=/?before= query params to FindAllQuery.
+
+| `spring-web-patch`
+| Content-type-driven PATCH parsers + negotiator (RFC 6902 / RFC 7396 / partial-DTO).
+
+| `spring-web-rate-limit`
+| Stack-neutral token-bucket rate limiting (Bucket4j) shared by the Spring MVC and Spring WebFlux enforcement modules: the runtime-retained @RateLimited marker the framework's code generator stamps on every controller whose entity carries @RateLimit, the rate-limit policy, window and throttle model, the BucketProvider SPI, the route limits matched by path, the RFC 9457 problem body, the IETF RateLimit-* verdict, and the trusted-proxy rule both web stacks use to decide a caller's address. Free of servlet and reactive types, so depending on it never selects a web stack.
+
+| `spring-webflux-dsljson-serializer`
+| DSL-JSON Encoder/Decoder integration for reflection-free, high-performance non-blocking JSON I/O.
+
+| `spring-webflux-rate-limit`
+| Wire-level token-bucket rate limiting (Bucket4j), the reactive peer of the Spring MVC module. Enforces the same @RateLimited marker through a WebFilter instead of a HandlerInterceptor, which WebFlux never invokes, rejecting exhausted clients with 429 Too Many Requests + Retry-After + IETF RateLimit-* headers + an RFC 9457 problem body, plus a WebFilter limiting routes by path ahead of Spring Security. Reuses the policy, window, bucket-provider, route and trusted-proxy types of the stack-neutral rate-limit module; only the request-facing seams differ, and no servlet type reaches the classpath.
+
+| `spring-webflux-bulk`
+| Reactive controller interfaces for the body-driven bulk write endpoints on the /bulk sub-path, answering the same wire contract as the blocking MVC ones.
+
+| `spring-webflux-deprecation`
+| Wire-level emission of RFC 9745 Deprecation, RFC 8594 Sunset and RFC 8288 Link successor-version response headers on the reactive stack, driven by a @DeprecatedApi marker the code generator stamps on every reactive controller whose entity carries @ApiMeta(deprecated = true). The WebFilter peer of the servlet interceptor: no servlet type reaches a reactive classpath.
+
+| `spring-webflux-exception`
+| A reactive @RestControllerAdvice that maps the framework's BaseException subclasses (including TransitionRejectedException) to RFC 9457 problem-detail responses with the correct HTTP status on the non-blocking WebFlux stack, mirroring the blocking MVC handler, plus the inbound-resilience failures a saturated bound raises (503 with Retry-After, and 504 for a timed-out call).
+
+| `spring-webflux-feature-flag`
+| Reactive feature-flag gate: the WebFilter peer of the servlet interceptor, resolving the @FeatureGated marker the code generator stamps on a reactive controller and answering 404 rather than 403 when the capability is off, without blocking the event loop to reach the decision.
+
+| `spring-webflux-history`
+| Reactive audit-history web transport: the ReactiveControllerHistory base serving an entity's recorded revisions at GET /\{id}/history (paginated, newest first) and a single past revision at GET /\{id}/history/\{revision} without blocking the event loop, read through the neutral disclosing ReactiveHistoryPort and scoped to the caller's tenant, and the ReactiveControllerHistoryRestore base putting an entity back to a revision at POST /\{id}/history/\{revision}/restore through the entity's own replace.
+
+| `spring-webflux-logging`
+| Reactive WebFilters that carry the request id and the acting principal in the Reactor context and restore them into MDC across thread hops, so a non-blocking request logs as one story under one identity.
+
+| `spring-webflux-messaging`
+| Reactive message-driven input: ReactiveMessageCommandDispatcher turns an inbound EventMessage into the matching reactive write use case (save / update / delete), ReactivePatchCommandDispatcher and ReactiveBulkCommandDispatcher into the patch and body-driven bulk ones, through the entity's reactive input ports, returning a Mono<Void> so a Spring Cloud Stream Function<Flux<Message>, Mono<Void>> binding drives it non-blockingly. Broker-neutral - the generated function beans bind it to a destination, so Kafka or RabbitMQ is a runtime binder choice.
+
+| `spring-webflux-pagination`
+| ReactivePageRequestArgumentResolver binding the framework's ?page=/?size=/?sort=/?total=/?cursor=/?after=/?before=/?expand= query parameters to a FindAllQuery on WebFlux.
+
+| `spring-webflux-privacy`
+| Reactive data-privacy web transport: the ReactiveControllerPrivacy base answering a data subject's right of access and right to erasure over WebFlux, streaming a large subject export record by record rather than materialising it, and reporting a lawfully withheld erasure as 409 Conflict.
+
+| `spring-webflux-rest`
+| Reactive controller interfaces returning Mono<ResponseEntity<?>> and Flux, bridging the reactive input ports (java.util.concurrent.Flow.Publisher) to Reactor at the web boundary.
+
+| `spring-webflux-service`
+| Reactive transactional service interfaces that extend the reactive input ports with non-blocking transaction boundaries, returning java.util.concurrent.Flow.Publisher results.
+
+| `spring-webflux-stream`
+| Reactive change-feed web transport: the ReactiveControllerStream base that serves an entity's live change feed as a Server-Sent Events endpoint on the WebFlux stack, resolving the caller's ownership scope from the Reactor context so an @OwnedBy entity streams only the caller's rows.
+
+| `spring-webflux-webhook`
+| Non-blocking managed-webhook web transport: the ReactiveControllerWebhookSubscription base exposing the same self-service registry as the blocking controller at the same paths, so an external consumer integrates against one API whichever stack the application runs on.
+
+| `spring-webhook-jpa`
+| Relational managed-webhook store: the JdbcWebhookSubscriptionStore holding the endpoints external consumers registered, the JdbcWebhookDeliveryStore recording every delivery and claiming the due ones with SKIP LOCKED so several instances drain without sending twice, and the initializer provisioning both tables at startup over the application's data source.
+
+| `spring-webhook`
+| Managed-webhook delivery: the WebhookEventTranslator turning a domain event of an entity declared subscribable into the webhook event its subscribers receive, the WebhookEventBridge offering it to the WebhookDeliveryPipeline, which records what each event is owed to and drains it with exponential backoff before dead-lettering an endpoint that stays broken, the HttpWebhookDispatcher signing one attempt per the Standard Webhooks specification and POSTing it through a customizable RestClient, and the one schema script every store backend provisions its tables from.
+
+| `bean-validation`
+| Bean Validation for the transports that receive their payload outside a REST controller: BeanValidation checks a gRPC request body, and BeanCommandValidation a message consumer's or a command-line command's model, against the groups the REST surface validates the same body against, reporting a violation as the framework's InvalidInputException naming each offending field.
+
+|===
+
+== Configuration (Spring auto-configuration)
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `configuration-spring-account`
+| Ultima Nexus JVM Auto-Configuration - Local account auto-config: exposes the ultima-nexus.account.* properties, wires the sign-in, session, credential and federated-link services over the JDBC or R2DBC stores of the web stack, makes the framework's JWT decoder compare the ver claim of every access token, mounts the account routes with their open paths, their own cross-site defence and a per-address rate limit, registers the purge of expired tokens, creates the first administrator once the database is initialized, and fails start-up naming the signing secret, mail transport, database client or scheduling port it lacks.
+
+| `configuration-spring-admin`
+| Opt-in operator routes for the blocking and the reactive stack: list the registered schedules with their last run and run one now, show the AI quota status and the background-job counts per state. Each route group exists only when ultima-nexus.admin.<group>.role names the role that may call it, so nothing is exposed by default.
+
+| `configuration-spring-ai-embedding-indexer`
+| Opt-in wiring of the embedding indexer: with ultima-nexus.ai.embedding-indexer.enabled=true, an EmbeddingSource bean, the reactive vector store and its catalog and the reactive job queue, it publishes the indexer, the batch job handler, a sweep schedule per collection and, when ultima-nexus.ai.embedding-indexer.admin.role names a role, the role-gated status and run-now routes.
+
+| `configuration-spring-ai-enrichment`
+| Opt-in wiring of the background AI enrichment engine: with ultima-nexus.ai.enrichment.enabled=true and an EnrichmentSource bean it publishes the engine, the batch job handler, a sweep schedule per source, the port that enqueues given rows now, a listener that enqueues a row when a generated service creates it for each declared EnrichmentTrigger and, when ultima-nexus.ai.enrichment.admin.role names a role, the role-gated run-now and enqueue routes.
+
+| `configuration-spring-ai-pgvector`
+| Ultima Nexus JVM Auto-Configuration - Opt-in pgvector store from ultima-nexus.ai.pgvector.*: with enabled=true, publishes the blocking VectorStorePort over the application's DataSource (JPA, jOOQ or plain JDBC) and the ReactiveVectorStorePort over its R2DBC connection factory, and provisions the extension, table and index at startup.
+
+| `configuration-spring-ai-quota`
+| Opt-in AI quota governor wiring: with ultima-nexus.ai.quota.enabled=true it governs the application's AiCompletionPort / AiStructuredPort / EmbeddingPort beans by wrapping them in governed ports, provisions an R2DBC usage ledger when a connection factory exists (in-memory otherwise), and publishes the AiQuotaGovernor whose status() the application can expose.
+
+| `configuration-spring-ai-semantic-search`
+| Ultima Nexus JVM Auto-Configuration - Opt-in semantic-search endpoint from ultima-nexus.ai.semantic-search.*: GET /\{collection}/semantic-search?q=&limit= for every SemanticCollection bean, on Spring MVC and WebFlux. The query is embedded through the governed embedding port, its vector is kept in a bounded TTL cache keyed by model, tenant and normalised text, the pgvector ranking applies the caller's scope inside the caller's tenant for a tenant-scoped collection, and an unavailable AI, an exhausted quota or an empty index is a typed answer.
+
+| `configuration-spring-ai`
+| Ultima Nexus JVM Auto-Configuration - Registers the AI runtime from ultima-nexus.ai.*: the ChatClient-backed completion / structured ports, the EmbeddingModel-backed embedding port, and the VectorStore-backed vector store port, each conditional on the Spring AI bean being present and on the absence of an application-supplied port so a stub or a different AI backend can take over.
+
+| `configuration-spring-auditing`
+| Ultima Nexus JVM Auto-Configuration - The store-independent auditor: the Spring Security author of the audit columns, blocking (AuditorAware) and reactive (ReactiveAuditorAware), for JPA, JDBC, jOOQ and R2DBC.
+
+| `configuration-spring-batch`
+| Ultima Nexus JVM Auto-Configuration - Registers the batch runtime: the SpringBatchJobPort that fulfils the vendor-neutral BatchJobPort, wired over the context's JobOperator, plus Spring Batch's own auto-configured infrastructure, all gated on ultima-nexus.batch.enabled (default true).
+
+| `configuration-spring-bulk-core`
+| Ultima Nexus JVM Auto-Configuration - Bulk core wiring shared by the blocking and reactive web stacks: the ultima-nexus.bulk.* properties and the stack-neutral request helpers (Prefer parser, safety validator, response encoder, request parser).
+
+| `configuration-spring-bulk`
+| Ultima Nexus JVM Auto-Configuration - Bulk and filtered-write runtime wiring: properties, transaction executor, predicate-driven write executor, idempotency hook, and HTTP idempotency-key replay interceptor.
+
+| `configuration-spring-cache-caffeine`
+| Ultima Nexus JVM Auto-Configuration - Caffeine-specific cache auto-config: reads the framework's CacheProperties and registers a CaffeineCacheCustomizer bean that applies per-region TTL / maximum-size policy to the CaffeineCacheManager Spring Boot auto-detects on a Caffeine classpath.
+
+| `configuration-spring-cache-hybrid`
+| Ultima Nexus JVM Auto-Configuration - Hybrid two-tier cache auto-config: composes the Caffeine adapter and the Redis adapter into a single TwoTierCacheManager (Caffeine near + Redis far + Redis pub/sub cross-node invalidation). Gated on both Caffeine and Spring Data Redis on the classpath; opt-in via ultima-nexus.cache.hybrid.enabled=true.
+
+| `configuration-spring-cache-redis`
+| Ultima Nexus JVM Auto-Configuration - Redis-specific cache auto-config: reads the framework's CacheProperties and registers a RedisCacheCustomizer bean that applies per-region TTL policy to the RedisCacheManager Spring Boot auto-detects on a Spring Data Redis classpath. Lettuce-only per Spring's 2026 recommendation.
+
+| `configuration-spring-cache`
+| Ultima Nexus JVM Auto-Configuration - Vendor-neutral cache auto-config: wires the framework's CacheKeyGenerator and CacheRegionResolver beans, exposes the ultima-nexus.cache.* CacheProperties record, and back-offs when the user supplies their own implementations.
+
+| `configuration-spring-changefeed`
+| Ultima Nexus JVM Auto-Configuration - Change-feed backend: registers the default ChangeFeedPort and ChangeFeedPublisher over one in-process SinkChangeFeed, and the EntityEventChangeFeedBridge that fans each committed change onto it, so a generated @ExposeStream endpoint has a feed to subscribe to without any hand-wiring.
+
+| `configuration-spring-cli`
+| Ultima Nexus JVM Auto-Configuration - Registers the command-line runtime: the framework-owned picocli IFactory that resolves generated command beans through the Spring context, and the one-shot CommandLineRunner that assembles every generated entity command group under the top-level application command and runs it when command-line arguments are present, all gated on ultima-nexus.cli.enabled (default true).
+
+| `configuration-spring-client`
+| Ultima Nexus JVM Auto-Configuration - Registers the default RestClient-backed ClientTransport for a generated typed client and binds the ultima-nexus.client.* per-service base URLs, so a monorepo application wires the client with no code while an alternative transport takes over by declaring its own ClientTransport bean.
+
+| `configuration-spring-config`
+| Ultima Nexus JVM Auto-Configuration - Backs the vendor-neutral ConfigSourcePort with Spring's Environment, so an application reading configuration through the neutral port transparently sees every source Spring resolves — including a Config Server or Kubernetes ConfigMaps imported through spring.config.import.
+
+| `configuration-spring-cors`
+| Ultima Nexus JVM Auto-Configuration - Registers the application-wide CORS policy (ultima-nexus.cors.*) as a CorsConfigurationSource bean with a runtime toggle.
+
+| `configuration-spring-deprecation`
+| Ultima Nexus JVM Auto-Configuration - Registers the @DeprecatedApi-aware HandlerInterceptor that emits RFC 9745 Deprecation, RFC 8594 Sunset, and RFC 8288 Link successor-version response headers.
+
+| `configuration-spring-discovery`
+| Ultima Nexus JVM Auto-Configuration - Registers the service-discovery runtime that resolves a logical @CallHttp service name to a live instance: the configured static resolver by default, replaced by the Spring Cloud DiscoveryClient backend when a registry is on the classpath, with a round-robin instance selector and matching reactive peer.
+
+| `configuration-spring-dsljson-pagination`
+| Ultima Nexus JVM Auto-Configuration - Registers a DslJsonCustomizer that adds writers for OffsetPage / CursorPage / PageRequest so DSL-JSON can serialise framework pagination responses.
+
+| `configuration-spring-dsljson-patch`
+| Ultima Nexus JVM Auto-Configuration - Registers the DSL-JSON-backed BodyDeserializer for the PATCH stack.
+
+| `configuration-spring-dsljson-serializer`
+| Ultima Nexus JVM Auto-Configuration - Registers DSL-JSON serializer beans for Spring Boot.
+
+| `configuration-spring-event-async`
+| Ultima Nexus JVM Auto-Configuration - Registers the asynchronous domain-event executor from ultima-nexus.events.async.*: the named ultimaNexusEventExecutor bean (virtual-thread-backed by default, MDC-propagating) that off-thread @Async event listeners reference, plus @EnableAsync.
+
+| `configuration-spring-event-broker`
+| Ultima Nexus JVM Auto-Configuration - Selects the domain-event delivery backend from ultima-nexus.events.backend: the in-process Spring publisher (default), the transactional outbox, Kafka, or RabbitMQ. The serialized payload reuses the application's chosen serializer through the EventMessageMapper.
+
+| `configuration-spring-event-consumer`
+| Ultima Nexus JVM Auto-Configuration - Message-driven input: registers the default InboundEventMessageMapper so generated message consumers rebuild models through the application's chosen serializer. The consumers bind to a broker through Spring Cloud Stream, so Kafka or RabbitMQ is a runtime binder choice.
+
+| `configuration-spring-event`
+| Ultima Nexus JVM Auto-Configuration - Registers the domain-event runtime from ultima-nexus.events.*: the default in-process EventPublisherPort backed by Spring's ApplicationEventPublisher, conditional on the absence of an application-supplied publisher so a broker backend can take over.
+
+| `configuration-spring-export`
+| Ultima Nexus JVM Auto-Configuration - Export backends: registers each ExportPort renderer that is on the classpath as a bean, so the generated export controller can select one by format and an application ships only the document libraries for the formats it offers.
+
+| `configuration-spring-featureflag`
+| Ultima Nexus JVM Auto-Configuration - Feature-flag auto-config: exposes the ultima-nexus.feature-flags.* properties an operator retunes per environment, wires the configuration-backed provider as the zero-infrastructure default, steps aside for a managed backend when one is present, and adds the reactive peer plus the tenant-aware evaluation subject.
+
+| `configuration-spring-file`
+| Ultima Nexus JVM Auto-Configuration - Selects the file-storage backend from ultima-nexus.file.provider: the default local-filesystem FileStoragePort rooted at a configured base path, or an S3-compatible object store reached through an endpoint override. Each backend is conditional on its classes being present and on the absence of an application-supplied port so a custom implementation can take over. Also registers the ffmpeg image renderer behind @ImageRenditions attachments when its module is present, configured from ultima-nexus.file.image.ffmpeg.*, and the ffmpeg audio renderer behind audio rendition derivations, configured from ultima-nexus.file.audio.ffmpeg.*, and the per-kind tuning (concurrency, deadline, retry) of generated background derivation jobs from ultima-nexus.file.derivation.jobs. Registers the files reconcile command when file-reconcile is present, wired to the active storage backend's inventory and the application's JDBC or R2DBC client.
+
+| `configuration-spring-filter`
+| Ultima Nexus JVM Auto-Configuration - Filter runtime properties wiring (criterion-list cap, IN-clause cardinality cap), aggregate-executor and filtered-write holder bridges to Spring's EntityManagerFactory.
+
+| `configuration-spring-frontend`
+| Ultima Nexus JVM Auto-Configuration - Binds the ultima-nexus.frontend.* theme and backend selection and exposes the resolved UiTheme bean for the generated Vaadin and htmx views, so a monorepo application themes its generated frontend with no code while a custom UiTheme bean takes over, plus the UiViewerSource that tells the generated views who is looking, read from the security context.
+
+| `configuration-spring-graphql`
+| Ultima Nexus JVM Auto-Configuration - GraphQL surface: registers the framework exception resolvers that classify a failure for both the data-fetcher and subscription seams, ordered behind Spring for GraphQL's security resolver so a method-security refusal is reported as UNAUTHORIZED or FORBIDDEN, the ConnectionAssembler backing cursor pagination, and the subscription bridge, so a generated GraphQL resolver needs no hand-wiring.
+
+| `configuration-spring-grpc-security`
+| Ultima Nexus JVM Auto-Configuration - gRPC security: the Spring gRPC authentication interceptor that authenticates every call with the same bearer tokens the HTTP chain accepts, enforces each secured entity's role matrix per procedure, and denies what it was not told about.
+
+| `configuration-spring-grpc`
+| Ultima Nexus JVM Auto-Configuration - Translates the ultima-nexus.grpc.* keys (server port, reflection) into the Spring gRPC server settings, so an application configures the generated gRPC transport without writing a raw spring.grpc.* key.
+
+| `configuration-spring-hateoas`
+| Ultima Nexus JVM Auto-Configuration - HATEOAS hypermedia support (HAL + HAL-FORMS), per-request link prefix resolver, and link-contribution discovery wiring.
+
+| `configuration-spring-history-jpa`
+| Ultima Nexus JVM Auto-Configuration - Relational audit-history store: registers the JDBC-backed store fulfilling both history ports, the initializer provisioning the shared trail table, and the codec binding the recorded state to the application's own serializer.
+
+| `configuration-spring-history-r2dbc`
+| Reactive R2DBC audit-history auto-configuration: wires the R2dbcHistoryStore, the reactive recording bridge appending one revision per committed reactive write, the schema initializer provisioning the shared entity_history table, and the disclosing reactive read port applying the caller's field restrictions to every revision — so a WebFlux application records and reads its audit trail with no hand-wiring.
+
+| `configuration-spring-history`
+| Ultima Nexus JVM Auto-Configuration - Audit history: merges every generated audited-entity contribution into one registry, registers the bridge recording a revision per committed change, and wraps the read port so a caller's field restrictions apply to a trail exactly as they do to the entity.
+
+| `configuration-spring-http`
+| Ultima Nexus JVM Auto-Configuration - Registers the outbound HTTP-client runtime from ultima-nexus.http.*: the default RestClient-backed HttpClientPort and WebClient-backed ReactiveHttpClientPort with per-service base URL and timeouts, conditional on the absence of an application-supplied client so a different HTTP backend can take over.
+
+| `configuration-spring-jackson-patch`
+| Ultima Nexus JVM Auto-Configuration - Registers the Jackson-backed BodyDeserializer for the PATCH stack.
+
+| `configuration-spring-jackson-serializer`
+| Ultima Nexus JVM Auto-Configuration - Registers Jackson serializer beans for Spring Boot.
+
+| `configuration-spring-job-jdbc`
+| Relational durable background-job wiring: when the application declares a JobHandler and defines a data source, provisions the job table and publishes the JDBC store, the JobQueuePort producers and clients call, and the JobWorker running every declared kind — the worker switched off with ultima-nexus.job.worker.enabled=false on an instance that only enqueues.
+
+| `configuration-spring-job-r2dbc`
+| Reactive durable background-job wiring: when the application declares a ReactiveJobHandler and defines an R2DBC connection factory, provisions the job table and publishes the R2DBC store, the ReactiveJobQueuePort producers and clients call, and the ReactiveJobWorker running every declared kind on a bounded scheduler — the worker switched off with ultima-nexus.job.worker.enabled=false on an instance that only enqueues.
+
+| `configuration-spring-job`
+| Durable background-job settings: binds ultima-nexus.job.* (poll interval, start delay, lease grace, retention, shutdown grace) into the JobWorkerSettings every relational or reactive job worker reads, independent of the store backend.
+
+| `configuration-spring-jpa-auditing`
+| Ultima Nexus JVM Auto-Configuration - Enables Spring Data JPA auditing (@CreatedDate, @LastModifiedDate).
+
+| `configuration-spring-jpa-batching`
+| Ultima Nexus JVM Auto-Configuration - Sets Hibernate JDBC batching defaults (batch_size, order_inserts, order_updates, batch_versioned_data).
+
+| `configuration-spring-jpa-runtime`
+| Ultima Nexus JVM Auto-Configuration - Sets JPA persistence-runtime defaults (open-in-view=false).
+
+| `configuration-spring-logging`
+| Ultima Nexus JVM Auto-Configuration - Registers the framework LoggingObservationHandler, LoggingContext, per-request MdcCorrelationIdFilter, and authenticated-user tracing filter behind runtime toggles.
+
+| `configuration-spring-messaging`
+| Ultima Nexus JVM Auto-Configuration - Translates ultima-nexus.messaging.functions into spring.cloud.function.definition, so an application names the generated message consumers it binds without writing a raw Spring Cloud Function key.
+
+| `configuration-spring-migration`
+| Ultima Nexus JVM Auto-Configuration - Points Flyway/Liquibase at the generated migration location, and refuses to start an application whose migrations would silently not run.
+
+| `configuration-spring-mvc-async`
+| Ultima Nexus JVM Auto-Configuration - Registers the asynchronous operation runtime: an AsyncJobStore (in-memory default, Redis when selected by ultima-nexus.async.store), the AsyncOperationDispatcher on the managed virtual-thread executor, and the job-status controller, all gated on ultima-nexus.async.enabled (default true).
+
+| `configuration-spring-mvc-idempotency`
+| Ultima Nexus JVM Auto-Configuration - Registers the @Idempotent-aware IdempotencyKeyFilter and a default Caffeine-backed IdempotencyStore (10 minute TTL, 10 000 entries) so retry-safe write endpoints honour the draft-ietf-httpapi-idempotency-key-header-08 contract out of the box.
+
+| `configuration-spring-mvc-rate-limit`
+| Ultima Nexus JVM Auto-Configuration - Registers rate-limit enforcement on the servlet stack: the @RateLimited-aware RateLimitInterceptor, the default USER / API_KEY / IP / TENANT key resolver, the RFC 9457 problem-body writer, and a filter ahead of Spring Security enforcing the route limits. Active only in a servlet web application; the bucket backend, trusted-proxy rule, route limits and throttle cap come from the stack-neutral rate-limit auto-configuration it orders after.
+
+| `configuration-spring-naturalid`
+| Ultima Nexus JVM Auto-Configuration - Natural-id lookup runtime wiring: the NaturalIdExecutorHolder bridge that connects the application's EntityManagerFactory to the business-key repository fragment.
+
+| `configuration-spring-notification`
+| Ultima Nexus JVM Auto-Configuration - Registers the notification channel backends from ultima-nexus.notification.*: the mail backend fulfilling the vendor-neutral NotificationPort over the application's configured mail transport, conditional on the absence of an application-supplied port so a different channel backend can take over.
+
+| `configuration-spring-observation`
+| Ultima Nexus JVM Auto-Configuration - Registers the framework observation aspect, convention, and operation-selection predicate with a runtime toggle.
+
+| `configuration-spring-openapi`
+| Ultima Nexus JVM Auto-Configuration - Springdoc OpenAPI auto-config: registers an OpenAPI bean consuming ultima-nexus.openapi.* properties so springdoc-openapi serves a complete spec on /v3/api-docs out of the box, with the framework's @Tag emission already on every generated controller.
+
+| `configuration-spring-ownership-relational`
+| Row-ownership wiring for the relational backends: publishes the resolver a generated R2DBC or JDBC adapter narrows every read with, so an entity declaring @OwnedBy serves each subject only its own rows and the shared ones its policy publishes.
+
+| `configuration-spring-pagination`
+| Ultima Nexus JVM Auto-Configuration - Pagination argument resolver and runtime properties wiring.
+
+| `configuration-spring-patch`
+| Ultima Nexus JVM Auto-Configuration - PATCH parsers, content-type negotiator, and runtime properties wiring.
+
+| `configuration-spring-persistence`
+| Ultima Nexus JVM Auto-Configuration - Registers the persistence-behavior runtime: the bean post-processor that wraps each generated output-port bean with the retry, read-replica-routing, and port-metrics behaviors its @PersistencePolicy selected, resolving the named policy's values from ultima-nexus.persistence.*. A read replica routes side-effect-free reads to a secondary datasource; every behavior is gated on ultima-nexus.persistence.enabled (default true).
+
+| `configuration-spring-privacy-jpa`
+| Relational data-privacy wiring: provisions the per-subject key table, publishes the JDBC key store a crypto-shred destroys keys through, and the trail eraser that clears a subject's recorded audit values — each conditional on the application actually defining a data source.
+
+| `configuration-spring-privacy-r2dbc`
+| Reactive data-privacy wiring: publishes the reactive per-subject key store a crypto-shred destroys keys through and the reactive trail eraser, each conditional on the application actually defining a connection factory.
+
+| `configuration-spring-privacy`
+| Data-privacy wiring: publishes the SubjectErasureOrchestrator driving every generated per-entity contribution in graph order, wrapped in the disclosing port that applies the caller's field restrictions so the privacy endpoint cannot be used to read around them.
+
+| `configuration-spring-projection`
+| Ultima Nexus JVM Auto-Configuration - Projection ?fields= argument resolver, on-the-fly resolver, and registries lookup wiring.
+
+| `configuration-spring-rate-limit`
+| Ultima Nexus JVM Auto-Configuration - Stack-neutral token-bucket rate limiting shared by the Spring MVC and Spring WebFlux auto-configurations: binds ultima-nexus.rate-limit.*, registers the BucketProvider backend selected by ultima-nexus.rate-limit.backend (an in-memory Caffeine cache by default, or a shared Redis store over Bucket4j's Lettuce compare-and-swap proxy manager), the trusted-proxy rule for caller addresses, the route limits declared under ultima-nexus.rate-limit.routes or contributed as RouteRateLimit beans, and the throttle cap. Brings no servlet or reactive type onto the classpath.
+
+| `configuration-spring-resilience`
+| Ultima Nexus JVM Auto-Configuration - Inbound resilience: binds the ultima-nexus.resilience.* policy values, resolves each entity's named policy, and registers the bean post-processor that guards every generated service so one concurrency bound and call budget protect every input transport at once.
+
+| `configuration-spring-runtime`
+| Ultima Nexus JVM Auto-Configuration - Sets Spring application-runtime defaults (virtual threads, and HTTP/2 when the server terminates TLS).
+
+| `configuration-spring-saga`
+| Ultima Nexus JVM Auto-Configuration - Saga orchestration: registers the coordinator running compensating transactions and the saga log recording their progress — relational when a data source is present so an interrupted saga can be resumed, in-memory otherwise.
+
+| `configuration-spring-schedule`
+| Ultima Nexus JVM Auto-Configuration - Scheduling auto-config: wires the Spring TaskScheduler backend behind the neutral scheduling port and exposes the ultima-nexus.schedule.* properties that let an operator retune a declared cadence per environment, plus the optional ShedLock cluster-lock backend that makes a clustered schedule fire once across the cluster when a ShedLock LockProvider is present.
+
+| `configuration-spring-security-filter-chain`
+| Ultima Nexus JVM Auto-Configuration - Opt-in SecurityFilterChain with hardened defaults (stateless JWT, HSTS, X-Frame-Options DENY, Content-Security-Policy, CSRF off).
+
+| `configuration-spring-security`
+| Ultima Nexus JVM Auto-Configuration - Wires Spring Security implementations of the SecurityContextAccessor and FieldAuthorizer SPIs with runtime toggle.
+
+| `configuration-spring-statemachine`
+| Ultima Nexus JVM Auto-Configuration - Registers the relational TransitionHistoryPort backend for @StateMachine(history = true), backing off when the application supplies its own audit-trail port.
+
+| `configuration-spring-tenancy`
+| Ultima Nexus JVM Auto-Configuration - Registers the multi-tenancy runtime from ultima-nexus.tenancy.*: the thread-local TenantContext, the header tenant filter ordered ahead of CORS and security or the claim tenant filter placed inside Spring Security's filter chain after authentication, the cache-SPI accessor that activates tenant-scoped cache isolation, the gRPC server interceptor that binds each call's tenant when a gRPC server is present, the Hibernate row-level resolver and schema-per-tenant connection provider when Hibernate is present, and the observation filter that stamps the active tenant as a dimension when Micrometer is present.
+
+| `configuration-spring-validation`
+| Ultima Nexus JVM Auto-Configuration - Spring-bean-aware Jakarta Bean Validation (LocalValidatorFactoryBean) with runtime toggle, and the CommandValidator the generated message consumers and command-line commands check their models with.
+
+| `configuration-spring-web-dsljson-serializer`
+| Ultima Nexus JVM Auto-Configuration - DSL-JSON message converter setup for Spring Web.
+
+| `configuration-spring-web-flux-path`
+| Ultima Nexus JVM Auto-Configuration - Mounts the reactive REST API under a configurable prefix (ultima-nexus.web.api-prefix, default /api) via a WebFluxConfigurer applied only to the application's own @RestController beans, so the JSON API and the generated frontend (Vaadin at root, htmx under /ui) never share a path. The reactive peer of the servlet-stack web-path auto-configuration.
+
+| `configuration-spring-web-mvc-dsljson-serializer`
+| Ultima Nexus JVM Auto-Configuration - DSL-JSON message converter setup for Spring MVC.
+
+| `configuration-spring-web-mvc-exception`
+| Ultima Nexus JVM Auto-Configuration - RFC 9457 problem-detail wiring (ProblemTypeResolver, ValidationProblemDetailFactory) and runtime properties.
+
+| `configuration-spring-web-mvc-path`
+| Ultima Nexus JVM Auto-Configuration - Mounts the REST API under a configurable prefix (ultima-nexus.web.api-prefix, default /api) via a WebMvcConfigurer applied only to the application's own @RestController beans, so the JSON API and the generated frontend (Vaadin at root, htmx under /ui) never share a path. The resolved prefix is the single source the security rules and hypermedia links read.
+
+| `configuration-spring-web-path`
+| The transport-neutral web-path properties (ultima-nexus.web.api-prefix, default /api) that say where the REST API mounts. Carries no web-stack dependency, so the servlet and reactive path auto-configurations, the security filter chain, and the hypermedia links all read one source of truth without any of them forcing Spring MVC or WebFlux onto a consumer's classpath.
+
+| `configuration-spring-webflux-bulk`
+| Ultima Nexus JVM Auto-Configuration - Reactive bulk wiring: registers the item-validation advice of the reactive bulk endpoints on top of the stack-neutral bulk core (properties, Prefer parser, safety validator, response encoder).
+
+| `configuration-spring-webflux-deprecation`
+| Ultima Nexus JVM Auto-Configuration - Registers the @DeprecatedApi-aware WebFilter that emits RFC 9745 Deprecation, RFC 8594 Sunset and RFC 8288 Link successor-version response headers on the reactive stack, where a HandlerInterceptor is never invoked. The ultima-nexus.openapi.deprecation.enabled switch is the one the servlet auto-configuration reads, so both stacks are turned off the same way.
+
+| `configuration-spring-webflux-dsljson-serializer`
+| Ultima Nexus JVM Auto-Configuration - DSL-JSON codec setup for Spring WebFlux.
+
+| `configuration-spring-webflux-exception`
+| Ultima Nexus JVM Auto-Configuration - Reactive WebFlux exception handling: registers the reactive @RestControllerAdvice that maps the framework's BaseException subclasses (including TransitionRejectedException) to RFC 9457 problem-detail responses with the correct HTTP status on the non-blocking WebFlux stack. Backs off when the application supplies its own handler.
+
+| `configuration-spring-webflux-logging`
+| Ultima Nexus JVM Auto-Configuration - Reactive WebFlux correlation id: registers the WebFilter that carries the per-request id on the Reactor context, and the accessor that surfaces it to thread-scoped logging, so a non-blocking request logs as one story across every thread it touches. Carries no servlet dependency.
+
+| `configuration-spring-webflux-messaging`
+| Ultima Nexus JVM Auto-Configuration - Reactive message-driven output: registers the default in-process ReactiveEventPublisherPort so a generated reactive messaging output adapter (a database-free reactive producer) has a non-blocking publisher to inject. Backs off when the application supplies its own reactive publisher.
+
+| `configuration-spring-webflux-pagination`
+| Ultima Nexus JVM Auto-Configuration - Reactive WebFlux pagination: registers the framework's reactive page-request argument resolver so a WebFlux controller can declare a FindAllQuery parameter and receive the request's pagination, ordering, and fetch plan. Carries no servlet dependency, so a reactive application never has Spring MVC pulled onto its classpath.
+
+| `configuration-spring-webflux-rate-limit`
+| Ultima Nexus JVM Auto-Configuration - Registers the @RateLimited-aware WebFilter that enforces rate limits on the reactive stack, where a HandlerInterceptor is never invoked, plus the reactive USER / API_KEY / IP / TENANT key resolver. The policy, window and BucketProvider backend selected by ultima-nexus.rate-limit.backend come from the stack-neutral rate-limit auto-configuration the Spring MVC module shares, so both stacks enforce the same limits and refuse a caller identically, and no servlet type reaches a reactive classpath.
+
+| `configuration-spring-webflux-service`
+| Ultima Nexus JVM Auto-Configuration - Reactive services: registers the write-transaction seam every generated reactive service opens its transactions through, bound to the application's ReactiveTransactionManager when there is one and passing writes through unchanged when there is not.
+
+| `configuration-spring-webhook-jpa`
+| Relational managed-webhook wiring: provisions the subscription and delivery tables at startup and publishes the stores that hold the endpoints consumers registered and what each event is owed to them — conditional on the application actually defining a data source.
+
+| `configuration-spring-webhook-r2dbc`
+| Non-blocking managed-webhook wiring: publishes the reactive subscription registry, delivery record and their tables over the application's reactive connection factory (no Spring Data R2DBC DatabaseClient bean needed), then the dispatcher, the pipeline, the bridge offering each committed domain event to it and the poll draining what has come due, so one event fans out to many endpoints without holding a thread per subscriber.
+
+| `configuration-spring-webhook`
+| Managed-webhook wiring: publishes the Standard Webhooks signer, the dispatcher on a RestClient every application RestClientCustomizer reaches, the configured retry schedule, the delivery pipeline, the bridge offering domain events to it and the poll that attempts what has come due — each independent of where subscriptions are stored, so a relational or reactive backend contributes only its own stores.
+
+|===
+
+== Starters
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `starter-spring-account-reactive`
+| Local accounts for the reactive stack. One dependency that gives a WebFlux application its own sign-in: the sign-in, refresh, sign-out, registration, address confirmation, password recovery and change, username and address change, re-authentication and deletion routes under ultima-nexus.account.web.path, the R2DBC stores of the account tables (selected with `account` in ultimanexus.migration.frameworkTables), the rotating refresh tokens with reuse detection, the ver claim check that revokes access tokens, the purge of expired tokens, the per-address rate limit and the mail transport. Kept separate from the servlet starter so a reactive application never needs Spring MVC or the Servlet API on its classpath.
+
+| `starter-spring-account`
+| Local accounts for the servlet stack. One dependency that gives a Spring MVC application its own sign-in: the sign-in, refresh, sign-out, registration, address confirmation, password recovery and change, username and address change, re-authentication and deletion routes under ultima-nexus.account.web.path, the JDBC stores of the account tables (selected with `account` in ultimanexus.migration.frameworkTables), the rotating refresh tokens with reuse detection, the ver claim check that revokes access tokens, the purge of expired tokens, the per-address rate limit and the mail transport. Every request waits for the account services on its own thread for at most ultima-nexus.account.web.call-timeout. The application supplies the data source and its driver. A reactive application uses the reactive account starter instead, which needs neither Spring MVC nor the Servlet API.
+
+| `starter-spring-ai`
+| Pre-wires Spring AI as the @CallAi backend: pulls in the framework's AI auto-configuration and the Spring AI BOM so the generated AI output adapters get a ChatClient-backed completion / structured port, an embedding port, and a vector-store port. Application adds its chosen spring-ai-starter-model-<provider> (and configures spring.ai.<provider>.*) and uses @CallAi on entities.
+
+| `starter-spring-api-admin`
+| Opt-in operator routes for the servlet and the reactive stack. Pulls in the admin auto-config: list the registered schedules and run one now, show the AI quota status and the background-job counts per state. A route group exists only when ultima-nexus.admin.<group>.role (schedules, ai-quota, jobs) names the role that may call it, so adding the starter exposes nothing by itself. Spring Security must be on the classpath; the capability a group reports on (schedules, AI quota, job queue) comes from its own starter. Deliberately free of starter-spring-base: that one is the servlet/JPA stack and would flip a reactive application to a servlet web application.
+
+| `starter-spring-api-feature-flag-reactive`
+| Opt-in feature flags for the reactive stack. The WebFlux peer of the servlet feature-flag starter: pulls in the @FeatureGated-aware WebFilter, the reactive tenant propagation the gate evaluates against, and the feature-flag auto-config, so a gated reactive endpoint answers 404 Not Found while its flag is off. Kept separate from the servlet starter so a reactive application never needs Spring MVC or the Servlet API on its classpath.
+
+| `starter-spring-api-feature-flag`
+| Opt-in feature flags for the servlet stack. Pulls in the @FeatureGated-aware interceptor and the feature-flag auto-config, so an entity's @FeatureFlag closes its endpoints with 404 Not Found while the flag is off and the generated UI stops offering the gated controls. Rules live in ultima-nexus.feature-flags.flags.<name>.* (enabled, tenants, rollout-percentage) and are re-read per request; add the OpenFeature module to evaluate through a managed provider instead.
+
+| `starter-spring-api-openapi-reactive`
+| Pre-wires the framework's OpenAPI 3.1 surface on the reactive stack: pulls in springdoc-openapi-starter-webflux-ui (the spec on /v3/api-docs and Swagger UI), the framework's OpenAPI auto-config (the ultima-nexus.openapi.* properties) and the WebFilter that emits the RFC 9745 Deprecation, RFC 8594 Sunset and RFC 8288 Link headers of a deprecated entity. The WebFlux peer of starter-spring-api-openapi: no Spring MVC or Servlet API reaches a reactive application's classpath.
+
+| `starter-spring-api-openapi`
+| Pre-wires the framework's OpenAPI 3.1 surface: pulls in springdoc-openapi-starter-webmvc-ui (drags in Swagger Core + Swagger UI + spec serving on /v3/api-docs) and the framework's OpenAPI auto-config. Application adds this starter and gets a complete spec out of the box, with the framework's @Tag emission already on every generated controller; the ultima-nexus.openapi.* properties tune the info block.
+
+| `starter-spring-api-rate-limit-reactive`
+| Opt-in token-bucket rate limiting (Bucket4j) for the reactive stack. The WebFlux peer of the servlet rate-limit starter: pulls in the @RateLimited-aware WebFilter, the route WebFilter ahead of Spring Security, the rate-limit auto-config, and the in-memory Caffeine backend, so an entity's @RateLimit is enforced with the same 429 + Retry-After + IETF RateLimit-* headers + RFC 9457 body as on the servlet stack. Kept separate from the servlet starter so a reactive application never needs Spring MVC or the Servlet API on its classpath. For clustered deployments add the Bucket4j Lettuce module and set ultima-nexus.rate-limit.backend=redis to share bucket state across instances.
+
+| `starter-spring-api-rate-limit`
+| Opt-in token-bucket rate limiting (Bucket4j) for the servlet stack. Pulls in the @RateLimited-aware RateLimitInterceptor, the route filter ahead of Spring Security, the rate-limit auto-config, and the in-memory Caffeine backend so an entity's @RateLimit is enforced out of the box (429 Too Many Requests + Retry-After + IETF RateLimit-* headers + RFC 9457 body). A reactive application uses the reactive rate-limit starter instead, which enforces the same declaration without Spring MVC or the Servlet API. For clustered deployments add the Bucket4j Lettuce module and set ultima-nexus.rate-limit.backend=redis to share bucket state across instances.
+
+| `starter-spring-api`
+| API family: aggregates the API-surface leaves (OpenAPI 3.1 spec + Swagger UI, Bucket4j rate limiting, and feature flags) so a consumer adopts the documented, rate-limited, flag-gated REST-API surface with one dependency.
+
+| `starter-spring-classic-backend`
+| CLASSIC BACKEND: an opinionated, backend-only Spring MVC REST API on the traditional stack (Spring MVC + JPA/Hibernate + Jackson) with PostgreSQL, security, tenancy, validation, auditing, and CORS pre-wired. One dependency for a full classic REST backend; no frontend.
+
+| `starter-spring-classic-fullstack`
+| CLASSIC FULLSTACK: the classic backend plus a generated frontend (Vaadin full + htmx partial). One dependency for a full classic web application.
+
+| `starter-spring-performance-backend`
+| PERFORMANCE BACKEND: a backend-only stack assembled from the fastest option at every layer — non-blocking WebFlux + R2DBC over Netty, and reflection-free DSL-JSON serialization — with security, validation, and CORS pre-wired. One dependency for the highest-throughput REST backend the framework offers; no frontend.
+
+| `starter-spring-performance-fullstack`
+| PERFORMANCE FULLSTACK: the performance backend (non-blocking WebFlux + R2DBC with reflection-free DSL-JSON serialization) plus a generated frontend (Vaadin full + htmx partial). One dependency for the highest-throughput full web application the framework offers.
+
+| `starter-spring-reactive-backend`
+| REACTIVE BACKEND: an opinionated, backend-only non-blocking stack (Spring WebFlux + R2DBC + reactive serialization) with security, validation, and CORS pre-wired. One dependency for a full reactive REST backend; no frontend.
+
+| `starter-spring-reactive-fullstack`
+| REACTIVE FULLSTACK: the reactive backend plus a generated frontend (Vaadin full + htmx partial). One dependency for a full reactive web application.
+
+| `starter-spring-relational-backend`
+| RELATIONAL BACKEND: the classic Spring MVC REST backend on a relational store that is not JPA (Spring Data JDBC or jOOQ), with security, tenancy, validation and CORS pre-wired and no JPA, Hibernate or Spring Data JPA jar on the classpath. Add starter-spring-persistence-jdbc or starter-spring-persistence-jooq next to it for the store's own runtime.
+
+| `starter-spring-base`
+| Spring MVC REST API, hexagonal architecture pre-wired. Persistence-neutral: it carries no JPA, Hibernate or Spring Data JPA jar; add starter-spring-persistence-jpa for JPA, or starter-spring-persistence-jdbc / -jooq for a relational store without it.
+
+| `starter-spring-cache-caffeine`
+| Pre-wires the framework's cache layer over Caffeine: pulls in the Spring Cache abstraction, the Caffeine provider, the framework's vendor-neutral Spring Cache bridge, and both cache auto-configs (vendor-neutral + Caffeine-specific). Application sets spring.cache.type=caffeine (or omits it — auto-detected) and uses @Cached on entities; per-region TTL / max-size honoured via ultima-nexus.cache.* properties.
+
+| `starter-spring-cache-hybrid`
+| Pre-wires the framework's hybrid two-tier cache (Caffeine near + Redis far + Redis pub/sub cross-node invalidation). Pulls in the Caffeine + Redis adapters, the hybrid TwoTierCacheManager, all three cache auto-configs (vendor-neutral + Caffeine + Redis + hybrid), Spring Cache, Spring Data Redis (Lettuce). Application sets ultima-nexus.cache.hybrid.enabled=true to opt in; the hybrid becomes the @Primary CacheManager.
+
+| `starter-spring-cache-redis`
+| Pre-wires the framework's cache layer over Redis: pulls in the Spring Cache abstraction, Spring Data Redis (Lettuce driver), the framework's vendor-neutral Spring Cache bridge, and both cache auto-configs (vendor-neutral + Redis-specific). Application sets spring.cache.type=redis (or omits it — auto-detected) and uses @Cached on entities; per-region TTL honoured via ultima-nexus.cache.* properties.
+
+| `starter-spring-cache`
+| Cache family: aggregates every cache backend leaf (Caffeine, Redis, and the hybrid two-tier) so a consumer adopts the whole caching capability with one dependency and selects the active backend via spring.cache.type / ultima-nexus.cache.* at runtime.
+
+| `starter-spring-event-kafka`
+| Pre-wires Kafka as the domain-event delivery backend: pulls in Spring for Apache Kafka, Spring Boot's Kafka auto-config, and the framework's Kafka publisher. Application sets ultima-nexus.events.backend=kafka and spring.kafka.* and uses @Events on entities.
+
+| `starter-spring-event-rabbitmq`
+| Pre-wires RabbitMQ as the domain-event delivery backend: pulls in Spring AMQP, Spring Boot's RabbitMQ auto-config, and the framework's RabbitMQ publisher. Application sets ultima-nexus.events.backend=rabbitmq and spring.rabbitmq.* and uses @Events on entities.
+
+| `starter-spring-event`
+| Event family: aggregates every domain-event delivery backend leaf (Kafka and RabbitMQ) so a consumer adopts the whole event-publishing capability with one dependency and selects the active backend via ultima-nexus.events.backend at runtime.
+
+| `starter-spring-file-audio-ffmpeg`
+| Audio renditions rendered by ffmpeg. One dependency for AudioRenditionDerivation: the neutral AudioRenditionPort the derivation calls, its Spring wiring, and the ffmpeg renderer that checks an upload is audio and encodes each streamable AAC-in-MP4 rendition in a fenced child process, bounded in time, input duration and output size. Needs ffmpeg and ffprobe on the host; point ultima-nexus.file.audio.ffmpeg.executable at ffmpeg when it is not on the PATH. Add it beside the storage starter (starter-spring-file-local or -s3).
+
+| `starter-spring-file-image-ffmpeg`
+| Image renditions rendered by ffmpeg. One dependency for @ImageRenditions: the neutral ImageRenditionPort the generated derivations call, its Spring wiring, and the ffmpeg renderer that crops, scales and encodes each rendition in a fenced child process. Needs ffmpeg on the host - 8 or later to read HEIC and AVIF uploads; point ultima-nexus.file.image.ffmpeg.executable at it when it is not on the PATH. Add it beside the storage starter (starter-spring-file-local or -s3).
+
+| `starter-spring-file-local`
+| File attachments stored on the server's own filesystem. One dependency for the whole @StoreFile surface: the neutral file contract the generated attachment endpoints are written against, its Spring wiring, the local-filesystem backend that holds the bytes, and the 'files reconcile' command with the command-line runtime that runs it. Point ultima-nexus.file.base-path at the directory to store them under; moving to another backend later swaps this starter and nothing else.
+
+| `starter-spring-file-s3`
+| File attachments stored in an S3-compatible object store. One dependency for the whole @StoreFile surface: the neutral file contract the generated attachment endpoints are written against, its Spring wiring, the S3 backend that holds the bytes, and the 'files reconcile' command with the command-line runtime that runs it.
+
+| `starter-spring-file`
+| File-storage family: aggregates every @StoreFile backend leaf (local filesystem and S3) the ffmpeg renderer behind @ImageRenditions and the one behind audio renditions, so a consumer adopts the whole file-attachment capability with one dependency. A consumer normally picks ONE backend leaf; this family is for build setups that select the store per environment.
+
+| `starter-spring-gateway`
+| One dependency for a generated API gateway: pulls in the reactive Spring Cloud Gateway server alongside the framework's service-discovery runtime, so a @GenerateGateway application routes each declared path prefix to a logical backend service resolved through the registry. Reactive by design — a gateway spends its life waiting on downstream I/O.
+
+| `starter-spring-service-discovery`
+| Opt-in service discovery and centralized configuration: pulls in the framework's discovery runtime plus Spring Cloud Commons and LoadBalancer, so a @CallHttp logical service name resolves to a live registry instance and the application reads its configuration from a central source. Application adds this starter and one registry starter (Consul, Eureka, or Kubernetes); defaults win only where the user has not set them.
+
+| `starter-spring-messaging-kafka`
+| Pre-wires Kafka as the message-driven input binder: pulls in Spring Cloud Stream and its Kafka binder so the generated message consumers bind to Kafka topics. Application names the bound functions in spring.cloud.function.definition, sets the Kafka binder destinations, and uses @ExposeMessaging on entities.
+
+| `starter-spring-messaging-rabbitmq`
+| Pre-wires RabbitMQ as the message-driven input binder: pulls in Spring Cloud Stream and its RabbitMQ binder so the generated message consumers bind to RabbitMQ destinations. Application names the bound functions in spring.cloud.function.definition, sets the Rabbit binder destinations, and uses @ExposeMessaging on entities.
+
+| `starter-spring-messaging`
+| Messaging family: aggregates every message-driven input binder leaf (Kafka and RabbitMQ) so a consumer adopts the whole messaging-input capability with one dependency and selects the active binder via the Spring Cloud Stream destinations at runtime.
+
+| `starter-spring-migrations-flyway`
+| Opt-in Flyway database migrations. Pulls in the Spring Boot Flyway starter and the PostgreSQL dialect module so the migrations generated from your annotated entities run at startup. Spring Boot 4 modularized its auto-configuration, so the bare flyway-core dependency no longer activates Flyway; this starter wires the migration runner for you. The generated scripts live under classpath:/META-INF/db/migration, which the framework's auto-config points spring.flyway.locations at by default.
+
+| `starter-spring-migrations-liquibase`
+| Opt-in Liquibase database migrations. Pulls in the Spring Boot Liquibase starter so the changelog generated from your annotated entities runs at startup. Spring Boot 4 modularized its auto-configuration, so the bare liquibase-core dependency no longer activates Liquibase; this starter wires the migration runner for you. The generated changelog lives at classpath:/META-INF/db/changelog/db.changelog-master.sql, which the framework's auto-config points spring.liquibase.change-log at by default.
+
+| `starter-spring-migrations`
+| Migrations family: aggregates every schema-migration backend leaf (Flyway and Liquibase) so a consumer adopts the whole migration capability with one dependency. A consumer normally picks ONE backend leaf; this family is for build setups that select the runner per environment.
+
+| `starter-spring-notification`
+| Opt-in notifications over the vendor-neutral NotificationPort. Pulls in the notification auto-config and the mail backend, so configuring ultima-nexus.notification.mail.from is enough to send; without it a logging port is registered instead, so a declared send runs and stays visible rather than failing the context. Both stacks are covered: a reactive application also gets a ReactiveNotificationPort, which moves the blocking SMTP send off the event loop. The provider-REST channels (chat, SMS, push, webhook) stay opt-in behind their own modules, because each one needs its own provider credentials rather than a shared default.
+
+| `starter-spring-observability-json-logging`
+| Adds structured JSON console logging (ECS by default) via Spring Boot's built-in logging.structured.format encoder; no extra dependencies.
+
+| `starter-spring-observability-metrics`
+| Opt-in Prometheus metrics: pulls in Actuator and the Micrometer Prometheus registry so the framework's observation timer, per-operation business metrics, and backend health are exposed at /actuator/prometheus in OpenMetrics, and sets exemplar-friendly defaults so a metric sample links to its trace when the tracing starter is also present. Application adds this starter; defaults win only where the user has not set them.
+
+| `starter-spring-observability-tracing`
+| Opt-in distributed tracing: pulls in the OpenTelemetry bridge so Micrometer Tracing and Spring Boot place traceId / spanId into MDC automatically, and the framework's tracing auto-config that binds the authenticated principal as the ECS user.name MDC field. Application adds this starter, sets management.tracing.* as needed, and every log record carries trace, span, request, and user correlation.
+
+| `starter-spring-observability`
+| Observability family: aggregates the metrics (Prometheus), tracing (OpenTelemetry bridge), and structured JSON-logging leaves so a consumer adopts the whole observability capability — correlated metrics, traces, and logs — with one dependency.
+
+| `starter-spring-persistence-jdbc`
+| Spring Data JDBC persistence backend. Bundles the framework's JDBC persistence runtime (the JdbcQueryExecutor the generated JDBC output adapter delegates to) and Spring Boot's Spring Data JDBC starter, which auto-configures the JdbcAggregateTemplate over the application data source. Add it when an entity is annotated @PersistJdbc so its generated adapter has the JDBC runtime and a wired aggregate template at startup.
+
+| `starter-spring-persistence-jooq`
+| jOOQ persistence backend. Bundles the framework's jOOQ persistence runtime (the JooqQueryExecutor and JooqConditionFactory the generated jOOQ output adapter delegates to) and Spring Boot's jOOQ starter, which auto-configures the DSLContext over the application data source. Add it when an entity is annotated @PersistJooq so its generated adapter has the jOOQ runtime and a wired DSLContext at startup.
+
+| `starter-spring-persistence-jpa`
+| JPA persistence backend. Bundles Hibernate, Jakarta Persistence and Spring Data JPA with the framework's JPA runtime: the Specification-based filter, the entity-manager bridges for pagination, natural-id lookup and filtered writes, and the on-the-fly projection. Add it when an entity is annotated @PersistJpa (the classic archetypes already do). An application kept entirely on Spring Data JDBC, jOOQ or R2DBC does not add it and carries no JPA jar.
+
+| `starter-spring-serialization-dsljson-reactive`
+| Reactive serialization over DSL-JSON: a compile-time, reflection-free JSON stack that replaces Jackson's codecs on Spring WebFlux. Its encoder and decoder are registered as custom codecs, so they are consulted ahead of Jackson on both the request and the response path.
+
+| `starter-spring-serialization-dsljson`
+| Serialization over DSL-JSON: a compile-time, reflection-free JSON stack that replaces the default Jackson message conversion. Its converter is consulted ahead of Jackson, so adding this starter switches JSON serialization to DSL-JSON with Jackson kept only as a fallback; the generated DTOs carry compile-time converters automatically, so the request/response path runs without reflection.
+
+| `starter-spring-reactive`
+| Reactive Spring WebFlux REST API with R2DBC persistence, hexagonal architecture pre-wired. Bundles the reactive input and output ports, the reactive WebFlux service and controller base interfaces, and the R2DBC persistence runtime the generated reactive output adapter delegates to, together with Spring Boot's WebFlux and Data R2DBC starters, which auto-configure the reactive HTTP server, the R2dbcEntityTemplate, and the reactive transaction manager. Also bundles the reactive message-driven input runtime, the inbound message mapper, and the in-process reactive event publisher, so a @ExposeReactiveMessaging entity's generated reactive Function consumers (inbound) and reactive event publisher (outbound) have their collaborators wired (the Spring Cloud Stream binder is added per application). Add it when an entity is annotated @PersistR2dbc with @ExposeReactiveRest or @ExposeReactiveMessaging so its generated reactive stack has every collaborator wired at startup.
+
+| `starter-spring-functional-test`
+| Functional test bundle for Spring REST API applications with full-stack CRUD and exception test support using Testcontainers.
+
+| `starter-spring-integration-test`
+| Integration test bundle for Spring REST API applications with data, service, web, and exception test support.
+
+| `starter-spring-performance-test`
+| Performance test bundle for Spring REST API applications with adapter, Jackson, and endpoint benchmarks using JMH and Testcontainers.
+
+| `starter-spring-reactive-test`
+| Reactive test support. Adds Reactor's StepVerifier and the @WebFluxTest slice, which the generated unit and controller-slice tests of a reactive (WebFlux) application compile and run against. Declare it on a reactive application only: a blocking application neither needs nor gets it.
+
+| `starter-spring-test-base`
+| Aggregates every test-base module (vendor-neutral application contracts + Spring IT/FT interfaces) so a consumer can adopt the full test-base layer with one dependency.
+
+|===
+
+== Test Support
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `application-port-input-bulk-test`
+| Vendor-neutral test contracts for input-port bulk operations.
+
+| `application-port-input-filter-test`
+| Vendor-neutral test contracts for input filter ports.
+
+| `application-port-input-link-test`
+| Vendor-neutral test contracts for input link ports.
+
+| `application-port-input-pagination-test`
+| Vendor-neutral test contracts for input pagination ports.
+
+| `application-port-input-projection-test`
+| Vendor-neutral test contracts for input projection ports.
+
+| `application-port-input-readable-test`
+| Vendor-neutral test contracts for input-port read-side operations.
+
+| `application-port-input-writable-test`
+| Vendor-neutral test contracts for input-port write-side operations.
+
+| `application-port-output-bulk-test`
+| Vendor-neutral test contracts for bulk-side output ports.
+
+| `application-port-output-filter-test`
+| Vendor-neutral test contracts for filter-aware output ports.
+
+| `application-port-output-link-test`
+| Vendor-neutral test contracts for many-to-many link output ports.
+
+| `application-port-output-pagination-test`
+| Vendor-neutral test contracts for paginated output ports.
+
+| `application-port-output-projection-test`
+| Vendor-neutral test contracts for projection output ports.
+
+| `application-port-output-readable-test`
+| Vendor-neutral test contracts for read-side output ports.
+
+| `application-port-output-writable-test`
+| Vendor-neutral test contracts for write-side output ports.
+
+| `spring-account-functional-test`
+| Local account functional test suite: a client for every account route (native and browser, with a cookie jar and the fetch-metadata header), a notification port that captures the mailed codes, and the standard journeys - registration and confirmation, sign-in, refresh rotation with reuse detection and a single winner under concurrency, sign-out everywhere, password reset and change, address change with the report link, step-up before deletion, byte-identical answers that reveal nothing, the cookie flags and the cross-site refusal, and the per-address rate limit - for an application to run against its own configuration.
+
+| `spring-action-functional-test`
+| Business-action functional test interfaces (POST /\{id}/<action> per shape).
+
+| `spring-actuator-functional-test`
+| Spring Boot Actuator functional test interfaces (health, info).
+
+| `spring-aggregate-functional-test`
+| Aggregate functional test interfaces (scalar count, group-by buckets, filter composition).
+
+| `spring-ai-functional-test`
+| Outbound AI functional test support (a recording AI port stub so a @CallAi write path runs with no model reachable).
+
+| `spring-batch-functional-test`
+| Batch functional test interfaces (@BatchImport / @BatchExport file round-trip, @BatchLoad, @BatchDrain and @BatchJob run suites, plus the Kafka broker a drained application connects to).
+
+| `spring-cache-functional-test`
+| HTTP Cache-Control and /actuator/cachestats functional test interfaces.
+
+| `spring-cli-functional-test`
+| CLI functional test support (the in-process command-tree harness plus the command-line write assertion suite).
+
+| `spring-conditional-request-functional-test`
+| Conditional-request (RFC 7232 ETag / Last-Modified) functional test interfaces.
+
+| `spring-cors-functional-test`
+| CORS preflight functional test interfaces.
+
+| `spring-count-functional-test`
+| Count functional test interfaces (GET /count single-statement no-N+1).
+
+| `spring-disabled-operation-functional-test`
+| Functional test interfaces asserting @GenerateStack-disabled operations return 405.
+
+| `spring-events-functional-test`
+| Events functional test support (an after-commit @Events recorder stub plus the publish-after-commit assertion suite).
+
+| `spring-exception-functional-test`
+| Exception handler functional test interfaces.
+
+| `spring-expand-functional-test`
+| Expand functional test interfaces (?expand= fetch-graph, single-statement no-N+1).
+
+| `spring-frontend-functional-test`
+| Frontend functional test interfaces (htmx render + Vaadin data-binding, end-to-end).
+
+| `spring-fulltext-search-functional-test`
+| Full-text-search functional test interfaces (searchVectorMatches filter, _searchRank sort).
+
+| `spring-functional-test`
+| Base interfaces for Spring functional tests with real database.
+
+| `spring-graphql-functional-test`
+| GraphQL functional test support (the tester harness plus the query/mutation assertion suite a generated GraphQL surface must satisfy).
+
+| `spring-hateoas-functional-test`
+| HAL/HATEOAS functional test interfaces (_links, _embedded).
+
+| `spring-http-client-functional-test`
+| Outbound HTTP functional test support (a recording HttpClientPort stub so a @CallHttp write path runs with no downstream service, and a real WireMock downstream a @CallHttpReactive write path is proven against).
+
+| `spring-idempotency-functional-test`
+| Idempotency-Key (IETF draft) functional test interfaces.
+
+| `spring-jpa-functional-test`
+| The JPA part of the functional-test base: the entity-manager based database cleanup and the Hibernate statement counter. Only a JPA entity's generated functional test uses it; the base module itself carries no JPA type.
+
+| `spring-messaging-functional-test`
+| Messaging-transport functional test support (a Spring Cloud Stream TestChannelBinder harness plus the inbound write / patch / restore assertion suites for message-driven entities that publish no HTTP controller, plus the relay suites and published-event recorder for store-free entities that relay each command as an event).
+
+| `spring-named-projection-functional-test`
+| Named-projection functional test interfaces (@Queryable projections view endpoints).
+
+| `spring-observability-functional-test`
+| Observability functional test interfaces (Micrometer observation recorded for @Observed services).
+
+| `spring-on-the-fly-projection-functional-test`
+| On-the-fly projection functional test interfaces (?fields= sparse fieldsets).
+
+| `spring-openapi-functional-test`
+| OpenAPI spec, Vary and RFC 9745/8594/8288 deprecation header FT interfaces.
+
+| `spring-pagination-functional-test`
+| Pagination functional test interfaces (findAll with page/size/sort, cursor round-trip, filterable findAll operator matrix).
+
+| `spring-patch-strategy-functional-test`
+| PATCH-strategy functional test interfaces (RFC 6902 JSON Patch + RFC 7396 Merge Patch operation matrix per field shape).
+
+| `spring-rate-limit-functional-test`
+| Token-bucket rate-limit FT interface (429 + Retry-After + RateLimit-* headers).
+
+| `spring-readable-functional-test`
+| Read-side functional test interfaces (findById, existsById, business-key lookup).
+
+| `spring-relationship-link-functional-test`
+| Relationship link functional test interfaces (@Relationship link sub-resources: link lifecycle PUT/DELETE/HEAD, find-linked GET, count).
+
+| `spring-relationship-patch-functional-test`
+| Relationship wholesale-replace PATCH functional test interfaces (@Relationship(patchable) JSON Patch / Merge Patch on a collection).
+
+| `spring-relationship-traversal-functional-test`
+| Relationship traversal-filtering functional test interfaces (@Filter(traversable) one-hop + collection-element leaves).
+
+| `spring-security-functional-test`
+| Spring Security functional test interfaces (401/403/CSRF/Bearer JWT) and a stub OpenID Connect provider for end-to-end federated sign-in tests.
+
+| `spring-split-dto-functional-test`
+| SPLIT-DTO functional test interfaces (server-owned read-only field rejection / response-echo).
+
+| `spring-store-file-functional-test`
+| Store-file functional test interfaces (@StoreFile attachment sub-resource).
+
+| `spring-tenancy-functional-test`
+| Tenancy functional test interfaces (row-level @TenantScoped isolation).
+
+| `spring-writable-functional-test`
+| Write-side functional test interfaces (save, updateById, patchById, deleteById, bulk save/update/patch/delete, filtered update/patch/delete).
+
+| `spring-configuration-integration-test`
+| Spring auto-configuration integration test interfaces.
+
+| `spring-data-integration-test`
+| Base interfaces for Spring Data JPA repository integration tests.
+
+| `spring-data-readable-integration-test`
+| Read-side repository integration test interfaces (findById, existsById, entity identity).
+
+| `spring-data-writable-integration-test`
+| Write-side repository integration test interfaces (save, deleteById).
+
+| `spring-service-integration-test`
+| Base interfaces for Spring service integration tests.
+
+| `spring-service-readable-integration-test`
+| Read-side service integration test interfaces (findById).
+
+| `spring-service-writable-integration-test`
+| Write-side service integration test interfaces (save, updateById, patchById, deleteById).
+
+| `spring-web-mvc-exception-integration-test`
+| Exception handler controller integration test interfaces.
+
+| `spring-web-mvc-integration-test`
+| Base interfaces for Spring Web MVC controller integration tests.
+
+| `spring-web-mvc-readable-integration-test`
+| Read-side controller integration test interfaces (findById, existsById).
+
+| `spring-web-mvc-writable-integration-test`
+| Write-side controller integration test interfaces (save, updateById, patchById, deleteById).
+
+| `adapter-performance-test`
+| Adapter performance benchmark infrastructure.
+
+| `jackson-performance-test`
+| Jackson serializer performance benchmark infrastructure.
+
+| `spring-action-performance-test`
+| Business-action endpoint performance benchmarks (per-action POST through the woven CRUD controller).
+
+| `spring-performance-test`
+| Base infrastructure for Spring endpoint performance benchmarks.
+
+| `spring-readable-performance-test`
+| Read-side endpoint performance benchmarks (findById, existsById).
+
+| `spring-writable-performance-test`
+| Write-side endpoint performance benchmarks (save, updateById, patchById, deleteById).
+
+| `file-image-test`
+| Image test support with no framework dependency: reads the pixel dimensions of a PNG, JPEG, WebP or AVIF body, and requires the ffmpeg an @ImageRenditions test renders with.
+
+|===
+
+== Kotlin Multiplatform
+
+[cols="2,5"]
+|===
+| Module | Description
+
+| `kmp-account`
+| multiplatform account client runtime: the routes of the local account module, a session that keeps its tokens renewed and tells the application when it ends, and an accessor for the claims of the access token, so an application signs people in without hand-written HTTP or token code on any target.
+
+| `kmp-client`
+| multiplatform typed-client runtime: the KmpClientTransport contract the generated multiplatform clients send through, with a Ktor-backed implementation and kotlinx-serialization codec, so a generated client runs unchanged on every target the shared source set compiles to.
+
+| `kmp-frontend`
+| multiplatform frontend runtime: the neutral presentation-state, validation and navigation types the generated Compose screens and their state holders are written against, so a generated screen runs unchanged on every target the shared source set compiles to, browser included.
+
+| `kmp-shell`
+| multiplatform application shell runtime: the scaffold with its bars and tabs, the session gate over the account client's state, the validation of a redirect URI and the session wiring the generated composition root and platform entry points are written against.
+
+| `kmp-store-sqldelight`
+| SQLDelight backend for the multiplatform store: a durable EntityStore and pending-write queue behind the framework's neutral store contract, so a generated offline repository survives a restart without naming a database engine in its own source.
+
+| `kmp-store`
+| multiplatform offline-store runtime: the neutral EntityStore, pending-write queue and sync engine a generated offline store is written against, with in-memory implementations so every target has a working store before any database engine is wired in.
+
+|===

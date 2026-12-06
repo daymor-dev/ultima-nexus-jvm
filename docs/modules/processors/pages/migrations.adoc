@@ -1,0 +1,522 @@
+= Database Migrations (`@GenerateMigration`)
+:description: The framework generates database migrations from the same annotations that define each entity. Flyway and Liquibase are both supported behind a vendor-neutral core; the per-entity @GenerateMigration annotation overrides the build-level defaults.
+:toc:
+:toclevels: 3
+
+The framework derives a database migration for every relational entity from the annotations that already define it. The annotation processor knows each entity's table, columns, SQL types, foreign keys, and framework-injected columns (version, auditing, soft-delete), so it emits a `CREATE TABLE` migration with no hand-written SQL. Migrations are re-derived from the annotations on every build — the annotated model is the single source of truth for schema, just as it is for the entity, service, and controller.
+
+== Which entities get a table
+
+Every entity the framework maps to a table gets its migration, whichever annotation declared it:
+
+* a `@GenerateStack` entity persisted to a relational store — JPA, jOOQ, JDBC, or R2DBC;
+* a `@GenerateEntity` type with no stack of its own, such as a subtype of an inheritance hierarchy or an entity reached only through a relationship. Its migration is generated when the stack processor runs in the same compilation, which every framework starter arranges;
+* an entity declared inside a `@GenerateApplication` container.
+
+An application and the standalone entities compiled beside it share one migration: one contiguous version sequence and one foreign-key script, whichever annotation declared each table. A script that cannot be written is a compilation error rather than a silently missing file, since the migration is the application's schema.
+
+An entity whose only output is a side effect — an HTTP client (`@CallHttp`), an AI model (`@CallAi`), a messaging producer, or a notification — persists nothing, so it has no table and no migration. Its generated `\{Entity}Entity` is a plain class with no `@Entity` / `@Table` mapping: the persistence provider never expects a table for it, so `ultima-nexus.persistence.schema-mode=validate` does not look for one, and a reactive application needs no JPA on its classpath for it.
+
+== Providers
+
+Two migration providers are supported, selected behind a vendor-neutral core so the generator never depends on either library:
+
+* **Flyway** — one versioned SQL script per entity, `db/migration/V\{version}__create_\{table}.sql`. The default: a framework that generates SQL fits Flyway's "you know SQL, write SQL" model directly.
+* **Liquibase** — a single formatted-SQL changelog, `db/changelog/db.changelog-master.sql`, with one changeset per table. The DDL body is identical to the Flyway scripts, so switching providers does not change the generated schema.
+
+The project-wide default is set once at build time; the `@GenerateMigration` annotation overrides it per entity.
+
+== `@GenerateMigration`
+
+`@GenerateMigration` is the per-entity override. It is optional — every relational entity generates a migration without it — and each member adjusts one aspect of that entity's migration:
+
+[source,java]
+----
+@PersistJpa
+@GenerateMigration(
+    provider = GenerateMigration.Provider.LIQUIBASE, // render as a Liquibase changeset
+    version = "010",                                 // pin the script version prefix
+    schema = "billing",                              // target a specific schema
+    enabled = true)                                  // false excludes the entity entirely
+public record Invoice(@Nullable UUID id, String amount) {}
+----
+
+* **`enabled`** — set `false` to exclude a view-backed or externally-managed table from migration generation. The entity still persists; it simply gets no generated migration.
+* **`provider`** — override the build-level provider for this entity. `Provider.DEFAULT` (the default) inherits the project setting; `FLYWAY` / `LIQUIBASE` force a format. One entity can render a Liquibase changeset while the rest of the application uses Flyway scripts.
+* **`version`** — pin the Flyway version prefix (e.g. `"010"` -> `V010__…`), to order this entity's migration relative to others. Empty derives the version from the stable entity order.
+* **`schema`** — render `CREATE TABLE \{schema}.\{table}` instead of the default schema.
+* **`tableOptions`** — extra `CREATE TABLE` options appended verbatim (e.g. a tablespace or storage clause).
+* **`retiredColumns`** — columns the entity no longer maps and the migration drops, each with the condition proving its data was migrated first. See <<retiring-a-column>>.
+
+== What the generated DDL includes
+
+The migration matches the generated entity exactly, so a Flyway-then-Hibernate-`validate` boot succeeds:
+
+* **Declared columns** — one column per scalar / enum field, named in the database's snake-case convention (`firstName` -> `first_name`). Enums are stored as `varchar` (the framework maps them with `@Enumerated(EnumType.STRING)`).
+* **Embedded value-object columns** — a `@ValueObject` grouping is one member on the entity and *several* columns in its table, so each member of the embeddable is emitted as its own column. A member is nullable when either it or the holder is.
+* **Foreign-key columns** — a `\{relationship}_id` column for each owning to-one relationship, typed from the referenced entity's primary key.
+* **Framework-injected columns** — `version` (when versioned), `created_at` / `last_modified_at` / `created_by` / `last_modified_by` (when auditable), and `deleted` (when soft-deleted). These are contributed through the persistence SPI, so the vendor-neutral generator stays free of any persistence-library naming.
+* **Primary key** — a single `id` column (renamed by `@Id(columnName)`), created `GENERATED BY DEFAULT AS IDENTITY` when the generated entity maps an integer id with the `IDENTITY` strategy (the default for a `Long` or `Integer` id) so that the database fills it on insert, or, for an `@EmbeddedId` composite key, the key's component columns as a composite `PRIMARY KEY (col_a, col_b)`. A strongly-typed id is one column of the wrapped value's type — `uuid`, `bigint` — named as its generated embeddable's `@Column` declares, and a foreign key referencing such an entity joins on that column with the same type.
+* **Unique constraints** — a table-level `UNIQUE (...)` clause per `@Unique` field, per `@Unique(group = "...")` composite, per `@Schema(uniqueConstraints = ...)` declaration, and for the field marked `@BusinessKey`. A named constraint keeps its name, so a failing insert names it.
+* **Many-to-many join tables** — the owning side of a `@ManyToMany` creates `\{owner}_\{target}` with `\{owner}_id` and `\{target}_id`, keyed by both. Each column references its side with `ON DELETE CASCADE` — a link row exists only for the two rows it links — and the target column is indexed, since the primary key already serves lookups by owner. Re-linking an already-linked pair is still a no-op; linking to a row that does not exist is refused by the database.
+* **Sequences** — a `SEQUENCE` identifier's sequence, created before the table with `INCREMENT BY` equal to the `@Id(allocationSize)` the entity maps. Entities naming the same sequence share it, so they must reserve the same allocation size — see <<compile-time-checks>>.
+* **Secondary tables** — each `@Persistence(secondaryTables = ...)` table, keyed by its `pkJoinColumn` (or the owner's key column), holding the columns of the fields marked `@InSecondaryTable`. See xref:annotations.adoc[`@Persistence`].
+* **Collection tables** — on a JPA entity, a `List` / `Set` of simple values — whether declared on the entity or inside an embedded record — is an `@ElementCollection` kept in `\{table}_\{field}`, one row per element, with `\{table}_id` referencing the owner (`ON DELETE CASCADE`). A `List` is keyed by the owner and its `\{field}_order` position, a `Set` by the owner and the value. The entity's own table has no column for the field.
+* **Foreign keys** — every referential constraint is added by one last script, `V\{n}__add_foreign_keys.sql` (the last `add_foreign_keys` changeset on Liquibase), after every table exists, so the order the tables are created in never matters.
+
+=== Column types
+
+Each Java type maps to the column Hibernate 7's PostgreSQL dialect validates it against:
+
+[cols="2,1,3"]
+|===
+| Java type | Column | Note
+
+| `Instant`, `OffsetDateTime`, `ZonedDateTime`
+| `timestamptz`
+| An absolute point in time. Hibernate normalises the zoned types to UTC.
+
+| `LocalDateTime`, `java.util.Date`, `java.sql.Timestamp`
+| `timestamp`
+| No zone.
+
+| `LocalDate` / `LocalTime` / `OffsetTime`
+| `date` / `time` / `timetz`
+|
+
+| `Duration`
+| `numeric(21)` on a JPA entity, `interval day to second` otherwise
+| Hibernate stores a duration as its length in nanoseconds.
+
+| `Map`, `JsonNode`, or a `@JsonColumn` field
+| `jsonb` on a JPA entity
+| The generated entity maps it as a JSON document.
+
+| `byte[]`
+| `bytea`
+|
+
+| an enum
+| `varchar`
+| Stored by name.
+|===
+
+=== Inheritance
+
+An `@InheritanceConfig` hierarchy is laid out as the tables its strategy maps it to:
+
+* **`SINGLE_TABLE`** — one table, the root's. It carries the discriminator column and every subtype's columns; a subtype column is nullable, because rows of the other subtypes leave it empty. No subtype gets a table of its own.
+* **`JOINED`** — the root table carries the discriminator; each subtype table holds its own columns only, keyed by `id`, which references the parent's row (`ON DELETE CASCADE`).
+* **`TABLE_PER_CLASS`** — each table repeats every inherited column; there is no discriminator.
+* **`MAPPED_SUPERCLASS`** — the root has no table; each subtype table repeats its columns.
+
+The discriminator is `dtype` unless the root names another column, and holds a string of at most 31 characters — the column the generated root's `@DiscriminatorColumn` maps.
+
+[[compile-time-checks]]
+=== Compile-time checks
+
+Two declarations would produce a migration the generated mapping cannot run against, so the processor refuses them with a compilation error on the offending declaration:
+
+* **A sequence shared with different increments.** Two entities whose `@Id(sequence)` names the same sequence (or two `SEQUENCE` ids left to the default `id_seq_gen`) but whose `allocationSize` differs. The migration can create the sequence with one increment only, and each entity reserves blocks of its own size from it, so ids would collide or the persistence provider would refuse the sequence at startup. The error names both entities and both sizes:
++
+----
+Entities Payment and Refund draw their ids from the same sequence 'id_seq_gen' with different
+increments: Payment uses allocationSize 50, Refund uses allocationSize 1. A sequence advances by a
+single increment, so the two would generate colliding or skipped ids. Give both entities the same
+@Id(allocationSize), or give each its own @Id(sequence).
+----
+* **A field routed to an undeclared secondary table.** `@InSecondaryTable("x")` where `x` is not one of the entity's `@Persistence(secondaryTables = ...)`. The generated mapping would place the column in a table the provider does not know. The error is reported on the field:
++
+----
+@InSecondaryTable("employee_detail") on field 'bio' of Employee names a table the entity does not
+declare as a secondary table (declared secondary tables: employee_details). Declare it with
+@Persistence(secondaryTables = @SecondaryTableRef(name = "employee_detail")), or route the field to
+one of the declared tables.
+----
+* **A unique constraint or index no single table can hold.** A constraint or index belongs to one table, so one naming fields stored in different tables (the owner table and a secondary table, or two secondary tables) would reference a column its table does not have. Under row-level `@TenantScoped` every unique leads with the tenant column, which only the owner table has, so a `@Unique`, a business key or a unique `@Indexed` on an `@InSecondaryTable` field is such a constraint too. The error is reported on the entity:
++
+----
+Unique constraint (tenantId, badge) of Employee cannot be created: a constraint or index belongs to one
+table, and its columns are stored in 2 tables (employees: tenantId; employee_details: badge). Under
+row-level @TenantScoped every unique leads with the tenant column, which only the owner table
+'employees' has, so a unique field cannot be moved to a secondary table with @InSecondaryTable. Keep
+the field in the owner table, or isolate tenants by schema with @TenantScoped(strategy = "SCHEMA").
+----
+
+=== Consistency with the generated mapping
+
+The generated entity and the generated migration are produced by two generators from the same annotations, and a difference between them would otherwise only show when Hibernate validates the schema at startup — which stops at the first mismatch, so several mismatches cost several failed boots. The processor therefore compares the two without a database:
+
+* `MappedSchemaReader` reads the tables, columns, column types, and sequences the generated JPA types expect, resolving every name the mapping leaves unnamed the way Hibernate does under Spring Boot's default naming strategy (`unitPrice` -> `unit_price`, `CompanyEntity` -> `company_entity`, an unnamed numeric id sequence -> `\{entity}_seq`).
+* `MigrationScriptReader` reads what the generated Flyway scripts or Liquibase formatted-SQL changelog create.
+* `SchemaConsistency` compares the two with Hibernate 7's validation rules — every mapped table exists; every mapped column exists with a compatible type, where types match by JDBC type family (`bigint` = `int8`, `varchar(80)` = `text`) or by name with the declared type cut at its first `(`; every sequence exists with `INCREMENT BY` equal to the mapped `allocationSize` — plus the two failures validation leaves to the first insert: an `IDENTITY` key created without an identity default, and a `NOT NULL` column without a default that the mapping never writes. It reports *every* mismatch in one message.
+
+The comparison runs during compilation, once the migration is written: every JPA entity the stack and application processors generate — from Java or, through KSP, from Kotlin — is compared with the scripts of the same compilation, and every mismatch is reported in *one* compilation error, attached to the first generated entity. An entity another backend persists, or one whose `@GenerateMigration(enabled = false)` hands its schema to the application, is not compared, and neither is a reference to a hand-written entity — the check covers the schema the framework generates on both sides.
+
+The framework also runs this comparison in its own build over every entity shape its generators support — each relationship kind including owning `@OneToOne` and `@ManyToMany` join tables, every inheritance strategy, secondary tables, `SEQUENCE` / `IDENTITY` / UUID ids, strongly-typed and composite keys, element collections, JSON documents, sized text, temporal and binary columns, and full-text search vectors — so a generator change that makes the two drift fails there first.
+
+=== Version pins
+
+A pinned `version` applies to the entity's own table only. The attachment, join, and collection tables generated alongside it take the next derived versions, so no two scripts ever share a version.
+
+=== Stable versions: the migration lock
+
+Flyway and Liquibase both refuse a database whose applied migrations moved or changed. A derived version follows the declaration order, so adding a table in the middle would renumber every script after it; and a table's creation re-derived from an entity that gained a field would no longer match the checksum the database recorded when it applied it. The processor therefore keeps every applied script unchanged when the build names a lock file through the `ultimanexus.migration.lock` processor option:
+
+* every script the lock records keeps its version, and a new table takes the next free one;
+* a table the lock records keeps its creation **exactly as recorded** — byte for byte, so its checksum never changes;
+* what an entity gained since — a nullable column, a plain index, a sequence — is added by a new `V<n>__alter_<table>.sql` script (`ALTER TABLE … ADD COLUMN`, `CREATE INDEX`) at the next free version. Everything one table gains in one build shares one script;
+* foreign keys unknown to the lock are added by a new `add_foreign_keys` script numbered after every table *and* every addition, so a new reference column exists before its constraint names it.
+
+The processor writes the updated lock to `META-INF/db/migration.lock` in its output.
+
+The Ultima Nexus application bundle wires this for you (Java and Kotlin alike): the committed lock is `migrations.lock` in the project directory, `./gradlew updateMigrationLock` records a new table, a new column or a new foreign key, and `verifyMigrationLock`, part of `check`, fails while the committed lock differs from what the build generates. In this repository every example that has a lock also runs it in its `qualityGate`, so a stale lock fails the gate before a branch is verified. Run `updateMigrationLock` after changing an entity and commit the result.
+
+[[the-lock-format]]
+==== The lock format
+
+The lock is a text file, one line per script, ordered by version. A line holds the version, the script's description, and what the script holds:
+
+* `create_<table>` — the clauses the table's creation holds, separated by commas: each sequence, column, the primary key, each unique constraint, check and index, written as the generated SQL states it;
+* `alter_<table>` — the clauses a later script added to the table;
+* `add_foreign_keys` — the referential constraints the script adds, each written as its name followed by what it enforces, separated by commas;
+* `drop_<table>` — the statement dropping a retired table (<<retiring-a-table>>);
+* `framework_<name>` — a script a framework module owns, followed by the checksum of its text (<<framework-tables>>).
+
+[source,text]
+----
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_track id uuid not null, title varchar not null, album_id uuid, PRIMARY KEY (id), INDEX idx_track_album_id (album_id)
+002 create_album id uuid not null, name varchar not null, PRIMARY KEY (id)
+003 add_foreign_keys fk_track_album_id FOREIGN KEY (album_id) REFERENCES album (id) ON DELETE CASCADE
+004 alter_track rating integer
+----
+
+Here `Track` gained a nullable `rating` field after `V001` was applied: `V001__create_track.sql` still creates the table without it, and `V004__alter_track.sql` adds it:
+
+[source,sql]
+----
+ALTER TABLE track ADD COLUMN rating integer;
+----
+
+A database created from scratch and one upgraded from `V003` end with the same table.
+
+A lock that does not read is refused with a compilation error naming the file and the line, rather than guessed at: a version given twice (typically two merged branches that each took the next free version — give the script no database has applied the next free version), a line that is not `<version> <description> <clauses>`, and a `create_<table>` line recording no clauses, which a build older than the recorded shapes wrote. If no database has applied the migrations yet, delete the lock and run `updateMigrationLock` to record it afresh.
+
+==== Changes a migration cannot add
+
+A generated migration only adds to an existing table: it never drops, renames or redefines what a database may already hold. The following are therefore compilation errors, reported on the entity (a table no entity maps any more is reported on the first declaration, naming the table), naming the table and the element:
+
+[cols="2,3",options="header"]
+|===
+| Change | Fix
+
+| A field (column), index or constraint the lock records is removed — renaming a field removes its column and adds another
+| Restore it as it was.
+
+| A recorded column changes its type or nullability, or a recorded index or constraint changes its definition
+| Restore the previous definition; add a new field for the new one.
+
+| A new column is required (`NOT NULL`)
+| Make the new field nullable — `@Nullable`, or an optional relationship. `ALTER TABLE … ADD COLUMN … NOT NULL` fails on a table that already holds rows, and a declared field has no column default that would fill them. The framework's own `version` column of `versioned = true` is the exception: switching versioning on for an entity whose table the lock records adds `version bigint default 0 not null`, so every existing row starts at version 0 (the lock records the column without its default, as the table's creation states it).
+
+| The primary key changes
+| Restore it: a primary key is part of the table's creation.
+
+| A new unique constraint, unique index or check on a table the lock records
+| Add it in a migration you write by hand after checking the data, or drop it from the entity. `ALTER TABLE … ADD CONSTRAINT` and `CREATE UNIQUE INDEX` fail when an existing row violates them. A plain index is added without this restriction; a unique constraint on a table created by this build is part of its creation.
+
+| A foreign key the lock records is defined differently under the same name
+| Restore the previous definition, or write the change as a migration by hand.
+
+| The lock records a table that no entity maps any more — the entity was removed, or its table renamed
+| Map the table again, or retire it on purpose (<<retiring-a-table>>). A renamed table is a data migration the generator cannot write: do it by hand. If no database has applied the table's migrations, delete its lines from the lock.
+|===
+
+Each message also gives the way out while nothing is deployed yet: if no database has applied the table's migrations, delete what follows `create_<table>` and every `alter_<table>` line from `migrations.lock` and update the lock — the table's creation is then recorded afresh from the entity, and its creation script changes.
+
+[[retiring-a-table]]
+==== Retiring a table
+
+Removing an entity does not drop its table: a table that disappears from the entity set without being declared is an accidental removal, and the lock refuses it (last row above). Retiring a table is therefore an explicit declaration, made once, in the same change that removes the entity. The processor option `ultimanexus.migration.retired` lists the tables to drop, comma-separated; an entry may be schema-qualified. It is a declared option of the stack and application processors, so a build compiled with `-Werror` accepts it without the "options not recognized" warning:
+
+[source,kotlin]
+----
+tasks.withType<JavaCompile>().configureEach {
+    options.compilerArgs.add("-Aultimanexus.migration.retired=track_embedding")
+}
+----
+
+With the entity removed and the option set, `./gradlew updateMigrationLock` records the drop as a line of its own, at the next free version, and the build generates a script for it:
+
+[source,text]
+----
+041 create_track_embedding id uuid not null, track_id uuid not null, PRIMARY KEY (id)
+052 drop_track_embedding DROP TABLE IF EXISTS track_embedding CASCADE
+----
+
+* Flyway renders `V052__drop_track_embedding.sql`; Liquibase renders a `drop_track_embedding` changeset in the changelog. The drop follows the build-level provider, because the retired table's entity, and with it any per-entity override, is gone.
+* The drop is recorded once and keeps its version: once the lock holds the line, the option can be removed. Listing a table the lock already records as dropped is a no-op.
+* The lines that created the table stay in the lock and keep their versions reserved, so no new script reuses a version a database applied. The table's creation scripts are not generated any more. A fresh database never creates the table, and the `IF EXISTS` drop does nothing there. A database that did apply them reports them as missing: set `spring.flyway.ignore-migration-patterns=*:missing` (or run `flyway repair`) once the retirement is deployed. Liquibase ignores changesets that ran and are no longer in the changelog.
+* The check stays strict. The option never retires a table that an entity still maps, a table the lock does not record (a typo), or a table with a foreign key recorded on it or pointing at it: that key was added by a script that would change once the table is gone, so such a table is dropped by a migration written by hand. A dropped table cannot be mapped again under the same name.
+
+[[retiring-a-column]]
+==== Retiring a column
+
+Removing a field from an entity does not drop its column either: the lock records the column as created, and the table above refuses an entity that stops mapping it. Retiring a column is an explicit declaration on the entity that no longer maps it, `@GenerateMigration(retiredColumns = ...)`, made in the same change that removes the field:
+
+[source,java]
+----
+@GenerateMigration(retiredColumns = @RetiredColumn(name = "shared", unusedWhen = "shared = false"))
+public record Playlist(@Nullable UUID id, String name) {}
+----
+
+`unusedWhen` is required: it is the SQL condition every remaining row satisfies once the column's data was migrated away, so a retirement always states what was verified. A column that holds nothing worth keeping says `"TRUE"`. With the declaration in place, `./gradlew updateMigrationLock` records the retirement as a line of its own at the next free version, and the build generates a script for it:
+
+[source,text]
+----
+031 create_playlist id uuid not null, name varchar not null, shared boolean not null, PRIMARY KEY (id)
+047 retire_playlist shared WHEN shared = false
+----
+
+[source,sql]
+----
+DO $retire$
+BEGIN
+    IF EXISTS (SELECT 1 FROM playlist WHERE (shared = false) IS NOT TRUE) THEN
+        RAISE EXCEPTION USING MESSAGE = 'Column playlist.shared still holds data its retirement declares migrated away (unused when: shared = false). Migrate it before this version.';
+    END IF;
+END
+$retire$;
+ALTER TABLE playlist DROP COLUMN IF EXISTS shared;
+----
+
+* **Expand, then contract.** Retire in two releases, never one. Release one (expand): stop reading and writing the column, move whatever it held to its new home (an ordinary hand-written migration), and keep the field on the entity so the lock check stays green. Release two (contract): remove the field and declare the column retired. The guard makes the order a checked fact instead of a convention: a database whose rows still hold the old data fails the deployment with a message naming the column, and nothing is dropped.
+* Flyway renders `V047__retire_playlist.sql`; Liquibase renders a `retire_playlist_047` changeset that is not split at its semicolons, because the guard is a procedural block. The guard and the drop are PostgreSQL SQL, like the rest of the generated scripts that use PostgreSQL-only types.
+* The table's creation and additions keep creating the column exactly as recorded, so a fresh database creates it and the retirement drops it, and a database that applied the history sees no changed script.
+* The declaration may stay once the lock holds the line, or go: it is read only to record the retirement. Declaring a column the lock already records as dropped is a no-op.
+* The check stays strict. The processor refuses a retirement of a column the entity still maps, a column the lock does not record (a typo), a column without an `unusedWhen` condition, and a column a recorded index, unique constraint, check, primary key or foreign key still names: that element was added by a script that would change once the column is gone, so such a column is dropped by a migration written by hand. A refused declaration records nothing. A dropped column cannot be mapped again under the same name. A field removed without a declaration is still refused, as before.
+* `DROP TABLE` loses the table's data and `CASCADE` removes whatever depends on it. Move the data in an earlier release and retire the table in a later one. A sequence the table's id drew from is not dropped.
+
+The design keeps the lock the single source of truth: instead of the generator inferring a drop from a missing entity, which would turn every accidental deletion into a destructive migration, the drop is something the developer declares and the lock records.
+
+==== Liquibase
+
+The same lock drives the generated Liquibase changelog: a Liquibase table takes a lock line like a Flyway one, its creation changeset keeps its identifier (the table's name) and its recorded content, each addition is a changeset of its own identified as `alter_<table>_<version>`, and each batch of constraints as `add_foreign_keys_<version>`. The changelog applies them in lock-version order, so an applied changeset never changes its checksum.
+
+==== What the lock does not cover
+
+* A table whose `@GenerateMigration(version = …)` pins its version stays outside the lock: you own its numbering, so its script is re-derived from the entity on every build and an added field changes it.
+* A full-text search vector or another column the database computes is added inside the `-- [jooq ignore start]` / `-- [jooq ignore stop]` markers, exactly as a table's creation adds one, so the jOOQ code generator still parses every script. Every other addition is plain `ALTER TABLE` / `CREATE INDEX` that the jOOQ parser reads in script order.
+
+Without the option, versions follow the declaration order on every build and each creation is re-derived from its entity.
+
+[NOTE]
+====
+Uniqueness is resolved in the backend-neutral schema model, so it reaches the DDL on **every**
+persistence backend — JPA, jOOQ, JDBC and R2DBC alike.
+
+It was previously emitted only into the generated JPA entity's `@Table(uniqueConstraints = ...)`,
+which is applied only when Hibernate generates the schema. An application migrating with Flyway or
+Liquibase — the framework's own default — therefore got the annotation and not the constraint, and a
+reactive application, which has no JPA entity at all, got nothing. The declaration was inert and
+nothing said so.
+====
+
+== Runtime configuration
+
+The framework does not replace Spring Boot's Flyway or Liquibase auto-configuration — it points it at the generated location. An `EnvironmentPostProcessor` registered at the lowest precedence defaults `spring.flyway.locations` to include `classpath:/META-INF/db/migration` and `spring.liquibase.change-log` to the generated changelog; any value the application supplies overrides it.
+
+Add the matching framework starter to run the migrations at startup. The starter bundles the Spring Boot migration runner (and, for Flyway, the PostgreSQL dialect), so a single coordinate is all you add:
+
+[source,kotlin]
+----
+runtimeOnly("dev.daymor.ultimanexus.jvm:starter-spring-migrations-flyway")
+// or, for Liquibase:
+runtimeOnly("dev.daymor.ultimanexus.jvm:starter-spring-migrations-liquibase")
+----
+
+Either starter is stack-neutral: it applies SQL over a JDBC connection at start-up and pulls in no
+web layer, so a reactive application adds it exactly as a servlet one does. That is the usual shape
+for a reactive relational app — the schema is applied over JDBC at start-up and then served over
+R2DBC, since neither migration runner has a reactive equivalent. Add a blocking PostgreSQL driver
+alongside the R2DBC one; the archetype starters already carry both.
+
+On a reactive application, give the migration runner its own connection with
+`spring.flyway.url` / `user` / `password` (or the `spring.liquibase.*` equivalents). Spring Boot
+builds no `DataSource` beside an R2DBC `ConnectionFactory`, so `spring.datasource.*` binds to nothing
+there. Docker Compose and Testcontainers supply connection details of their own, which is why an
+application can work in development and in its tests and still have no connection for the runner
+once deployed:
+
+[source,properties]
+----
+spring.r2dbc.url = r2dbc:postgresql://db:5432/app
+spring.flyway.url = jdbc:postgresql://db:5432/app
+spring.flyway.user = app
+spring.flyway.password = ${DB_PASSWORD}
+----
+
+An application in that state does not start. When Flyway or Liquibase is on the classpath and
+enabled but Spring Boot created nothing to run it, start-up fails with
+`MigrationRunnerNotConfiguredException` and a failure analysis naming the properties to set,
+instead of serving requests against a schema that was never created. An application whose
+migrations are applied some other way sets `spring.flyway.enabled=false` (or
+`ultima-nexus.migration.liquibase.enabled=false`).
+
+[NOTE]
+====
+Spring Boot 4 modularized its auto-configuration: the bare `flyway-core` / `liquibase-core` dependencies no longer trigger the migration auto-config — only the `spring-boot-starter-flyway` / `spring-boot-starter-liquibase` starters do. The framework starters above bundle the correct Spring Boot starter for you, so you do not need to track that yourself.
+====
+
+=== Functional tests against a reused container
+
+The framework's shared PostgreSQL test container gives each application, and each parallel test worker, a database of its own, and recreates it empty the first time a test JVM reaches it. When the container is reused across runs (`test.container.reuse=true` together with Testcontainers' own `testcontainers.reuse.enable`), every run therefore still applies the generated migrations from scratch and validates the schema exactly as a fresh container would; only the running server is reused. The application's `ultima-nexus.persistence.schema-mode` setting is never overridden.
+
+[[framework-tables]]
+=== Tables the framework's modules own
+
+Eleven framework modules keep their state in tables no entity describes. Each is named by a token, and the generated migration includes its DDL, so no application copies it. Name the modules the application uses in the `ultimanexus.migration.frameworkTables` processor option, comma-separated:
+
+[cols="1,2,2"]
+|===
+| Token | Selects | Start-up switch
+
+| `pgvector` | `embedding_store`, with the `vector` extension and the index (`create_embedding_store`, then `add_embedding_store_tenant`, the tenant column and the key `(model, tenant, id)`, a script of its own because `create_embedding_store` had already shipped; it is one guarded block, which a Liquibase changelog runs as one statement) | `ultima-nexus.ai.pgvector.initialize-schema`
+| `feature-flags` | `feature_flag_override` | `ultima-nexus.feature-flags.store.initialize-schema`
+| `transition-history` | `transition_history` and the index its reads use | none: the module ships the DDL as text (`TransitionHistorySchema.script()`) and never runs it
+| `background-jobs` | `background_job` and its three indexes | `ultima-nexus.job.initialize-schema`
+| `webhooks` | `webhook_subscription` and `webhook_delivery`, with their indexes (blocking and reactive stores share the script) | `ultima-nexus.webhook.initialize-schema`
+| `sagas` | `saga_log` and `saga_log_step` | `ultima-nexus.saga.initialize-schema`
+| `entity-history` | `entity_history` (`@History`; the JPA and the R2DBC backend use the same table) | `ultima-nexus.history.initialize-schema`
+| `subject-keys` | `subject_key` (privacy crypto-shred) | `ultima-nexus.privacy.initialize-schema`
+| `ai-usage` | `ultima_ai_usage` (AI quota) | `ultima-nexus.ai.quota.initialize-schema`
+| `event-outbox` | `un_event_outbox` | `ultima-nexus.events.outbox.initialize-schema`
+| `account` | the local account module's tables: `local_account`, `local_account_role`, `account_sign_in_state`, `account_sign_in`, `account_refresh_token`, `account_one_time_token`, `account_federated_link` and `account_federated_code`, with their indexes (`create_account`, then `add_account_sign_in_index`, a script of its own because `create_account` had already shipped) | none: the module ships the DDL as text (`AccountStoreSchema.script()`) and never runs it
+| `auto` | the table of every module whose store class is on the compilation classpath (a module declared as an `implementation` dependency; a module only the runtime classpath carries is named by its token) |
+| `-<token>` | removes a table, for one the application creates itself |
+| `none`, or no option | nothing |
+|===
+
+[source,kotlin]
+----
+tasks.named<JavaCompile>("compileJava") {
+    options.compilerArgs.add("-Aultimanexus.migration.frameworkTables=transition-history,feature-flags")
+}
+----
+
+Pass the option to `compileJava` only. The migration is generated by the main compilation; the processors of a test source set do not declare the option, so javac reports it there as unrecognized, and a build compiled with `-Werror` fails on that warning.
+
+The option and the `ultimanexus.migration.pgvector.*` options below are declared options of the stack and application processors, so a build compiled with `-Werror` accepts them. A name that is not a table is a compilation error listing the valid ones.
+
+Each table is one script of its own, versioned after the entities' tables and before the foreign keys, in the build's provider (`V<n>__create_background_job.sql`, or a changeset `framework_create_background_job`). Every statement is idempotent (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`) and uses the table and index names the module itself uses. An entity that maps one of these table names is refused.
+
+The pgvector table depends on build-time choices:
+
+[cols="2,3"]
+|===
+| Option | Meaning
+
+| `ultimanexus.migration.pgvector.dimension` | Required. The number of dimensions of the embedding model, `1` to `16000`. Must equal `ultima-nexus.ai.pgvector.dimension`.
+| `ultimanexus.migration.pgvector.table` | The table; `embedding_store` by default. A plain SQL identifier.
+| `ultimanexus.migration.pgvector.metric` | `cosine` (default), `euclidean` or `inner_product`.
+| `ultimanexus.migration.pgvector.index` | `hnsw` (default), `ivfflat` or `none`.
+|===
+
+`CREATE EXTENSION` needs a role allowed to create the extension, so the migration role must be, or the extension must already exist; run Flyway under a privileged role where the application role is not.
+
+[[startup-schema]]
+==== Start-up creation and ordering
+
+Every module in the table above whose table is not only shipped as text creates it at startup when it is missing (`CREATE TABLE IF NOT EXISTS`), for an application with no migration tool. Each has an `initialize-schema` switch, `true` by default, named in the last column.
+
+When the chain creates a table, the processor lists the module's switch in `META-INF/db/framework-tables.properties` and the runtime (`FrameworkSchemaPostProcessor`, in `configuration-spring-migration`) defaults it to `false` at the lowest precedence. An application that selects `background-jobs` therefore needs no `ultima-nexus.job.initialize-schema=false` line, and a switch the application sets itself, in any ordinary property source, still wins. The module's initializer is then not defined at all, so the migrations are the only source of the table.
+
+Whichever switch is on, a component that reads or writes a framework table is created only after the database is initialized. Spring Boot orders a bean marked `@DependsOnDatabaseInitialization` after every database initializer it detects (Flyway, Liquibase, a SQL script, whether the application uses JDBC or R2DBC), and the framework marks the components that would otherwise start too early: the feature-flag store and its reloader, the scheduling port (every `@Schedule` and `@Expires` registrar takes it, so no schedule fires before the tables exist) and the outbox initializer. The schema initializers of the job, webhook, history, saga, privacy, AI-quota and pgvector modules run once every singleton exists, which includes the migration runner, and the job worker, the webhook and outbox drains and the scheduled tasks start after that, so none of them reads a table early and none needs a delay or a retry. A table created before Flyway ran would make Flyway refuse the non-empty schema; with this ordering that cannot happen even when a switch is left on.
+
+==== Versions and the lock
+
+Without a lock the scripts take the next derived versions. Under a lock (<<the-lock-format>>) each script is recorded as `framework_<name> sha256=<checksum>` and keeps its version; the checksum is of the script text. A framework script never changes once shipped: when a framework release changes a table, it ships a script of its own under a new name, which the next build records at the next free version. The build refuses, with a message naming the lock line, a recorded script whose text differs, and a recorded script the build no longer selects (the database applied it; name its token again). The framework's tests pin the checksum of every shipped script and compare each script with the statements the owning module runs, so a module cannot change its table without a migration.
+
+==== Adopting the generated tables
+
+An application that copied the DDL by hand keeps working with no change to its database: the generated scripts are idempotent and use the names of the hand-copied tables, so on a database that already holds them they change nothing, and on a new database they run after the application's own scripts at the next free version (a hand-copied script that creates the table without `IF NOT EXISTS` and sorts after the generated one fails, so version the copies before the generated chain, or delete them as below).
+
+To stop owning the copies:
+
+. Add the token to `ultimanexus.migration.frameworkTables` and run `./gradlew updateMigrationLock`.
+. Delete the hand-copied files (for example `V041.2__create_embedding_store.sql`, `V041.3__create_feature_flag_override.sql`, `V042.1__create_transition_history.sql`).
+. On each existing database run Flyway's `repair` once: it marks the deleted migrations as removed in the schema history. Alternatively set `spring.flyway.ignore-migration-patterns=*:missing` until every database has been repaired, then remove it.
+
+The pgvector scripts are byte-for-byte the text `PgVectorSchema.script(settings)` returns for the same options: `create_embedding_store` is its text up to the index, `add_embedding_store_tenant` the guarded tenant block after it. A copy made from the creating part before the tenant column existed has the same Flyway checksum as the generated script of the same version and description (`V<n>__create_embedding_store.sql`), and the tenant script follows it; a unit test computes Flyway's checksum (CRC-32 over each line) to prove it, and shows that a copy with other whitespace has a different one. The other tables' hand copies usually differ in layout or column types, so their checksums differ: delete them as above rather than renumbering the generated scripts.
+
+One framework table is not in the chain: `un_idempotency_keys`, the database idempotency store's table. The store ships no DDL by design (its Javadoc states that the application provisions the table and gives a portable ANSI form, with `BLOB` or `BYTEA` depending on the engine), so there is no single framework-owned script to generate; declare it in an application migration.
+
+=== Tables the application owns
+
+A table no entity and no framework module describes gets no generated migration. Declare it as an ordinary versioned migration in `src/main/resources/db/migration`, which the default Flyway location already includes, with a version that sorts after the generated scripts (for example `V1000__create_audit_log.sql`). The migrations then remain the single source of the schema, and Hibernate can run with `ultima-nexus.persistence.schema-mode=validate`. Do not add such tables through `spring.sql.init` beside a migration runner: the script re-runs on every start and fails once the table exists.
+
+=== Flyway and Liquibase in one schema
+
+When some entities choose `provider = LIQUIBASE` while the rest use Flyway, both runners migrate the same schema, and Spring Boot does not order one before the other. If Liquibase runs first, Flyway finds a non-empty schema with no history table and refuses to start. Let Flyway baseline such a schema at version `0`, below every script, so every migration still applies:
+
+[source,properties]
+----
+ultima-nexus.migration.baseline-on-migrate = true
+ultima-nexus.migration.baseline-version = 0
+ultima-nexus.persistence.schema-mode = validate
+----
+
+The keys translate into `spring.flyway.baseline-on-migrate`, `spring.flyway.baseline-version` and `spring.jpa.hibernate.ddl-auto`, which keep working and win when both are set; see xref:ROOT:configuration.adoc#wrapped-keys[Wrapped Spring Keys].
+
+Flyway's default baseline version is `1`, which would mark `V001__…` as already applied and skip it.
+
+== Build-time migration
+
+The runtime starters above migrate the database when the application boots. For a CI gate or a pre-deploy step — migrate and validate without starting the application — apply the matching build-time convention plugin. Each wires the upstream migration tool's Gradle tasks to the migrations the processor generates under `build/classes/java/main/META-INF/db`, depending on `compileJava` so the migrations exist before the task runs.
+
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.feature.flyway")
+}
+----
+
+[source,bash]
+----
+./gradlew flywayMigrate -Pflyway.url=jdbc:postgresql://localhost/app \
+    -Pflyway.user=app -Pflyway.password=secret
+----
+
+The plugin points Flyway's `locations` at the generated versioned scripts and reads the target database from the `flyway.url` / `flyway.user` / `flyway.password` Gradle properties (or a `flyway { … }` block). `flywayInfo` and `flywayValidate` work the same way.
+
+The Liquibase counterpart applies `feature.liquibase`, points the changelog argument at the generated `db.changelog-master.sql`, and adds `liquibase-core` and picocli to the build-time classpath. The consuming project adds its JDBC driver to `liquibaseRuntime` and sets `liquibaseTaskPrefix=liquibase` in `gradle.properties` so the tasks are named `liquibaseUpdate`, `liquibaseStatus`, … rather than the bare `update`:
+
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.feature.liquibase")
+}
+
+dependencies {
+    liquibaseRuntime("org.postgresql:postgresql")
+}
+----
+
+[source,bash]
+----
+./gradlew liquibaseUpdate -Pliquibase.url=jdbc:postgresql://localhost/app \
+    -Pliquibase.user=app -Pliquibase.password=secret
+----
+
+These build-time plugins are complementary to — not a replacement for — the runtime starters: use the starter to migrate on boot, the build-time plugin to migrate from CI.
+
+== Framework-agnostic design
+
+The migration generator depends only on a vendor-neutral model. The `MigrationProvider` selector and the `SpecialColumn` carrier are the framework's own types — neither Flyway nor Liquibase appears in the generation core. Each provider is a renderer over the shared `CREATE TABLE` body, so adding a third format (or a different SQL dialect) is a new renderer, not a change to the core. This mirrors how the xref:http-client.adoc[HTTP-client output adapter] and the messaging output adapter keep their concrete library behind a neutral seam.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence] — the persistence annotations migrations are generated for.
+* xref:schema-docs.adoc[Schema Documentation] — the Mermaid / DBML diagrams built from the same model.

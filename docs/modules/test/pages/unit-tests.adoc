@@ -1,0 +1,193 @@
+= Unit Tests
+:description: Unit testing conventions and patterns for Ultima Nexus JVM applications.
+
+Unit tests live in `src/test/java` and verify individual classes in isolation. They are fast (under 100ms per test), require no Docker or Spring context, and form the base of the test pyramid.
+
+== Naming Convention
+
+Test methods follow the pattern `shouldExpectedBehaviorWhenStateUnderTest()`:
+
+[source,java]
+----
+@Test
+void shouldReturnCompanyWhenIdExists() { ... }
+
+@Test
+void shouldThrowExceptionWhenIdIsNull() { ... }
+
+@Test
+void shouldCalculateTotalWhenItemsAreProvided() { ... }
+----
+
+Test classes are named `\{ClassUnderTest}Test.java` and mirror the main source package structure.
+
+== AAA Pattern
+
+Every test follows Arrange-Act-Assert:
+
+[source,java]
+----
+@Test
+void shouldReturnSavedEntityWhenInputIsValid() {
+    // Arrange — set up test data and stubs
+    final Company company = Company.builder().name("Acme").build();
+    given(repository.save(company)).willReturn(company);
+
+    // Act — call the method under test
+    final Company result = service.save(company);
+
+    // Assert — verify the outcome
+    assertThat(result).isEqualTo(company);
+    then(repository).should().save(company);
+}
+----
+
+Separate the three sections with blank lines. The Act section is usually a single line.
+
+== BDDMockito
+
+Always use BDDMockito (`given`/`willReturn`/`then().should()`) instead of plain Mockito (`when`/`thenReturn`/`verify`). This aligns stub setup with the Arrange phase and verification with the Assert phase.
+
+=== Stubbing
+
+[source,java]
+----
+import static org.mockito.BDDMockito.given;
+import static org.mockito.BDDMockito.willThrow;
+
+// Return a value
+given(repository.findById(id)).willReturn(Optional.of(company));
+
+// Throw an exception
+willThrow(NotFoundException.class).given(repository).findById(id);
+
+// Multiple return values
+given(repository.count())
+    .willReturn(0L)
+    .willReturn(1L);
+----
+
+=== Verification
+
+[source,java]
+----
+import static org.mockito.BDDMockito.then;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+
+// Verify a call happened
+then(repository).should().save(company);
+
+// Verify a call never happened
+then(repository).should(never()).delete(any());
+
+// Verify call count
+then(repository).should(times(2)).findById(any());
+----
+
+=== Strict Mode
+
+Mockito runs in strict mode by default. Never use `lenient()` or `Strictness.WARN`. If a stub triggers `UnnecessaryStubbingException`, remove the unnecessary stub rather than suppressing the warning.
+
+== Test Structure
+
+A typical unit test class:
+
+[source,java]
+----
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.BDDMockito.then;
+
+@ExtendWith(MockitoExtension.class)
+class CompanyServiceTest {
+
+    @Mock
+    private CompanyRepository repository;
+
+    @InjectMocks
+    private CompanyServiceImpl service;
+
+    @Test
+    void shouldReturnEntityWhenIdExists() {
+        // Arrange
+        final UUID id = UUID.randomUUID();
+        final Company company = Company.builder().id(id).name("Acme").build();
+        given(repository.findById(id)).willReturn(Optional.of(company));
+
+        // Act
+        final Company result = service.findById(id);
+
+        // Assert
+        assertThat(result).isNotNull();
+        assertThat(result.getName()).isEqualTo("Acme");
+    }
+
+    @Test
+    void shouldThrowNotFoundWhenIdDoesNotExist() {
+        // Arrange
+        final UUID id = UUID.randomUUID();
+        given(repository.findById(id)).willReturn(Optional.empty());
+
+        // Act / Assert
+        assertThatThrownBy(() -> service.findById(id))
+            .isInstanceOf(NotFoundException.class);
+    }
+}
+----
+
+== AssertJ
+
+Use AssertJ for all assertions. It provides fluent, readable assertion chains:
+
+[source,java]
+----
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+// Basic assertions
+assertThat(company.getName()).isEqualTo("Acme");
+assertThat(result).isNotNull();
+assertThat(optionalResult).isPresent();
+
+// Collection assertions
+assertThat(companies)
+    .hasSize(3)
+    .extracting(Company::getName)
+    .contains("Acme", "TechCo", "StartupXYZ");
+
+// Exception assertions
+assertThatThrownBy(() -> service.findById(null))
+    .isInstanceOf(IllegalArgumentException.class)
+    .hasMessage("ID must not be null");
+----
+
+== Running Unit Tests
+
+[source,bash]
+----
+./gradlew test                                               # All unit tests
+./gradlew test --tests CompanyServiceTest                    # Single class
+./gradlew test --tests CompanyServiceTest.shouldReturnEntity # Single method
+----
+
+== What to Unit Test
+
+* Service logic and orchestration
+* DTO mapping and transformation
+* Domain rules and validation
+* Adapter transformation logic
+* Error handling and edge cases (null, empty, boundary values)
+
+== What NOT to Unit Test
+
+* Spring wiring and auto-configuration (use integration tests)
+* Repository queries (use integration tests with `@DataJpaTest`)
+* Full HTTP request/response flow (use functional tests)

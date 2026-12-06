@@ -1,0 +1,105 @@
+= Store-Keeping Side-Effects (store for business rules)
+:description: Keep a relational store for your business rules while a driven side-effect — an AI enrichment, an outbound HTTP call, or a domain-event publish — runs around each persisted write at the timing its consistency need calls for.
+:toc:
+:toclevels: 3
+
+A driven output adapter such as `@CallAi`, `@CallHttp`, or `@ExposeMessaging(direction = "OUTBOUND")` normally *replaces* the store: the entity is not persisted, and the write surface is the model call, the HTTP request, or the published event (see xref:ai-output.adoc[AI Output], xref:http-client.adoc[HTTP Output], and xref:transports.adoc[Transports & Persistence]).
+
+Often you want the opposite balance: the application is store-free *from the transport's point of view* — the side-effect itself never persists — but you still keep a relational store for your business rules. The entity must be durably saved, queried, updated, and deleted with the full CRUD surface, **and** the side-effect must run on every write. That is a *store-keeping side-effect*.
+
+== How to declare it
+
+Pair a persistence annotation with a side-effect annotation on the same entity:
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa                                                      // keep the relational store
+@CallAi(model = "summarizer", prompt = "Summarize: {body}", into = "summary")
+public record Digest(@Nullable UUID id, String body, @Nullable String summary) {}
+----
+
+`@PersistJpa` keeps the full CRUD JPA store, and `@CallAi` adds an enrichment that runs around each persisted write. The generated `DigestService` persists the entity, then enriches the persisted row and re-saves it — all in one transaction.
+
+The same shape works for the other two side-effect kinds:
+
+[source,java]
+----
+@GenerateStack @PersistJpa
+@CallHttp(service = "logistics", path = "/shipments")            // persist, then notify downstream
+public record Shipment(@Nullable UUID id, String tracking) {}
+
+@GenerateStack @PersistJpa
+@ExposeMessaging(destination = "pulse", direction = "OUTBOUND")  // persist, then publish an event
+public record Pulse(@Nullable UUID id, String reading) {}
+----
+
+[NOTE]
+====
+Naming a side-effect adapter does *not* suppress persistence here — you opt back into the store by adding `@PersistJpa` (or `@PersistJooq` / `@PersistR2dbc`) explicitly. A side-effect annotation *alone* still replaces the store (the store-free mode). It is the presence of a relational store alongside the side-effect that selects store-keeping mode. In the store-free mode the generated `\{Entity}Entity` is a plain class with no `@Entity` / `@Table` mapping and the entity gets no database migration, since nothing is ever stored for it; see xref:migrations.adoc#_which_entities_get_a_table[Which entities get a table].
+====
+
+== What is generated
+
+The relational store adapter (`\{Entity}OutputPort` / repository) is generated with the **full CRUD surface**, exactly as a plain `@PersistJpa` entity. The side-effect is woven into the generated service's write overrides — it is not a replacement output port. For each write the service:
+
+. calls the store through the inherited service default, capturing the persisted result;
+. runs the side-effect around that result;
+. returns the persisted (and, for AI, re-enriched) value.
+
+[cols="1,3"]
+|===
+| AI enrichment (`@CallAi`)
+| On `save` / `updateById`: render the prompt from the persisted entity, call the model through the neutral `AiCompletionPort` (or `AiStructuredPort`), write the result into the `into` field, and re-save the enriched row. The persisted record therefore carries both the input and the model-derived field.
+
+| HTTP call (`@CallHttp`)
+| After the write commits (via an `AfterCommitRunner`), send the persisted entity to the downstream service through the neutral `HttpClientPort` — `save` → `POST`, `updateById` → `PUT /\{id}`, `deleteById` → `DELETE /\{id}`.
+
+| Event publish (`@ExposeMessaging(direction = "OUTBOUND" \| "BOTH")`)
+| On each write: publish the matching `\{Entity}CreatedEvent` / `UpdatedEvent` / `DeletedEvent` through the neutral `EventPublisherPort`.
+|===
+
+A generated store-keeping `save` looks like this (AI enrichment):
+
+[source,java]
+----
+@Override
+public VersionedResult<DigestEntity> saveVersioned(final DigestEntity model) {
+    final VersionedResult<DigestEntity> versioned = ServiceSave.super.saveVersioned(model); // persist
+    final DigestEntity result = versioned.body();
+    final String aiResult = aiCompletionPort.complete(
+        AiPrompt.of("summarizer", "Summarize: " + result.getBody()));                      // call the model
+    final DigestEntity enriched =
+        getOutputPortSave().save(result.toBuilder().summary(aiResult).build());            // enrich + re-save
+    return new VersionedResult<>(enriched, versioned.snapshot());
+}
+----
+
+The override targets `saveVersioned` rather than `save` because that is the single seam every write reaches: `save` delegates to it and discards the freshness snapshot that a xref:etags.adoc[conditional-request] controller needs. Decorating the plain method instead would silently skip the side-effect for an entity whose controller asks for that snapshot, since its adapter only ever calls the versioned form. The same holds for `updateById`.
+
+== Transaction semantics
+
+Each side-effect runs at the timing its consistency need calls for:
+
+* *AI enrichment* runs **inside the write transaction**: it is a database mutation (write the model result into a column and re-save), so it commits atomically with the row. The persisted record always carries the enriched field, and a model failure rolls the write back.
+* *HTTP call* runs **after the write commits**, through an `AfterCommitRunner` (the default implementation registers an after-commit transaction synchronization). A synchronous network call inside the transaction is an anti-pattern — it would hold the database transaction open across the round trip and still leave a dual-write gap — so the row is durably persisted first and the downstream call runs off the transaction. A failed call does not roll the row back (it is a candidate for outbox-backed retry).
+* *Event publish* is handed to the `EventPublisherPort`, whose default delivery is **after commit** (or a transactional outbox when `ultima-nexus.events.backend=outbox`), so a consumer observes only committed changes — the same delivery guarantee the `@Events` weave gives.
+
+== Composing with other features
+
+The store-keeping weave composes with the features that also override the service's write methods. A single override carries them together: caching annotations (`@Cached`), the lifecycle-event publish (`@Events`), and the side-effect are emitted on one method, so there is never a double write or a lost annotation. When an entity declares both `@Events` and a store-keeping messaging side-effect, the lifecycle events are published once.
+
+== Testing
+
+A store-keeping entity is tested like any persisted entity, with an extra assertion that the side-effect fired:
+
+* *AI* — supply a deterministic `AiCompletionPort` bean (the example registers one in `ExampleAiConfig`), `POST` the entity, and assert both the enriched field on the create response and that a follow-up `GET` reads the persisted row back.
+* *HTTP* — bind a `MockRestServiceServer` to the adapter's `RestClient.Builder`, `POST` the entity, `verify()` the outbound call, and `GET` the persisted row.
+* *Messaging* — register an `@EventListener` recorder, `POST` the entity, await the captured `\{Entity}CreatedEvent`, and `GET` the persisted row.
+
+== See also
+
+* xref:ai-output.adoc[AI Output (`@CallAi`)] — the store-free AI adapter.
+* xref:http-client.adoc[Outbound HTTP Client (`@CallHttp`)] — the store-free HTTP adapter.
+* xref:transports.adoc[Transports & Persistence] — the store-free messaging adapter and the persistence annotations.
+* xref:events.adoc[Domain Events (`@Events`)] — the lifecycle-event publish the store-keeping weave composes with.

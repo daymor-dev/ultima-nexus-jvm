@@ -1,0 +1,2 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.batch.BatchAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.batch.BatchFileResourceAutoConfig

@@ -1,0 +1,444 @@
+= GraphQL Transport (`@ExposeGraphQl`)
+:description: A generated GraphQL surface — schema, queries, mutations and a change subscription — driving the same use-case core as the REST transport. One annotation publishes the entity at /graphql, with cursor pagination, classified errors and per-operation @Secured roles built in.
+:toc:
+:toclevels: 3
+
+GraphQL lets a client ask for exactly the fields it needs, in one round trip, against a schema it can introspect. `@ExposeGraphQl` is the GraphQL member of the `@Expose*` transport family: it adds a second way to *drive* the entity's use cases, not a second implementation of them. The generated resolvers call the very same input ports the REST controllers call, so a rule enforced in the service applies identically whichever transport the caller used.
+
+== One annotation
+
+[source,java]
+----
+@GenerateStack
+@ExposeGraphQl
+@PersistJpa
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+This generates a `.graphqls` schema fragment and an annotated resolver, and the entity is served at `POST /graphql`:
+
+[source,graphql]
+----
+type Order {
+    id: ID!
+    reference: String
+}
+
+extend type Query {
+    order(id: ID!): Order
+    orders(first: Int, after: String, last: Int, before: String): OrderConnection!
+}
+
+extend type Mutation {
+    createOrder(input: OrderInput!): Order!
+    updateOrder(id: ID!, input: OrderInput!): Order!
+    deleteOrder(id: ID!): Boolean!
+}
+----
+
+Naming the transport *replaces* the conventional REST surface rather than adding to it, so an entity carrying only `@ExposeGraphQl` is reachable over GraphQL alone — `/api/orders` answers `404`. List both annotations to serve both.
+
+== Schema-first, and the schema is a real artefact
+
+The schema is generated into `graphql/` on the classpath, which is where the engine loads it from — so what the application serves is exactly what the generator emitted, with nothing to register by hand.
+
+Generating the schema rather than deriving it at runtime means the contract is a reviewable artefact: a consumer can read it, diff it between releases, and generate a client from it. Each entity contributes `extend type Query` rather than `type Query`, so any number of entities compose into one schema without colliding.
+
+TIP: Set `ultima-nexus.graphql.graphiql-enabled = true` to explore the generated surface in a browser at `/graphiql`.
+
+== Scoping the surface
+
+An entity can offer full CRUD over REST while exposing only reads over GraphQL:
+
+[source,java]
+----
+@ExposeGraphQl(operations = { GraphQlOperation.FIND_BY_ID, GraphQlOperation.FIND_ALL })
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+An entity declaring `@BusinessKey` also publishes the query `<type>ByBusinessKey(<property>: <scalar>!, ...)`, one required argument per key property, returning the entity or `null`; it is the operation `GraphQlOperation.FIND_BY_BUSINESS_KEY`, guarded with the read roles like the other reads.
+
+Two gates must both pass for a field to be published: the core has to enable the operation at all (via `@Crud` / `@CrudApi`), and the annotation's scope has to include it. An empty scope — the default — publishes every operation the core enables.
+
+`value` publishes the entity under a stable external type name that survives renaming the Java type:
+
+[source,java]
+----
+@ExposeGraphQl("PurchaseOrder")
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+== Cursor pagination
+
+The list query returns a cursor connection — the shape GraphQL clients expect:
+
+[source,graphql]
+----
+{
+  orders(first: 20, after: "b3JkZXI6MQ") {
+    edges { cursor node { reference } }
+    pageInfo { hasNextPage endCursor }
+    totalCount
+  }
+}
+----
+
+Cursor paging is used rather than offsets because an offset shifts whenever a row is inserted or removed, so a client walking a busy list with offsets silently skips and repeats items. A keyset-paged result carries a real per-row cursor, and a client resumes exactly where it stopped.
+
+WARNING: An unbounded `first` is the standard GraphQL denial-of-service vector — one query asking for every row. The page size is therefore clamped to `ConnectionRequest.MAX_PAGE_SIZE` (100); a client asking for more still gets a usable answer rather than an error, and never the whole table.
+
+`totalCount` is optional. Counting an arbitrarily filtered set costs a second query most callers never read, so a resolver that did not compute it reports `-1` rather than paying for it or reporting a number it never measured.
+
+[[graphql-filtering]]
+== Filtering and counting
+
+An entity whose list reads run through the filter chain — `@Queryable(filterable = true)`, or any entity that counts or aggregates — takes a `filter` argument on its list query, and an entity that counts publishes a count query next to it:
+
+[source,java]
+----
+@GenerateStack
+@ExposeGraphQl
+@PersistJpa
+@Queryable(filterable = true)
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+[source,graphql]
+----
+input OrderFilter {
+    referenceEq: String
+    referenceNeq: String
+    referenceStartsWith: String
+    referenceIn: [String]
+    referenceIContains: String
+    # ... one field per operator the property exposes
+    or: Boolean
+}
+
+extend type Query {
+    orders(first: Int, after: String, last: Int, before: String, filter: OrderFilter): OrderConnection!
+    orderCount(filter: OrderFilter): Long!
+}
+----
+
+[source,graphql]
+----
+{
+  orders(first: 20, filter: { referenceStartsWith: "ORD-", referenceNeq: "ORD-7" }) {
+    edges { node { reference } }
+  }
+  orderCount(filter: { referenceStartsWith: "ORD-" })
+}
+----
+
+The filter is not a second implementation of the REST query string. `OrderFilter` has exactly the fields of the typed `OrderFilterRequest` record the REST controller binds, `<field><Operator>` for every operator each property exposes, and the resolver binds the argument straight into that record and hands its `toFilterRequest()` to the same service method. So a criterion selects the same rows whichever transport carried it, and everything that narrows the REST filter narrows this one too:
+
+* `@Filter(operators = ...)` curating a property's operators removes the matching input fields; a field outside the allowlist is rejected by schema validation rather than silently ignored.
+* Relationship-id, one-hop traversal, embeddable and collection-membership criteria appear as input fields exactly as they appear as REST parameters.
+* Criteria combine by conjunction; `or: true` combines them by disjunction.
+* The criteria and `IN`-list limits (`ultima-nexus.filter.max-filter-criteria`, `ultima-nexus.filter.max-in-clause-size`) are enforced below the service, so they hold over GraphQL as well.
+
+An omitted `filter` selects every row, like an empty query string over REST. The count is `Long!` because a count past 2^31 is not unusual, and GraphQL's `Int` is 32-bit.
+
+Both fields are collection reads. They are published only when the GraphQL scope carries `FIND_ALL` — an entity scoped to by-id reads publishes neither — and on a `@Secured` entity they carry the read-role guard (see <<graphql-security>>). An entity whose stack has no filter chain (it neither filters, counts nor aggregates) keeps the plain `orders(first, after, last, before)` query and publishes no count.
+
+== Relationships are batched, not N+1
+
+A relationship on an exposed entity is published as the related type and resolved for a whole page at once:
+
+[source,graphql]
+----
+{
+  orders(first: 50) {
+    edges { node { reference customer { name } } }
+  }
+}
+----
+
+Selecting `customer` across fifty orders is where a GraphQL API most often degenerates into N+1 queries: the engine resolves the field once per row, and a per-row resolver issues fifty lookups. The generated resolver instead carries Spring for GraphQL's `@BatchMapping`, which hands it every parent of the page in one call — so the field costs a single query however many rows the page holds. Because Spring backs those methods with a `DataLoader`, the batching also applies across sibling fields of the same request.
+
+A collection relationship is loaded the same way, by querying the related rows once on the field that points back at the parent and grouping them:
+
+[source,graphql]
+----
+{
+  customers(first: 50) {
+    edges { node { name orders { reference } } }
+  }
+}
+----
+
+A parent whose relationship matched nothing renders as `null` (or an empty list for a collection) rather than failing the query, so one missing row never costs a client the rest of its response.
+
+=== Writing a link
+
+A to-one link is set by the target's identifier, as a `<field>Id` argument alongside the payload:
+
+[source,graphql]
+----
+mutation {
+  createOrder(input: { reference: "ORD-1" }, customerId: "5f2c…") { id }
+}
+----
+
+A nested object is deliberately not accepted: a GraphQL input type cannot reference an output type, and a nested payload would have to decide between *creating* the target and *linking* an existing one. The key is a separate argument rather than a field of the input so the engine coerces the `ID` into the entity's real identifier type — a `UUID`, a `Long`, or a `String` all work without any conversion in the resolver. Omitting the key leaves the link untouched rather than clearing it, so a caller can update one field without restating the whole object.
+
+A collection is not writable from the parent's payload — it is owned by the other side, which sets this same key.
+
+=== Unidirectional collections
+
+A collection is batched by querying the related rows on the field that points back at the parent, so a collection with no such field — a unidirectional `@ManyToMany` over a join table, say — has nothing to filter on. Publishing it anyway would mean one query per row, exactly what this feature exists to prevent, so the field is omitted from the schema and the annotation processor prints a note naming the field and how to make it batchable:
+
+----
+Note: The GraphQL schema omits the 'orders' collection because it is unidirectional:
+resolving it for a page of Customer would cost one query per row. Make the
+relationship bidirectional (set mappedBy on this side and add the matching
+reference on Order) to have it published as a batched field.
+----
+
+Making the relationship bidirectional publishes the field. The relationship remains fully usable over REST either way.
+
+== Errors are classified
+
+GraphQL always answers `200 OK`, even when a field fails — so the classification a REST surface would express as a status code has to travel inside the error instead:
+
+[source,json]
+----
+{
+  "errors": [{
+    "message": "OrderEntity not found with ID : 0000...",
+    "path": ["order"],
+    "extensions": { "code": "not_found", "classification": "NOT_FOUND" }
+  }],
+  "data": { "order": null }
+}
+----
+
+Framework exceptions are mapped once, by type, so the two transports agree: the same failure on the same entity is reported as `NOT_FOUND` whether the caller asked over REST or over GraphQL.
+
+[cols="1,1"]
+|===
+| Failure | Classification
+
+| Entity missing | `NOT_FOUND`
+| Anonymous caller on a `@Secured` field — see <<graphql-security>> | `UNAUTHORIZED`
+| Caller lacking a `@Secured` field's role | `FORBIDDEN`
+| Restricted field, withheld erasure | `FORBIDDEN`
+| Stale version, rejected transition, broken invariant | `CONFLICT`
+| Invalid argument or payload | `BAD_REQUEST`
+| A downstream HTTP call failed (`HttpClientException`) — see xref:infrastructure:error-responses.adoc#downstream-http-failures[Downstream HTTP failures] | `UNAVAILABLE`
+| Anything unrecognised | `INTERNAL_ERROR`
+|===
+
+An exception the framework does not recognise is deliberately reported as `INTERNAL_ERROR` with a fixed generic message. Echoing an arbitrary exception's message back to the caller is how host names, SQL fragments and internal identifiers leak through a GraphQL surface.
+
+NOTE: Failures are classified on *both* seams. A `DataFetcherExceptionResolver` cannot see a failure raised after a subscription's publisher has been handed to the transport, so a `SubscriptionExceptionResolver` is registered alongside it — otherwise a stream that dies mid-flight would close with the engine's opaque default.
+
+== Subscriptions
+
+Adding `@Events` publishes a subscription that pushes the entity's committed changes to subscribed clients:
+
+[source,java]
+----
+@GenerateStack
+@ExposeGraphQl
+@Events
+@PersistJpa
+public record Order(@Nullable UUID id, String reference) {}
+----
+
+[source,graphql]
+----
+subscription { orderChanged { kind entityId entityType } }
+----
+
+The subscription and the streaming transport are the same thing seen through two protocols, so both ride the one neutral `ChangeFeedPort` rather than each maintaining its own event path. A change reaches every subscriber of either transport, and the tenant scoping applied to one applies identically to the other.
+
+A subscription is withheld when the entity publishes no domain event — a field that exists in the schema and never emits is worse for a consumer than its absence. Set `subscription = false` to withhold it from an entity that does publish events.
+
+[[graphql-mutation-input]]
+== Mutation input
+
+`create<Type>` and `update<Type>` take their `input` argument as a generated `\{Entity}GraphQlInput` class, one component per field of the `<Type>Input` type, each typed like the entity's own field:
+
+[source,java]
+----
+@MutationMapping
+public OrderEntity createOrder(@Argument final OrderGraphQlInput input) {
+    final OrderEntity.Builder builder = OrderEntity.builder();
+    builder.reference(input.reference());
+    builder.status(input.status());
+    builder.placedOn(input.placedOn());
+    // ...
+}
+----
+
+A GraphQL input can only carry what its scalars express: a `UUID`, an enum constant, a `LocalDateTime` or an `Instant` travels as a string, and a `short` as an `Int`. Binding the argument to a typed class hands each value to Spring for GraphQL's argument binder, which converts it through its conversion service into the field's type — the same way the REST transport's JSON reader does. A value that does not convert — a malformed identifier, an unknown enum constant, an unparsable date — fails the field with `BAD_REQUEST` and a fixed message, rather than reaching the entity as the wrong type; the binder's own message, which echoes the rejected value, is not passed on.
+
+Every component is nullable, because a GraphQL input field may be omitted: an omitted field is stored as `null`, and one backed by a primitive keeps its default. The class is written by the generator, so its collection fields are exempted from SpotBugs' exposed-representation findings in the same way the typed filter record is.
+
+Because the input class carries no constraint of its own, the mutation checks the model it builds before calling the service, exactly as the matching REST create or replacement validates its body: a `create<Type>` that leaves out a field every new record needs, or either mutation violating a constraint, answers a `BAD_REQUEST` error naming each field, and nothing is written. See xref:validation.adoc#command-transports[Messages, command-line commands and GraphQL mutations].
+
+== Scalars
+
+GraphQL's built-in scalars cover only `Int`, `Float`, `String`, `Boolean` and `ID`, so a 64-bit identifier, a monetary amount or a timestamp has no representation among them. The framework declares and registers the extended set — `Long`, `BigDecimal`, `BigInteger`, `Date`, `LocalTime`, `DateTime` — so a property of those types maps without any configuration. A type the mapper does not recognise falls back to `String`, which is always renderable and keeps one unusual property from making the whole schema unloadable.
+
+== What you get without writing wiring
+
+Applying a framework starter registers everything the generated resolvers depend on: the two error resolvers, the scalar coercings, the connection assembler, the relationship batch loader, and the subscription bridge. Every bean is conditional on the GraphQL engine being on the classpath, so an application that generates no GraphQL surface pays nothing for the module being present.
+
+To use the transport, add the GraphQL starter to the application:
+
+[source,kotlin]
+----
+dependencies { implementation(libs.spring.boot.starter.graphql) }
+----
+
+[[graphql-security]]
+== Security
+
+`@Secured` is declared once and holds over GraphQL exactly as it does over REST and gRPC:
+
+[source,java]
+----
+@GenerateStack
+@ExposeGraphQl
+@PersistJpa
+@Secured(readRoles = { "CLERK", "AUDITOR" }, writeRoles = "CLERK")
+public record Invoice(@Nullable UUID id, String number) {}
+----
+
+*Authentication* is the application's security filter chain, which the GraphQL endpoint sits behind like any
+other route: a request carries the same bearer token a REST call would. The framework's chain is deny-by-default,
+so a request to `/graphql` without a valid token is answered `401` before the GraphQL engine runs — for every
+entity, secured or not, because the policy is application-wide.
+
+*Authorisation* cannot be a route rule: every query and mutation arrives on the one endpoint, and a URL matcher
+cannot tell a read of one entity from a write of another. The role matrix is therefore enforced where each field is
+resolved. Every generated query, mutation and subscription method carries Spring Security's `@PreAuthorize`, with
+each operation mapped onto the role list it reads from the matrix exactly as the other transports map theirs:
+
+[cols="2,2", options="header"]
+|===
+| Field | Roles required
+
+| `invoice(id)`, `invoices(...)`, `invoiceCount(...)` | `readRoles`
+| `createInvoice`, `updateInvoice` | `writeRoles`
+| `deleteInvoice` | `deleteRoles`, falling back to `writeRoles` when none is named
+| `invoiceChanged` (subscription) | `readRoles` — it streams every committed change
+|===
+
+An empty list requires only an authenticated caller, which is what a bare `@Secured` means on every transport. The
+guard is evaluated by the method security `configuration-spring-security` enables (see
+xref:security.adoc#method-security[method security]), so nothing needs to be switched on.
+
+A refused field is reported with Spring for GraphQL's own classification, and no data for that field:
+
+[cols="2,2", options="header"]
+|===
+| Caller | Classification
+
+| Authenticated, holding none of the field's roles | `FORBIDDEN`
+| Anonymous — reachable only when the chain lets it through, for example under
+`ultima-nexus.security.filter-chain.permit-unmatched-exchanges = true` | `UNAUTHORIZED`
+|===
+
+[source,json]
+----
+{
+  "errors": [{
+    "message": "Forbidden",
+    "path": ["createInvoice"],
+    "extensions": { "classification": "FORBIDDEN" }
+  }],
+  "data": null
+}
+----
+
+Because the guard lives on the field rather than on the route, opening the chain does not open a secured entity:
+with unmatched routes permitted, an anonymous query still gets `UNAUTHORIZED`. Spring for GraphQL's security
+exception resolver is registered ahead of the framework's catch-all resolver, which would otherwise report an access
+denial as a sanitised `INTERNAL_ERROR`.
+
+A relationship field is resolved for whoever may read or write the entity that publishes it. It is served only when
+that never hands out rows the related entity would refuse: the related entity is not `@Secured`, or its `readRoles`
+admit every caller this entity's read and write roles admit.
+
+[[graphql-security-refusals]]
+=== What cannot be combined with `@ExposeGraphQl`
+
+Some declarations reach further than a per-field role guard. Publishing the fields anyway would open over GraphQL
+what the same entity closes over REST, or emit a resolver that does not compile, so each is refused at compile
+time with the reason and what to do instead:
+
+* **`@PreAuth`** expressions are written against an HTTP handler's arguments, which a GraphQL resolver does not
+  share. Express the rule through `@Secured(readRoles/writeRoles/deleteRoles)`.
+* **`@Secured(fieldAccess = true)`** masks restricted fields when the HTTP transport serialises a response to JSON;
+  the GraphQL engine would return them unmasked to any caller that selects them.
+* **On the reactive stack, a collection mapped by a many-to-many field** of the related entity: R2DBC reaches those
+  rows only through the join table, and the resolver loads a page's related rows with one filtered read of the
+  related entity. Read the collection through its REST link endpoints, or map it by a to-one field.
+* **`@OwnedBy`** needs a generated DTO for its owner narrowing, which the generated resolver does not build. Expose
+  the owned entity over REST, which narrows every read and write to the caller.
+* **`@GenerateDto`** on the blocking stack: the use-case service then works on the DTO's domain model, while the
+  resolver builds and returns the generated persistence type. Use `@GenerateDto(mode = GenerateDtoMode.NONE)`.
+* **A relationship field to a `@Secured` entity** whose `readRoles` do not cover this entity's read and write
+  roles, as described above.
+
+----
+@ExposeGraphQl on entity Order cannot publish its 'customer' field: Customer is @Secured, and the field is resolved
+for every caller Order's queries and mutations admit, so a caller Customer's read roles refuse could read Customer
+rows through it. Secure Order with read and write roles that Customer's readRoles also list, or leave the
+relationship off the GraphQL surface by exposing Order over REST.
+----
+
+[[graphql-reactive]]
+== On the reactive stack
+
+A reactive entity (`@PersistR2dbc`) is served too. Its service answers publishers, so every query and mutation of
+the generated resolver returns a `Mono` of what the blocking resolver returns — `Mono<Order>`, `Mono<Connection<Order>>`,
+`Mono<Long>` for the count, `Mono<Boolean>` for a delete — crossing from the service's `Flow.Publisher` through
+`ReactorFlow`, which keeps the request's context, and with it the caller's security context, on both sides. The list
+reads the page the reactive service serves, filtered or not.
+
+The same `@Secured` role matrix holds: the role guard sits on each publisher-returning method, and reactive method
+security evaluates it when the publisher is subscribed. A relationship field is batched as on the blocking stack,
+from the R2DBC row's own key field (`customerId`) rather than the related instance R2DBC does not load; the resolver
+returns a `Mono` of the batched map. The reactive archetype starter carries the GraphQL support; add
+`spring-boot-starter-graphql` to switch it on.
+
+== Generated tests
+
+`@GenerateTests` emits a `\{Entity}GraphQlFT` for an entity that publishes a collection read. The generated class
+carries only accessors; the assertions live in the hand-written `FTGraphQlReadTest` mixin, so what the suite checks
+is reviewable rather than buried in generator strings. It verifies that the served schema really publishes the
+generated type (proving the fragment was found and parsed), that the list query answers as a cursor connection, and
+that an oversized page request is clamped rather than refused.
+
+When the list query takes a filter, the suite also mixes in `FTGraphQlFilterTest`. It narrows on the first plain `String` property that exposes `EQ` — the anchor the REST filter suite uses — and checks each operator that property exposes (`Eq`, `Neq`, `StartsWith`, `In`, `IContains`), conjunction by default, and disjunction under `or: true`. When the entity counts, `FTGraphQlCountTest` is mixed in as well, checking that `<entity>Count` agrees with the list under the same filter and counts every row without one. An operator the property does not expose is skipped rather than asserted. Each test seeds its own three rows through the create mutation, with values unique to that test, so it holds whatever other suites have left in the database, and deletes them again through the delete mutation when one is published. The suite is left out when no row can be seeded that way: the create mutation is not in the GraphQL scope, a required to-one relationship would have to be linked, or another required property has a type the generator has no sample value for.
+
+When the create mutation and the by-id query are both published, the suite also mixes in `FTGraphQlWriteTest`. It writes a row with a sample in every field the input publishes — identifiers, enum constants, dates and timestamps included — reads it back by id, and checks that every field was stored: strings, identifiers and enum constants exactly as sent, other types for having a value. With the update mutation published, it does the same through `update<Type>`. Each test deletes its row again when the delete mutation is published.
+
+In an application that secures anything, the suite drives the real server rather than the mock transport — which
+never passes a request through the security chain, so a token would never be authenticated — and presents a bearer
+token carrying every role the entity declares, so a `@Secured` entity's guarded fields answer it. What a refused
+caller receives is not generated: cover it with a hand-written functional test naming a caller without the role, an
+admitted caller, and an anonymous one.
+
+A suite of a tenant-scoped entity drives the real server as well, and every document it sends names the suite's
+tenant in the tenant header (in the token under the claim resolver): the application reads that header in a request
+filter, which the mock transport never runs, so its reads and writes would otherwise be refused as naming no tenant.
+In an application that secures nothing, the suite switches the security chain off
+(`ultima-nexus.security.filter-chain.enabled=false`), as the REST suites do.
+
+== Non-goals
+
+* **The typed client and the generated frontend stay REST-based.** They are first-party consumers of the application's own API, where a fixed, generated contract is an advantage rather than a limitation. `@ExposeGraphQl` targets *external* GraphQL consumers. The typed client already filters and counts through the REST `findAll` and `/count` endpoints, with the same `\{Entity}FilterRequest` the GraphQL filter binds, so it loses nothing by not speaking GraphQL.
+* **Federation is not generated.** A federated supergraph is a fleet-level topology decision, not a per-entity one.
+
+== See also
+
+* xref:transports.adoc[Transport Overview]
+* xref:security.adoc[Security — `@Secured` and `@RestrictedField`]
+* xref:stream.adoc[Live Change Feeds (`@ExposeStream`)]
+* xref:cli.adoc[Command-Line Input (`@ExposeCli`)]

@@ -1,409 +1,252 @@
 = Installation
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot installation page documentation
+:description: How to add Ultima Nexus JVM to your project with Gradle or Maven.
 
-The installation documentation will explain all the different possibilities to install Sakura Boot to build an application.
+== Recommended: All-In-One Bundle (Gradle)
 
-== Prerequisites
+The fastest way to get started. One settings plugin + one build plugin — zero dependency configuration.
 
-See xref:requirements.adoc[] for prerequisites.
+=== Step 1: Settings Plugin
+
+.settings.gradle.kts
+[source,kotlin,subs="attributes+"]
+----
+pluginManagement {
+    repositories {
+        mavenLocal()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-settings") version "{plugins-version}"
+}
+----
+
+The settings plugin auto-discovers your project structure, configures repositories, and sets up Git hooks.
+
+=== Step 2: Build Plugin
+
+.build.gradle.kts
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application")
+}
+----
+
+This single plugin provides everything:
+
+* Spring Boot {spring-version} with native image support
+* Quality checks (Checkstyle, PMD, SpotBugs, Spotless formatting)
+* Testing infrastructure (unit, integration, functional, performance)
+* Lombok annotation processing
+* Ultima Nexus starter (Spring Data JPA, Spring Web, PostgreSQL, serializers)
+* Ultima Nexus annotations (`@GenerateStack`, `@GenerateApplication`, etc.)
+* Ultima Nexus Hibernate-aware annotation processor
+
+=== Plugin Versions Are Pinned for You
+
+The settings plugin already puts the framework's plugins on the build classpath at the version it was built with, so a framework plugin needs no version of its own.
+Declare it without one, in a `plugins {}` block or as a version-less alias in the version catalog:
+
+.gradle/libs.versions.toml
+[source,toml]
+----
+[plugins]
+ultima-app = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application" }
+----
+
+.build.gradle.kts
+[source,kotlin]
+----
+plugins {
+    alias(libs.plugins.ultima.app)
+}
+----
+
+Do not add a `version` or `version.ref` to that alias.
+The version in use is the one the settings plugin supplies, so a second version number in the catalog is at best redundant and at worst a second source of truth that drifts from it.
+
+=== Step 3: Gradle Properties
+
+.gradle.properties
+[source,properties]
+----
+# Project identity
+rootProjectName=my-app
+groupId=com.example
+version=0.1.0-SNAPSHOT
+projectStructureDepth=3
+
+# Gradle 9.x performance settings (recommended)
+org.gradle.parallel=true
+org.gradle.caching=true
+org.gradle.configuration-cache=true
+org.gradle.vfs.watch=true
+org.gradle.workers.max=6
+org.gradle.jvmargs=-Xmx2g -Xms256m -XX:MaxMetaspaceSize=384m -XX:+UseParallelGC -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError
+kotlin.daemon.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=256m
+----
+
+=== Configuration Options
+
+[cols="2,1,3"]
+|===
+| Property | Default | Description
+
+| `ultimaNexusJvm.usePredefinedStarter`
+| `true`
+| Use the opinionated starter (with PostgreSQL, Jackson, DSL-JSON). Set to `false` for the minimal starter.
+
+| `ultimaNexusJvm.applicationType`
+| `spring-rest-api`
+| Application type. Currently only `spring-rest-api` is supported.
+|===
+
+== Multiplatform Consumers: Plugin Repositories
+
+A module that applies `dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-multiplatform` needs the Android Gradle plugin, which is published only to Google's Maven repository.
+The project-level repositories the framework configures add that repository for dependency resolution, but the same cannot be done for plugin resolution: Gradle resolves a settings plugin through `pluginManagement` *before* the plugin can contribute anything, so a repository the settings plugin declares cannot be used to find the settings plugin or the plugins it brings.
+Name Google's repository yourself in the `pluginManagement` block of `settings.gradle.kts`, narrowed to the groups it serves so nothing else resolves from it:
+
+.settings.gradle.kts
+[source,kotlin]
+----
+pluginManagement {
+    repositories {
+        mavenLocal()
+        mavenCentral()
+        gradlePluginPortal()
+        google {
+            content {
+                includeGroupByRegex("com\\.android.*")
+                includeGroupByRegex("androidx\\..*")
+                includeGroupByRegex("com\\.google\\.testing\\.platform")
+            }
+        }
+    }
+}
+----
+
+Without it, the first build fails resolving the Android Gradle plugin with `Plugin [id: 'com.android...'] was not found in any of the following sources`.
+See xref:multiplatform-frontend.adoc[Multiplatform Frontend] for the module itself.
+
+== Custom Setup (Gradle)
+
+For more control, use the lower-level bundles instead:
+
+.build.gradle.kts
+[source,kotlin,subs="attributes+"]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.spring-boot-native-complete-application")
+}
+
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-backend:{release-version}")
+    compileOnly("dev.daymor.ultimanexus.jvm:annotation-jvm:{release-version}")
+    annotationProcessor("dev.daymor.ultimanexus.jvm:processor-java-spring-hibernate:{release-version}")
+}
+----
+
+== Starter Selection
+
+[cols="1,2"]
+|===
+| Starter | Description
+
+| **Classic archetype** (`starter-spring-classic-backend`)
+| Opinionated defaults — PostgreSQL, Jackson, Spring Web, Spring Data JPA, security, tenancy, validation, and CORS all wired. Best for new projects.
+
+| **Reactive archetype** (`starter-spring-reactive-backend`)
+| The non-blocking stack — WebFlux + R2DBC — with the same security, validation, and CORS wiring.
+
+| **Performance archetype** (`starter-spring-performance-backend`)
+| The fastest option at every layer: non-blocking WebFlux + R2DBC over Netty, with reflection-free DSL-JSON serialization. Choose the classic archetype instead if a GraalVM native image is the goal — see xref:native-image.adoc#_persistence_backend_matters[Persistence Backend Matters].
+
+| **Base starter** (`starter-spring-base`)
+| The hexagonal core without opinionated wiring. Best when you want full control.
+|===
+
+Each archetype also has a `-fullstack` variant that adds a generated frontend. See xref:starters:index.adoc[Starters] for the full matrix and the opt-in capability starters (cache, events, messaging, migrations, observability, …).
 
 == Maven
 
-TIP: Maven is recommended for developers who never use both Maven and Gradle.
-
-=== Predefined dependencies
-
-To install with predefined dependencies for a production-ready application, add one starter to the project dependencies:
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql.
-
-[,xml,subs=+attributes]
+.pom.xml
+[source,xml,subs="attributes+"]
 ----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-basic</artifactId>
-    <version>{release-version}</version>
-</dependency>
-----
+<parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>{spring-version}</version>
+</parent>
 
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, ehcache3 as cache provider, and a runtime postgresql.
+<dependencies>
+    <dependency>
+        <groupId>dev.daymor.ultimanexus.jvm</groupId>
+        <artifactId>starter-spring-classic-backend</artifactId>
+        <version>{release-version}</version>
+    </dependency>
+    <dependency>
+        <groupId>dev.daymor.ultimanexus.jvm</groupId>
+        <artifactId>annotation-jvm</artifactId>
+        <version>{release-version}</version>
+        <scope>provided</scope>
+    </dependency>
+</dependencies>
 
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-all-module</artifactId>
-    <version>{release-version}</version>
-</dependency>
-----
-
-=== Custom dependencies
-
-To install with custom dependencies, add one starter to the project dependencies:
-
-This includes only the basic functionalities of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-basic</artifactId>
-    <version>{release-version}</version>
-</dependency>
-----
-
-This includes all the modules of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-all-module</artifactId>
-    <version>{release-version}</version>
-</dependency>
+<build>
+    <plugins>
+        <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-compiler-plugin</artifactId>
+            <configuration>
+                <annotationProcessorPaths>
+                    <path>
+                        <groupId>dev.daymor.ultimanexus.jvm</groupId>
+                        <artifactId>processor-java-spring-hibernate</artifactId>
+                        <version>{release-version}</version>
+                    </path>
+                </annotationProcessorPaths>
+            </configuration>
+        </plugin>
+    </plugins>
+</build>
 ----
 
-=== Test dependencies
+== Individual Modules
 
-The test dependencies are available for unit tests, integration tests, and functional tests. +
-Integration and functional tests are available both with predefined starter and custom starter.
-There is no predefined starter for unit test.
+For maximum control, import specific modules:
 
-==== Predefined dependencies
-
-To install with predefined dependencies for a production-ready application, add one starter to the project dependencies:
-
-===== Functional tests
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql test container.
-
-[,xml,subs=+attributes]
+[source,kotlin,subs="attributes+"]
 ----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-basic-functional-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
+dependencies {
+    // Domain
+    implementation("dev.daymor.ultimanexus.jvm:domain-identifiable:{release-version}")
 
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, and a runtime postgresql test container.
+    // Application ports
+    implementation("dev.daymor.ultimanexus.jvm:application-port-input-readable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:application-port-input-writable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:application-port-output-readable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:application-port-output-writable:{release-version}")
 
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-all-module-functional-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
+    // Infrastructure (pick what you need)
+    implementation("dev.daymor.ultimanexus.jvm:spring-data-readable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:spring-data-writable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:spring-service-readable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:spring-service-writable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:spring-web-mvc-readable:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:spring-web-mvc-writable:{release-version}")
+}
 ----
 
-===== Integration tests
+See xref:modules-overview.adoc[Modules Overview] for the full list.
 
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime h2 in-memory database.
+== Verify Installation
 
-[,xml,subs=+attributes]
+[source,bash]
 ----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-basic-integration-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
+./gradlew build        # Full build with quality checks and tests
+./gradlew qualityGate  # Quality checks + auto-format
 ----
-
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, and a runtime h2 in-memory database.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-predefined-all-module-integration-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
-
-==== Custom dependencies
-
-To install with custom dependencies, add one starter to the project dependencies:
-
-===== Functional tests
-
-This includes only the basic functionalities of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-basic-functional-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
-
-This includes all the modules of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakura-boot</groupId>
-    <artifactId>sakura-boot-starter-all-module-functional-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
-
-===== Integration tests
-
-This includes only the basic functionalities of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakuraboot</groupId>
-    <artifactId>sakura-boot-starter-basic-integration-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
-
-This includes all the modules of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakuraboot</groupId>
-    <artifactId>sakura-boot-starter-all-module-integration-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
-
-===== Unit tests
-
-This includes only the basic functionalities of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakuraboot</groupId>
-    <artifactId>sakura-boot-starter-basic-unit-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
-
-This includes all the modules of sakura boot.
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakuraboot</groupId>
-    <artifactId>sakura-boot-starter-all-module-unit-test</artifactId>
-    <version>{release-version}</version>
-    <scope>test</scope>
-</dependency>
-----
-
-=== Customisation
-
-For more fine-grained control over dependencies, import directly from each module and don't use starters:
-
-This includes the basic module with the core and log module of sakura boot and only necessary dependencies (e.g., spring-core, jakarta-persistence-api, etc).
-
-[,xml,subs=+attributes]
-----
-<dependency>
-    <groupId>dev.daymor.sakuraboot</groupId>
-    <artifactId>sakura-boot-basic</artifactId>
-    <version>{release-version}</version>
-</dependency>
-----
-
-The same can be applied with all the other modules of sakura boot. +
-The different artifactId are the following:
-
-* sakura-boot-basic
-* sakura-boot-log
-* sakura-boot-cache
-* sakura-boot-mapper
-* sakura-boot-specification
-* sakura-boot-hypermedia
-* sakura-boot-openapi
-
-And for the test modules, the different artifactId are the following:
-
-* sakura-boot-basic-test
-* sakura-boot-cache-test
-* sakura-boot-mapper-test
-* sakura-boot-specification-test
-* sakura-boot-hypermedia-test
-* sakura-boot-integration-test
-* sakura-boot-functional-test
-
-== Gradle
-
-=== Predefined dependencies
-
-To install with predefined dependencies for a production-ready application, add one starter to the project dependencies:
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql.
-
-[,kotlin,subs=+attributes]
-----
-implementation("dev.daymor.sakuraboot:sakura-boot-starter-predefined-basic:{release-version}")
-----
-
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, ehcache3 as cache provider, and a runtime postgresql.
-
-[,kotlin,subs=+attributes]
-----
-implementation("dev.daymor.sakuraboot:sakura-boot-starter-predefined-all-module:{release-version}")
-----
-
-=== Custom dependencies
-
-To install with custom dependencies, add one starter to the project dependencies:
-
-This includes only the basic functionalities of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-implementation("dev.daymor.sakuraboot:sakura-boot-starter-basic:{release-version}")
-----
-
-This includes all the modules of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-implementation("dev.daymor.sakuraboot:sakura-boot-starter-all-module:{release-version}")
-----
-
-=== Test dependencies
-
-The test dependencies are available for unit tests, integration tests, and functional tests. +
-Integration and functional tests are available both with predefined starter and custom starter.
-There is no predefined starter for unit test.
-
-==== Predefined dependencies
-
-To install with predefined dependencies for a production-ready application, add one starter to the project dependencies:
-
-===== Functional tests
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql test container.
-
-[,kotlin,subs=+attributes]
-----
-functionalTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-predefined-basic-functional-test:{release-version}")
-----
-
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, and a runtime postgresql test container.
-
-[,kotlin,subs=+attributes]
-----
-functionalTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-predefined-all-module-functional-test:{release-version}")
-----
-
-===== Integration tests
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime h2 in-memory database.
-
-[,kotlin,subs=+attributes]
-----
-integrationTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-predefined-basic-integration-test:{release-version}")
-----
-
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, and a runtime h2 in-memory database.
-
-[,kotlin,subs=+attributes]
-----
-integrationTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-predefined-all-module-integration-test:{release-version}")
-----
-
-==== Custom dependencies
-
-To install with custom dependencies, add one starter to the project dependencies:
-
-===== Functional tests
-
-This includes only the basic functionalities of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-functionalTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-basic-functional-test:{release-version}")
-----
-
-This includes all the modules of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-functionalTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-all-module-functional-test:{release-version}")
-----
-
-===== Integration tests
-
-This includes only the basic functionalities of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-integrationTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-basic-integration-test:{release-version}")
-----
-
-This includes all the modules of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-integrationTestImplementation("dev.daymor.sakuraboot:sakura-boot-starter-all-module-integration-test:{release-version}")
-----
-
-===== Unit tests
-
-This includes only the basic functionalities of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-testImplementation("dev.daymor.sakuraboot:sakura-boot-starter-basic-unit-test:{release-version}")
-----
-
-This includes all the modules of sakura boot.
-
-[,kotlin,subs=+attributes]
-----
-testImplementation("dev.daymor.sakuraboot:sakura-boot-starter-predefined-all-module-unit-test:{release-version}")
-----
-
-=== Customisation
-
-For more fine-grained control over dependencies, import directly from each module and don't use starters:
-
-This includes the basic module with the core and log module of sakura boot and only necessary dependencies (e.g., spring-core, jakarta-persistence-api, etc).
-
-[,kotlin,subs=+attributes]
-----
-implementation("dev.daymor.sakuraboot:sakura-boot-basic:{release-version}")
-----
-
-The same can be applied with all the other modules of sakura boot. +
-The different artifactId are the following:
-
-* sakura-boot-basic
-* sakura-boot-log
-* sakura-boot-cache
-* sakura-boot-mapper
-* sakura-boot-specification
-* sakura-boot-hypermedia
-* sakura-boot-openapi
-
-And for the test modules, the different artifactId are the following:
-
-* sakura-boot-basic-test
-* sakura-boot-cache-test
-* sakura-boot-mapper-test
-* sakura-boot-specification-test
-* sakura-boot-hypermedia-test
-* sakura-boot-integration-test
-* sakura-boot-functional-test

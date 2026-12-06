@@ -1,5 +1,0 @@
-name: sakura-boot-mapper
-version: 'latest'
-title: Sakura Boot — mapper
-nav:
-  - modules/ROOT/nav.adoc

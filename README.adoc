@@ -1,214 +1,496 @@
-= Sakura Boot
-:toc: macro
+= Ultima Nexus JVM
+:toc: preamble
+:toclevels: 2
+:icons: font
+:source-highlighter: highlight.js
+:highlightjs-theme: monokai
 
-image:https://img.shields.io/github/v/release/daymor-dev/sakura-boot[GitHub Release]
-image:https://img.shields.io/github/deployments/daymor-dev/sakura-boot/github-pages[GitHub deployments]
-image:https://img.shields.io/github/license/daymor-dev/sakura-boot[GitHub License]
+[NOTE]
+====
+Version 0.9.0, a pre-release: the API is not frozen and the framework is not for production use. Development is paused for now; the future direction will be announced here.
+====
 
-image:https://github.com/codespaces/badge.svg[link="https://codespaces.new/daymor-dev/sakura-boot?quickstart=1", alt="Open in GitHub Codespaces"]
+image::ultima-nexus-logo.png[Ultima Nexus JVM,200]
 
-[.text-center]
-image::SakuraBootLogo.png[alt="Sakura Boot logo"]
+image:https://img.shields.io/github/v/release/daymor-dev/ultima-nexus-jvm?label=version[Version, link="https://github.com/daymor-dev/ultima-nexus-jvm/releases/latest"]
+image:https://img.shields.io/github/license/daymor-dev/ultima-nexus-jvm[License]
+image:https://github.com/daymor-dev/ultima-nexus-jvm/actions/workflows/ci.yml/badge.svg[CI, link="https://github.com/daymor-dev/ultima-nexus-jvm/actions/workflows/ci.yml"]
+image:https://github.com/daymor-dev/ultima-nexus-jvm/actions/workflows/publish.yml/badge.svg[Publish, link="https://github.com/daymor-dev/ultima-nexus-jvm/actions/workflows/publish.yml"]
+image:https://github.com/daymor-dev/ultima-nexus-jvm/actions/workflows/github-code-scanning/codeql/badge.svg[CodeQL, link="https://github.com/daymor-dev/ultima-nexus-jvm/actions/workflows/github-code-scanning/codeql"]
+
+image:https://github.com/codespaces/badge.svg[link="https://codespaces.new/daymor-dev/ultima-nexus-jvm?quickstart=1", alt="Open in GitHub Codespaces"]
 
 toc::[]
 
-This is a personal fork of the Sakura Boot framework originally created at https://github.com/Sansen-Shimizu/sakura-boot[Sansen Shimizu], now independently maintained.
+*Ultima Nexus JVM* is an architecture governance framework for the JVM ecosystem. It enforces consistent hexagonal architecture patterns through compile-time code generation and convention-based Gradle plugins.
 
-== Introduction
+== Why Ultima Nexus
 
-This framework, built on top of Spring Boot, is designed to speed up the development of robust backends.
-It ensures adherence to best practices while allowing a high degree of customization.
-The framework is structured using a modular architecture, making it easy to add or remove features based on the project’s specific needs.
+In the AI era, writing code is easy. Maintaining *consistent architecture* across teams, projects, and years is the real challenge.
 
-*Who should use this framework?*
+Ultima Nexus JVM solves this by making architectural patterns a *compile-time guarantee*, not a code review convention:
 
-* Developers with Spring Boot Experience: +
-This framework can help developers who’re already familiar with Spring Boot.
-** *Faster Development*: By using built-in configurations and pre-defined templates, this framework significantly reduces development time. +
-** *Best Practices Enforcement*: It ensures that the code adheres to best practices, reducing the risk of common mistakes.
-** *Highly Customizable*: The framework’s modular architecture allows developers to easily extend or modify functionality by adding or removing modules.
-It also includes a variety of tests for unit, integration, and functional testing.
-Developers can start with a quick, functional application and then gradually add custom logic or additional libraries as required.
-* Developers with Little or No Experience in Java or Spring Boot: +
-This framework can also help for those new to Java development or Spring Boot:
-** *Ease of Use*: Even developers with minimal Java experience can build reliable and maintainable backends using this framework.
-It abstracts much of the complexity of setting up a backend by providing production-ready default.
-** *Comprehensive Guidance*: Through well-documented Javadoc with example and pre-built modules, the framework helps developers avoid common pitfalls while ensuring that their applications are built on solid foundations.
+* **One annotation, full CRUD stack** -- `@GenerateStack` generates entity, repository, output port, service, input adapter, and controller following hexagonal architecture
+* **Architecture at compile time** -- dependency rules enforced by module boundaries, not documentation
+* **Pattern centralization** -- fix a bug in a generator, every entity in every project gets the fix on next recompile
+* **Three tiers of control** -- from one-annotation full app to per-layer surgical generation
+* **Multi-strategy PATCH** -- `@Patch` lets a single endpoint accept partial-DTO merge, RFC 7396 JSON Merge Patch, and RFC 6902 JSON Patch on a per-entity basis
+* **Bulk &amp; filtered writes** -- `@Bulk` adds body-driven bulk endpoints (`/{collection}/bulk`) and predicate-driven filtered writes (`PUT`/`PATCH`/`DELETE /{collection}?<filter>`) with a configurable, conservative-by-default safety posture
+* **Zero-tolerance quality** -- Checkstyle, PMD, SpotBugs with maxErrors=0 and maxWarnings=0
+* **GraalVM native ready** -- all generated code works with native image compilation
 
-*Modular Architecture*
+=== Who Should Use This
 
-One of the key strengths of this framework is its modular design.
-Modules can be easily added or removed, allowing developers to tailor the application to their specific needs.
-The framework includes a variety of pre-built modules, such as +
+[cols="1,3"]
+|===
+|Audience |Value
 
-* Caching +
-* DTO mapping +
-* Filtering +
-* Logging +
-* Hypermedia support(HATEOAS) +
-* OPENAPI documentation
+|*Beginners*
+|One annotation, working REST API. Learn hexagonal architecture by seeing what the framework generates.
 
-*Purpose*
+|*Teams*
+|Consistent patterns enforced at compile time across all developers. No architecture drift.
 
-This framework doesn’t intend to replace Spring Boot but instead complements it by enhancing the development process.
-It also integrates widely used libraries such as Hibernate, MapStruct, ...
-Spring boot is known for its convention over configuration, while retaining this important feature, Sakura boot introduces a convention over programming, providing predefined interface, class, and methods.
-Developers can start quickly with a modular, efficient solution while retaining the ability to customize every aspect of their application as needed.
+|*Architects*
+|Define entity annotations, configure generation options, govern patterns across the organization.
 
-*Why Version 0.1.0?*
+|*AI-assisted developers*
+|AI generates _through_ the framework, not around it. The processors guarantee correctness that AI alone cannot.
+|===
 
-The framework is still in early stage of development.
-While the core functionality is operational, users should be aware that there are still potential bugs and improvements to be addressed.
-Additionally, some modules, such as security, auditing, and others, are yet to be implemented before reaching a stable 1.0.0 release.
+== Quick Start
 
-Despite being in version 0.1.0, the framework can still be used for developing production-ready backends today.
-However, it may require more testing due to the possibility of bugs, and some key features may need to be added manually using spring boot.
-Moreover, developers should be cautious of potential breaking changes in future updates before the 1.0.0 release.
+One plugin in `settings.gradle.kts` — nothing else needed:
 
-Feel free to raise issues, propose enhancements, and contribute to the framework.
-Feedback will be taken into consideration to help reach a stable 1.0.0 release.
-
-== Prerequisites & Installation Instructions
-
-=== Prerequisites
-
-The framework uses Java 21 for its modern features, and it is the latest LTS JDK release.
-Currently, no backward compatibility with older versions is planned.
-
-Maven or Gradle are recommended.
-
-=== Installation
-
-To install with predefined dependencies for a production-ready application, follow this step:
-
-* With Maven:
-
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql.
-
-[,xml]
+.settings.gradle.kts
+[source,kotlin]
 ----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-complete") version "latest.release"
+}
+----
+
+.gradle.properties
+[source,properties]
+----
+# Project identity
+groupId=com.example
+version=0.1.0-SNAPSHOT
+
+# Gradle 9.x performance settings (recommended)
+org.gradle.parallel=true
+org.gradle.caching=true
+org.gradle.configuration-cache=true
+org.gradle.vfs.watch=true
+org.gradle.workers.max=6
+org.gradle.jvmargs=-Xmx2g -Xms256m -XX:MaxMetaspaceSize=384m -XX:+UseParallelGC -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError
+kotlin.daemon.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=256m
+----
+
+That's it. The `ultima-nexus-jvm-complete` settings plugin auto-configures every subproject with the full Ultima Nexus stack: Spring Boot 4.0, GraalVM native, quality checks, testing, Lombok, annotation processors, and the framework starter. No `build.gradle.kts` plugin block needed.
+
+Now write one record, get a full hexagonal CRUD stack:
+
+[source,java]
+----
+@GenerateStack
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+This generates 6 classes: `CompanyEntity`, `CompanyRepository`, `CompanyOutputPort`, `CompanyService`, `CompanyInputAdapter`, and `CompanyController` with endpoints for save, find, update, patch, and delete.
+
+Or generate an entire application from a single file:
+
+[source,java]
+----
+@GenerateApplication
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, @Nullable String name) {}
+
+    public record Department(@Nullable UUID id, @Nullable String title) {}
+}
+----
+
+This generates the full CRUD stack for both entities plus a `@SpringBootApplication` main class.
+
+== Installation
+
+=== Option A: All-In-One (Recommended)
+
+One settings plugin, zero build configuration:
+
+.settings.gradle.kts
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-complete") version "latest.release"
+}
+----
+
+Every subproject automatically gets the `ultima-nexus-jvm-application` bundle applied. Platform projects are auto-detected. The root project gets aggregation tasks.
+
+=== Option B: Settings + Version Catalog (Best Practice for Multi-Module)
+
+For projects that need different bundles per subproject, use the settings plugin with a version catalog.
+
+.settings.gradle.kts
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-settings") version "latest.release"
+}
+----
+
+Define plugin aliases in your version catalog. No version needed — the settings plugin auto-resolves all Ultima Nexus plugin versions:
+
+.gradle/libs.versions.toml
+[source,toml]
+----
+[plugins]
+ultimanexus-jvm-bundle-ultima-nexus-jvm-application = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application" }
+ultimanexus-jvm-bundle-ultima-nexus-jvm-library = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-library" }
+ultimanexus-jvm-bundle-gradle-project-root = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.gradle-project-root" }
+----
+
+Then use `alias()` in each subproject to choose the right bundle:
+
+[source,kotlin]
+----
+// web/build.gradle.kts — Ultima Nexus application (auto-includes starter + annotations + processor)
+plugins {
+    alias(libs.plugins.ultimanexus.jvm.bundle.ultima.nexus.jvm.application)
+}
+
+// core/build.gradle.kts — Ultima Nexus library (with Maven Central publishing)
+plugins {
+    alias(libs.plugins.ultimanexus.jvm.bundle.ultima.nexus.jvm.library)
+}
+----
+
+NOTE: Version catalogs (`libs`) cannot be used in `settings.gradle.kts` plugin blocks because the catalog has not been loaded yet. Use the direct `id("...") version "..."` syntax for settings plugins.
+
+=== Option C: Maven
+
+[source,xml]
+----
+<parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>4.0.2</version>
+</parent>
+
 <dependencies>
     <dependency>
-        <groupId>dev.daymor.sakura-boot</groupId>
-        <artifactId>sakura-boot-starter-predefined-basic</artifactId>
-        <version>${dev.daymor.sakura-boot.version}</version>
+        <groupId>dev.daymor.ultimanexus.jvm</groupId>
+        <artifactId>starter-spring-classic-backend</artifactId>
+        <version>latest.release</version>
     </dependency>
-</dependencies>
-----
-
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, ehcache3 as cache provider, and a runtime postgresql.
-
-[,xml]
-----
-<dependencies>
     <dependency>
-        <groupId>dev.daymor.sakura-boot</groupId>
-        <artifactId>sakura-boot-starter-predefined-all-module</artifactId>
-        <version>${dev.daymor.sakura-boot.version}</version>
+        <groupId>dev.daymor.ultimanexus.jvm</groupId>
+        <artifactId>annotation-jvm</artifactId>
+        <version>latest.release</version>
+        <scope>provided</scope>
     </dependency>
 </dependencies>
+
+<build>
+    <plugins>
+        <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-compiler-plugin</artifactId>
+            <configuration>
+                <annotationProcessorPaths>
+                    <path>
+                        <groupId>dev.daymor.ultimanexus.jvm</groupId>
+                        <artifactId>processor-java-spring-hibernate</artifactId>
+                        <version>latest.release</version>
+                    </path>
+                </annotationProcessorPaths>
+            </configuration>
+        </plugin>
+    </plugins>
+</build>
 ----
 
-* With Gradle:
+NOTE: Maven does not benefit from the Gradle convention plugins. Quality checks, test infrastructure, and build automation must be configured manually.
 
-This includes the basic functionalities of sakura boot, the necessary spring boot starter, and a runtime postgresql.
+=== Align Versions with the Bill of Materials
 
-[,kotlin]
+`ultima-nexus-jvm-bom` manages the version of every published module, so you name each module without a version. It manages only this framework's modules and combines with the Spring Boot BOM.
+
+[source,kotlin]
 ----
-implementation("dev.daymor.sakura-boot:sakura-boot-starter-predefined-basic:LATEST_VERSION")
-----
-
-This includes all the modules of sakura boot, the necessary spring boot starter, mapstruct, ehcache3 as cache provider, and a runtime postgresql.
-
-[,kotlin]
-----
-implementation("dev.daymor.sakura-boot:sakura-boot-starter-predefined-all-module:LATEST_VERSION")
+dependencies {
+    implementation(platform("dev.daymor.ultimanexus.jvm:ultima-nexus-jvm-bom:latest.release"))
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-backend")
+}
 ----
 
-For custom dependencies that include necessary dependencies, starters without predefined are also available:
+In Maven, import `dev.daymor.ultimanexus.jvm:ultima-nexus-jvm-bom` at the version you use, with `<type>pom</type>` and `<scope>import</scope>` in `dependencyManagement`.
 
-* sakura-boot-starter-basic
-* sakura-boot-starter-all-module
+== Architecture
 
-Starters are also available for test with:
+The framework follows *hexagonal architecture* (Ports & Adapters) with strict dependency rules:
 
-* sakura-boot-starter-basic-unit-test
-* sakura-boot-starter-basic-integration-test
-* sakura-boot-starter-basic-functional-test
-* Same for all-module and predefined.
+....
+Configuration -> Infrastructure/Adapter -> Application -> Domain
+....
 
-For more fine-grained control over dependencies, import directly from each module:
+Dependencies flow inward only. Domain has zero external dependencies.
 
-* sakura-boot-basic
-* sakura-boot-cache
-* ...
-* sakura-boot-basic-test
-* sakura-boot-cache-test
-* sakura-boot-functional-test
-* ...
+[cols="1,1,2"]
+|===
+|Layer |Modules |Responsibility
+
+|*Domain*
+|`domain-identifiable`
+|Core business interfaces. No framework dependencies.
+
+|*Application*
+|60 modules (ports, contracts, exceptions)
+|Use case definitions: input/output ports, DTOs, mappers.
+
+|*Adapter*
+|21 modules (input and output adapters, serializers, web exceptions)
+|Interface translation: adapts between external and internal formats.
+
+|*Infrastructure*
+|160 modules (Spring Data, services, MVC, WebFlux, messaging, AI, files, and more)
+|Framework-specific implementations: JPA repositories, REST controllers.
+
+|*Configuration*
+|97 modules (auto-configurations)
+|Bean wiring: Spring Boot auto-configuration of every capability.
+
+|*Starter*
+|55 starters
+|Dependency aggregation: a base starter, six archetypes (classic/performance/reactive × backend/fullstack), and opt-in capability families.
+
+|*Processors*
+|18 modules (entity, Spring, CRUD, application, Hibernate, gRPC, GraphQL, and more)
+|Compile-time code generation: 3-tier annotation system.
+|===
+
+Total: *491 framework modules* (including 72 test-support modules and 6 Kotlin Multiplatform modules); see the Modules Overview in the documentation.
+
+== Annotation System
+
+Three tiers of code generation, from surgical to full-application:
+
+=== Tier 1: Per-Layer Annotations
+
+Generate individual hexagonal layers independently. Each annotation supports two modes:
+
+* *On an entity* -- generates a standalone class (e.g., `CompanyService`)
+* *On a custom interface/abstract class* -- generates an implementation that inherits your custom code (e.g., `CompanyServiceImpl implements CompanyService`)
+
+Available annotations:
+
+* `@GenerateEntity` -- JPA entity from interface, class, or record
+* `@GenerateRepository` -- Spring Data repository interface
+* `@GenerateOutputPort` -- Data access abstraction
+* `@GenerateService` -- Business logic orchestrator
+* `@GenerateInputAdapter` -- Request/response transformation
+* `@GenerateController` -- REST controller with `@RequestMapping`
+
+Customization example -- add a custom endpoint to a generated controller:
+
+[source,java]
+----
+@GenerateController(path = "/companies")
+public abstract class CompanyController {
+
+    @GetMapping("/search")
+    public ResponseEntity<?> search(@RequestParam String query) {
+        // Your custom endpoint -- inherited by the generated class
+    }
+}
+// Generates CompanyControllerImpl extends CompanyController + all CRUD endpoints
+----
+
+The entity is resolved by convention: `CompanyController` -> `Company`. Use `entity = Product.class` for explicit override when convention doesn't apply.
+
+=== Tier 2: `@GenerateStack`
+
+One annotation generates all 6 classes:
+
+[source,java]
+----
+@GenerateStack(
+    operations = { SAVE, FIND_BY_ID, UPDATE_BY_ID, DELETE_BY_ID },
+    path = "/companies",
+    tableName = "company"
+)
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+=== Tier 3: `@GenerateApplication`
+
+Generate an entire multi-entity application:
+
+[source,java]
+----
+@GenerateApplication(
+    defaultPath = "/api",
+    defaultTablePrefix = "app_"
+)
+public final class MyApp {
+
+    public record Company(@Nullable UUID id, @Nullable String name) {}
+
+    @GenerateStack(operations = { SAVE, FIND_BY_ID })
+    public record Department(@Nullable UUID id, @Nullable String title) {}
+}
+----
+
+== Gradle Convention Plugins
+
+The companion project https://github.com/daymor-dev/ultima-nexus-jvm-gradle-plugins[ultima-nexus-jvm-gradle-plugins] provides the convention plugins for consistent build automation.
+
+=== Available Bundles
+
+[cols="1,2"]
+|===
+|Bundle |Description
+
+|`ultima-nexus-jvm-application`
+|**All-in-one** -- auto-includes starter, annotations, processor, Spring Boot, GraalVM, quality, testing, Lombok
+
+|`ultima-nexus-jvm-library`
+|Full library bundle with publishing support
+
+|`spring-boot-native-complete-application`
+|Spring Boot app with GraalVM, quality, testing, and reports (without auto-included Ultima Nexus dependencies)
+
+|`spring-boot-simple-application`
+|Spring Boot app with minimal configuration
+
+|`java-simple-library`
+|Java library with quality checks and testing
+
+|`spring-boot-simple-library`
+|Spring Boot library with BOM management
+|===
+
+All bundle plugin IDs have the prefix `dev.daymor.ultimanexus.jvm.gradle.bundle.`.
+
+=== Key Features
+
+* *Quality checks*: Checkstyle, PMD, SpotBugs, and Spotless formatting -- all zero-tolerance
+* *Testing infrastructure*: Unit, integration, functional, and performance test source sets with JaCoCo coverage
+* *Publishing*: Maven Central publishing with GPG signing
+* *Spring Boot*: Auto-configured BOM, DevTools, Docker Compose, AOT processing
+* *Reporting*: JaCoCo coverage reports, CycloneDX SBOM generation
+* *GraalVM native*: Native image build support with reachability metadata
+* *Settings plugin*: Auto-discovery of subprojects with consistent configuration
+
+== Example Projects
+
+The repository includes four example projects demonstrating different approaches:
+
+=== Manual Example (`example-project/spring/showcase/example-spring-application/`)
+
+Hand-written CRUD stack with all test suites (integration, functional, performance). Shows how to use the framework modules directly without code generation.
+
+=== Annotation Example (`example-project/spring/showcase/example-spring-annotation/`)
+
+Single-file application using `@GenerateApplication`. Demonstrates the full code generation stack -- one file generates the entire application.
+
+=== Customized Example (`example-project/spring/showcase/example-spring-customized/`)
+
+`@GenerateStack` for standard CRUD stack plus a hand-written custom controller with additional endpoints. Demonstrates how to extend generated code with application-specific behavior.
+
+=== Tenancy Example (`example-project/spring/tenancy/example-spring-tenancy/`)
+
+A multi-tenant SaaS application: every entity is `@TenantScoped` and the tenant runtime is enabled globally. Demonstrates Hibernate row-level isolation end-to-end, with a functional test proving one tenant never sees another's data.
+
+== Current Status
+
+*Version 0.9.0* -- Development is paused.
+
+[cols="1,3"]
+|===
+|Area |Status
+
+|*Architecture*
+|491 hexagonal modules, strict layer boundaries, GraalVM native ready
+
+|*Code generation*
+|3-tier annotation system, 18 processor modules
+
+|*Quality*
+|Zero-tolerance Checkstyle/PMD/SpotBugs
+
+|*Testing*
+|4-level infrastructure (unit, integration, functional, performance with JMH)
+
+|*Build*
+|Gradle convention plugins, configuration cache, Spring Boot 4.0
+
+|*Documentation*
+|Antora site, mandatory Javadoc with `{@snippet}` examples
+|===
+
+The framework builds and is covered by unit, integration and functional tests, but the API is not frozen: any release may change it without a deprecation period.
 
 == Documentation
 
-The project documentation is located in the link:./docs/[documentation] folder, and available at https://sakura-boot.daymor.dev/documentation[window=_blank].
+* *Online documentation*: https://ultima-nexus-jvm.daymor.dev/[ultima-nexus-jvm.daymor.dev]
+* *Javadoc*: All public APIs documented with mandatory compilable `{@snippet}` examples
+* *Example projects*: Manual and annotation-driven examples in link:example-project/[`example-project/`]
 
-All the classes are well-documented with Javadoc and example.
+== Contributing
 
-link:./example-project/[Example projects] are available to help understand how to use the framework in different basic situations.
+Contributions are welcome. See link:CONTRIBUTING.adoc[Contributing Guide] for details.
 
-== AI-Powered Development with Claude Code
+This project follows a link:CODE_OF_CONDUCT.md[Code of Conduct].
 
-Sakura Boot leverages Claude Code, an AI-powered coding assistant, to accelerate development while maintaining high code quality and consistency. Claude Code acts as an external contributor, following all framework conventions and best practices.
+== Related Projects
 
-=== Why Claude Code?
+[cols="1,2"]
+|===
+|Project |Description
 
-- **Faster Development**: Automate repetitive tasks like creating modules, tests, and documentation
-- **Quality Assurance**: Automatic code reviews and framework compliance checks
-- **Consistent Documentation**: Generate comprehensive Javadoc and Antora documentation
-- **Complete Testing**: Automatically create unit, integration, and functional tests
-- **Safe Contributions**: Built-in safeguards prevent accidental damage to critical code
+|https://github.com/daymor-dev/ultima-nexus-jvm-gradle-plugins[ultima-nexus-jvm-gradle-plugins]
+|Gradle convention plugins for build automation, quality, and publishing
 
-=== Features
-
-Claude Code is configured specifically for Sakura Boot with:
-
-- Custom commands for framework-specific tasks
-- Automated issue and sub-issue creation
-- Pull request generation with proper formatting
-- Code review capabilities
-- Three specialized AI agents (architect, test engineer, documentation writer)
-- Git workflow integration
-
-=== Documentation
-
-For detailed instructions on using Claude Code with Sakura Boot, see the link:./CLAUDE_CODE_GUIDE.adoc[Claude Code Integration Guide].
-
-== Contribution and Code of conduct
-
-Contributions are welcome! +
-If you find a bug, want to correct an issue or suggest improvements, please check out this link:./CONTRIBUTING.adoc[contributing].
-
-The project follows a code of conduct, please check out this link:./CODE_OF_CONDUCT.md[code of conduct].
+|https://github.com/daymor-dev/ultima-nexus-jvm-check[ultima-nexus-jvm-check]
+|Quality configuration distribution (Checkstyle, PMD, SpotBugs, formatter rules)
+|===
 
 == Acknowledgements
 
-This project is possible thanks to a number of open source frameworks and libraries, special thanks to :
+Built on top of:
 
-* https://github.com/spring-projects[The spring projects] and https://github.com/spring-projects/spring-boot[Spring
-boot].
-* https://github.com/hibernate[Hibernate]
-* https://github.com/mapstruct/mapstruct[Mapstruct]
-* https://github.com/springdoc[Spring doc]
-* https://github.com/projectlombok/lombok[Lombok]
-* https://github.com/jjohannes/gradle-project-setup-howto/tree/spring_boot[Gradle best practice]
-* https://antora.org/[Antora]
+* https://spring.io/projects/spring-boot[Spring Boot] and https://spring.io/projects/spring-framework[Spring Framework]
+* https://hibernate.org/[Hibernate ORM]
+* https://projectlombok.org/[Lombok]
+* https://antora.org/[Antora] for documentation
+* https://github.com/square/javapoet[JavaPoet] for code generation
+* https://github.com/skydoves/crayfish[Crayfish] for the multiplatform image cropper
 
-== Contact Information
+== Contact
 
-If you have any questions, feedback, or collaboration ideas, feel free to contact:
-
-* Email: link:mailto:sakura-boot@daymor.dev[sakura-boot@daymor.dev]
-* GitHub: https://github.com/daymor-dev/sakura-boot/discussions
+* Email: link:mailto:ultima-nexus@daymor.dev[ultima-nexus@daymor.dev]
+* GitHub Discussions: https://github.com/daymor-dev/ultima-nexus-jvm/discussions
 
 == License
 
-Sakura Boot is licensed under the https://www.apache.org/licenses/LICENSE-2.0[Apache License, Version 2.0].
+Ultima Nexus JVM is licensed under the https://www.apache.org/licenses/LICENSE-2.0[Apache License, Version 2.0].
+
+The documentation UI under `docs/antora-ui-ultima-nexus/` is derived from the Antora default UI (Copyright (C) 2017-present OpenDevise Inc. and the Antora Project) and stays under the https://www.mozilla.org/en-US/MPL/2.0/[Mozilla Public License 2.0]; its own `LICENSE` file applies to it.
+
+== What You Must License Yourself
+
+The framework is Apache-2.0, but some libraries it can work with have their own terms. Check them before you ship:
+
+jOOQ::
+The `@PersistJooq` backend uses the open-source edition (`org.jooq:jooq`, Apache-2.0), which supports the open-source databases such as PostgreSQL, MySQL, MariaDB and H2. A database that jOOQ sells only in its commercial editions (for example Oracle or SQL Server) needs a commercial jOOQ licence from the vendor.
+
+Vaadin::
+The optional Vaadin frontend depends on the open Vaadin core (`vaadin-core-internal`, Apache-2.0 components, Vaadin 25.3). The framework uses none of the commercial components (for example Charts, Grid Pro, Board); if you add them to your application, their commercial licence is yours to obtain.
+
+Liquibase::
+Flyway is the default migration tool. Liquibase is used only by the opt-in `starter-spring-migrations-liquibase` module (and one example), through Spring Boot's managed `liquibase-core`, currently 5.0.x, which is published under the Functional Source License (FSL-1.1-ALv2), not an open-source licence. The family starter `starter-spring-migrations` includes it too; depend on `starter-spring-migrations-flyway` alone to stay clear of it. Read the licence before adding either.
+

@@ -1,0 +1,319 @@
+= Configuration Surface Inventory
+:description: Every third-party property a consumer sets today, and the ultima-nexus.* key that wraps it.
+
+A consumer of the framework should configure it through the `ultima-nexus.*` namespace. This page lists every place where a consumer still sets a raw Spring, Jakarta, Hibernate or other third-party property, why, and what happens to it. The raw keys keep working: a wrapped key is a convenience layer that translates into the native setting.
+
+== Precedence
+
+. A raw third-party key a consumer sets always wins over the matching wrapped key, because the wrapped key is applied first and the native binding runs after it.
+. A wrapped key wins over a framework-shipped default.
+. A wrapped key that is not set contributes nothing.
+
+== Decisions
+
+[cols="1,3"]
+|===
+| Decision | Meaning
+
+| *Wrapped*
+| The framework ships an `ultima-nexus.*` key that translates into the native setting.
+
+| *Stay raw*
+| Owned by the deployment or by an ecosystem tool (secret managers, Docker Compose, Kubernetes, the Spring Boot Gradle plugin) that targets the raw key. Wrapping it would add a second name for the same thing without removing the first. It is documented here so a consumer knows it is intentional.
+|===
+
+== Inventory
+
+=== Web and API
+
+[cols="3,3,2,3,1"]
+|===
+| Raw key | Why a consumer sets it | Existing wrapper | Proposed wrapped key | Decision
+
+| `spring.mvc.apiversion.use.header`, `.query-parameter`, `.path-segment` (all under `use`)
+| Selects where the request carries the API version when the application does not use `@GenerateApplication`.
+| none
+| `ultima-nexus.api-versioning.use.header`, `.use.query-parameter`, `.use.path-segment`
+| Wrapped
+
+| `spring.mvc.apiversion.use.media-type-parameter[application/vnd.application+json]`
+| Selects the vendor media type that carries the version. The bracket form is mandatory: a dotted key mangles `/` and `+` and fails the context start with an `InvalidMimeTypeException`.
+| none
+| `ultima-nexus.api-versioning.use.media-type` plus `.use.media-type-parameter`
+| Wrapped
+
+| `spring.mvc.apiversion.supported`, `.default`, `.required`, `.detect-supported-versions`
+| Declares the accepted versions and the default.
+| none
+| `ultima-nexus.api-versioning.supported`, `.default-version`, `.required`, `.detect-supported-versions`
+| Wrapped
+
+| `server.servlet.context-path`, `spring.webflux.base-path`
+| Deployment-level path prefix.
+| `ultima-nexus.web.api-prefix` covers the API-only prefix
+| none
+| Stay raw
+
+| `server.http2.enabled`
+| Serves `h2c` to clients that use it with prior knowledge.
+| shipped default (TLS only)
+| none
+| Stay raw
+
+| `springdoc.swagger-ui.enabled`, `springdoc.api-docs.enabled`, `springdoc.api-docs.path`
+| Hides the Swagger UI or the spec endpoint in production.
+| `ultima-nexus.openapi.enabled`, `.info.*`, `.servers`
+| `ultima-nexus.openapi.ui-enabled`, `.api-docs-enabled`, `.api-docs-path`
+| Wrapped
+
+| `spring.graphql.graphiql.enabled`
+| Enables the GraphiQL page in an example.
+| none
+| `ultima-nexus.graphql.graphiql-enabled`
+| Wrapped
+
+| `spring.grpc.server.port`, `spring.grpc.server.reflection.enabled`
+| Port and reflection of the generated gRPC transport.
+| none
+| `ultima-nexus.grpc.port`, `.reflection-enabled`
+| Wrapped
+
+| `spring.http.clients.connect-timeout`, `.read-timeout`, `.redirects`, `.ssl.bundle`, `.reactive.connector`
+| Request factory behind the framework's outbound HTTP clients and the webhook dispatcher.
+| `ultima-nexus.http.services.<name>.*` for per-service settings
+| `ultima-nexus.http.connect-timeout`, `.read-timeout`, `.redirects`, `.ssl-bundle`, `.reactive-connector`
+| Wrapped
+
+| `spring.hateoas.use-hal-as-default-json-media-type`
+| Media type of hypermedia responses.
+| none
+| `ultima-nexus.hypermedia.hal-default`
+| Wrapped
+
+| `spring.messages.basename`
+| Message bundles of the generated frontend.
+| contributed by the frontend post-processor
+| none
+| Stay raw
+|===
+
+=== Persistence and migrations
+
+[cols="3,3,2,3,1"]
+|===
+| Raw key | Why a consumer sets it | Existing wrapper | Proposed wrapped key | Decision
+
+| `spring.jpa.hibernate.ddl-auto`
+| Schema lifecycle: `validate` in production, `create-drop` or `update` while developing.
+| `ultima-nexus.persistence.schema-mode`
+| `ultima-nexus.persistence.schema-mode`
+| Wrapped
+
+| `spring.datasource.url`, `.username`, `.password`, `.driver-class-name`
+| Connection of the application database.
+| none
+| none
+| Stay raw
+
+| `spring.r2dbc.url`, `.username`, `.password`
+| Connection of a reactive database.
+| none
+| none
+| Stay raw
+
+| `spring.flyway.url`, `.user`, `.password`, `.enabled`
+| Migration connection and switch.
+| `MigrationLocationPostProcessor` contributes the locations
+| none
+| Stay raw
+
+| `spring.flyway.baseline-on-migrate`, `.baseline-version`, `.locations`
+| Lets Flyway and Liquibase share one schema.
+| `MigrationLocationPostProcessor`
+| `ultima-nexus.migration.baseline-on-migrate`, `.baseline-version`
+| Wrapped
+
+| `spring.liquibase.enabled`, `.change-log`
+| Switches Liquibase and names the generated change log.
+| none
+| `ultima-nexus.migration.liquibase.enabled`, `.change-log`
+| Wrapped
+
+| `spring.sql.init.mode`
+| Seeds data in an example.
+| none
+| none
+| Stay raw
+
+| `spring.jpa.open-in-view`, `spring.jpa.properties.hibernate.default_batch_fetch_size`
+| Shipped defaults the consumer may override.
+| shipped default
+| `ultima-nexus.persistence.open-in-view`, `.batch-fetch-size`
+| Wrapped
+
+| `spring.jpa.properties.hibernate.jdbc.batch_size`, `.order_inserts`, `.order_updates`, `.jdbc.batch_versioned_data`
+| Hibernate JDBC batching behind bulk operations.
+| shipped default (`JpaBatchingDefaultsPostProcessor`); `ultima-nexus.bulk.*`
+| `ultima-nexus.bulk.jdbc-batch-size`
+| Wrapped
+
+| `spring.jpa.properties.hibernate.generate_statistics`
+| Hibernate statistics in an observability example.
+| none
+| `ultima-nexus.observability.hibernate-statistics`
+| Wrapped
+
+| `spring.batch.job.enabled`, `spring.batch.jdbc.initialize-schema`
+| Stops Spring Batch from launching jobs at startup and creates its schema.
+| `ultima-nexus.batch.*`
+| `ultima-nexus.batch.launch-on-startup`, `.initialize-schema`
+| Wrapped
+
+| `spring.data.redis.host`, `.port`; `spring.cache.type`
+| Cache backend.
+| `ultima-nexus.cache.*`
+| none for the connection; `ultima-nexus.cache.type`
+| Stay raw (connection), wrapped (`type`)
+|===
+
+=== Messaging and integration
+
+[cols="3,3,2,3,1"]
+|===
+| Raw key | Why a consumer sets it | Existing wrapper | Proposed wrapped key | Decision
+
+| `spring.cloud.function.definition`, `spring.cloud.stream.bindings.*`
+| Names the generated consumer functions and the broker destinations.
+| `ultima-nexus.messaging.*` where it applies
+| `ultima-nexus.messaging.functions`
+| Wrapped
+
+| `spring.kafka.bootstrap-servers`, `spring.rabbitmq.host`, `spring.mail.host`, `spring.mail.port`
+| Broker and mail server addresses.
+| `ultima-nexus.notification.mail.*` for the mail content
+| none
+| Stay raw
+
+| `spring.cloud.discovery.client.simple.instances.<service>[n].uri`
+| Static service instances for the discovery client.
+| `ServiceDiscoveryEnvironmentPostProcessor`
+| `ultima-nexus.discovery.instances.<service>`
+| Wrapped
+|===
+
+=== Security
+
+[cols="3,3,2,3,1"]
+|===
+| Raw key | Why a consumer sets it | Existing wrapper | Proposed wrapped key | Decision
+
+| `spring.security.oauth2.client.registration.*`, `spring.security.oauth2.resource-server.jwt.*`
+| Identity provider credentials and issuer.
+| `ultima-nexus.security.filter-chain.jwt.*`
+| none
+| Stay raw
+
+| `spring.autoconfigure.exclude` of the Spring Security auto-configurations
+| Turned the Spring Security defaults off in an example that runs without authentication. No longer needed and no longer driven by any switch.
+| `ultima-nexus.security.filter-chain.mode=permit-all`, `ultima-nexus.security.method-security.enabled` (the deprecated `ultima-nexus.security.enabled=false` is an alias of both)
+| Per-concern switches replace the exclusion; the data-layer security beans stay on
+| Wrapped
+|===
+
+=== Observability and runtime
+
+[cols="3,3,2,3,1"]
+|===
+| Raw key | Why a consumer sets it | Existing wrapper | Proposed wrapped key | Decision
+
+| `management.endpoints.web.exposure.include`, `management.endpoint.health.show-details`, `management.endpoint.health.probes.enabled`, `management.info.env.enabled`
+| Exposes the actuator endpoints.
+| `ultima-nexus.observability.*`
+| `ultima-nexus.observability.endpoints`, `.health-details`, `.probes`
+| Wrapped
+
+| `management.observations.annotations.enabled`, `management.tracing.exemplars.include`
+| Switches observation annotations and exemplars on.
+| set by `FrameworkObservedAspect` and the metrics post-processor
+| none
+| Stay raw
+
+| `logging.file.path`, `logging.file.name`
+| File logging location.
+| `ultima-nexus.logging.*` covers the call logging only
+| `ultima-nexus.logging.file.path`, `.name`
+| Wrapped
+
+| `logging.structured.format.console`, `.file`, `logging.format.console`, `.file`
+| JSON log format.
+| `JsonLoggingEnvironmentPostProcessor`
+| none
+| Stay raw
+
+| `logging.level.*`
+| Per-logger levels.
+| none
+| none
+| Stay raw
+
+| `info.app.name`, `.version`, `.description`
+| Actuator `info` content.
+| none
+| none
+| Stay raw
+
+| `spring.threads.virtual.enabled`, `spring.jackson.*`
+| Shipped defaults the consumer may override.
+| shipped default
+| none
+| Stay raw
+|===
+
+=== Application and deployment
+
+[cols="3,3,2,3,1"]
+|===
+| Raw key | Why a consumer sets it | Existing wrapper | Proposed wrapped key | Decision
+
+| `spring.application.name`
+| Identity of the application, read by logging, tracing and discovery.
+| none
+| none
+| Stay raw
+
+| `spring.docker.compose.*`
+| Development-time Compose file and shutdown.
+| none
+| none
+| Stay raw
+
+| `spring.aot.enabled`
+| JVM launch property for an AOT-processed jar.
+| none
+| none
+| Stay raw
+
+| `spring.profiles.active`, `spring.config.import`
+| Spring Boot's own configuration loading.
+| none
+| none
+| Stay raw
+
+| `vaadin.productionMode`
+| Vaadin's production bundle.
+| `ultima-nexus.frontend.*`
+| none
+| Stay raw
+|===
+
+== Build-time and generated configuration
+
+* `VersioningConfigEmitter` emits `ApiVersioningConfiguration` in Java when `@ApiInfo(versioning = ...)` is set and an entity declares a version above 1. It does not read a property; the `ultima-nexus.api-versioning.*` keys and the raw `spring.mvc.apiversion.*` keys override its resolver at runtime.
+* `JpaRuntimeDefaultsPostProcessor`, `JpaBatchingDefaultsPostProcessor`, `RuntimeDefaultsPostProcessor`, `StrictDeserializationEnvironmentPostProcessor`, `MigrationLocationPostProcessor` and `ServiceDiscoveryEnvironmentPostProcessor` contribute raw keys at the lowest precedence. They are the sink a wrapped key writes into when the wrapped key is added for that knob.
+* Jakarta annotations (`jakarta.persistence`, `jakarta.validation`) appear in generated code only. No consumer sets a Jakarta property.
+
+== Status
+
+* Wrapped: API versioning on the servlet and the reactive stack, see xref:configuration.adoc#api-versioning[API Versioning]. The native key for "detect supported" is `spring.mvc.apiversion.detect-supported`; the key `detect-supported-versions` some older pages used is not a Spring Boot property and was silently ignored.
+* Wrapped: the schema mode, open-in-view and batch fetch size (`ultima-nexus.persistence.*`), the Flyway baseline and the Liquibase switches (`ultima-nexus.migration.*`), the springdoc endpoints (`ultima-nexus.openapi.ui-enabled|api-docs-enabled|api-docs-path`), the actuator exposure (`ultima-nexus.observability.endpoints|health-details|probes|hibernate-statistics`) and the per-concern security switches (`ultima-nexus.security.filter-chain.mode`, `ultima-nexus.security.method-security.enabled`; `ultima-nexus.security.enabled` is a deprecated alias), see xref:configuration.adoc#wrapped-keys[Wrapped Spring Keys].
+* Wrapped: the GraphQL, gRPC, HTTP client, hypermedia, batch, cache, log file, messaging, discovery and bulk keys, see xref:configuration.adoc#wrapped-keys[Wrapped Spring Keys]. Every row of this page is either wrapped or deliberately left raw.

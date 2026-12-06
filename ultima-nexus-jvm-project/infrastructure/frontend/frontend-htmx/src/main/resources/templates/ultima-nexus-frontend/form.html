@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::formContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Form</h1>
+</th:block>
+<th:block th:fragment="formContent">
+    <form class="un-form" th:fragment="form" method="post" th:action="@{${action}}">
+        <p class="un-notice" role="alert" th:if="${unCreateBlocked != null and !unCreateBlocked.isEmpty()}">
+            <span th:text="#{ultima-nexus.ui.create.restricted}">You cannot create this record.</span>
+            <th:block th:each="field : ${fields}" th:if="${unCreateBlocked.contains(field.name)}">
+                <strong th:text="${field.label}">Field</strong>
+            </th:block>
+        </p>
+        <th:block th:each="field : ${fields}"
+                  th:unless="${unHiddenFields != null and unHiddenFields.contains(field.name)}">
+            <div th:replace="~{ultima-nexus-frontend/form :: field(${field})}"></div>
+        </th:block>
+        <fieldset class="un-field un-sharing" th:if="${sharing != null}">
+            <legend th:text="#{ultima-nexus.ui.sharing}">Shared with</legend>
+            <label th:each="option : ${sharing}">
+                <input type="radio" name="sharing" th:value="${option.value}" th:checked="${option.selected}"/>
+                <span th:text="#{${option.messageKey}}">Choice</span>
+            </label>
+        </fieldset>
+        <div class="un-actions">
+            <button class="un-button" type="submit" th:text="#{ultima-nexus.ui.save}"
+                    th:unless="${unCreateBlocked != null and !unCreateBlocked.isEmpty()}">Save</button>
+            <a class="un-button" th:href="@{${basePath}}" th:text="#{ultima-nexus.ui.cancel}">Cancel</a>
+        </div>
+    </form>
+    <p class="un-notice" role="status" th:if="${unFileAdded != null}">
+        <span th:text="#{ultima-nexus.ui.file.added}">File added</span>: <strong th:text="${unFileAdded}">file</strong>
+    </p>
+    <div class="un-attachments" th:if="${unAttachmentsPath != null}"
+         th:attr="hx-get=@{${unAttachmentsPath}}" hx-trigger="load" hx-swap="outerHTML"></div>
+    <div class="un-children" th:each="path : ${unChildrenPaths}"
+         th:attr="hx-get=@{${path}}" hx-trigger="load" hx-swap="outerHTML"></div>
+</th:block>
+<th:block th:fragment="pickerOptions">
+    <option value=""></option>
+    <option th:each="option : ${options}" th:value="${option.value}"
+            th:selected="${option.selected}" th:text="${option.label}">Choice</option>
+</th:block>
+<th:block th:fragment="dependents">
+    <th:block th:each="field : ${dependents}">
+        <div th:replace="~{ultima-nexus-frontend/form :: field(${field})}"></div>
+    </th:block>
+</th:block>
+<th:block th:fragment="field(field)">
+    <div class="un-field" th:id="'un-field-' + ${field.name}" th:attr="hx-swap-oob=${field.oob} ? 'true' : null">
+        <th:block th:unless="${field.hidden}">
+            <label th:for="${field.name}" th:text="${field.label}">Field</label>
+            <input type="search" class="un-picker-search" th:if="${field.picker and field.search}" name="un-q"
+                   form="un-no-form" autocomplete="off"
+                   th:attr="hx-get=@{${field.searchPath}},hx-target='#' + ${field.name},hx-include='#' + ${field.name},placeholder=#{ultima-nexus.ui.filter.search},aria-label=#{ultima-nexus.ui.filter.search}"
+                   hx-trigger="input changed delay:300ms" hx-swap="innerHTML">
+            <select th:if="${field.picker}" th:id="${field.name}" th:name="${field.name}"
+                    th:disabled="${!field.editable}"
+                    th:required="${field.required or (unRequiredFields != null and unRequiredFields.contains(field.name))}"
+                    th:attr="hx-get=${field.dependentsPath} != null ? @{${field.dependentsPath}} : null,hx-include=${field.dependentsInclude},hx-trigger=${field.dependentsPath} != null ? 'change' : null,hx-swap=${field.dependentsPath} != null ? 'none' : null">
+                <option value=""></option>
+                <option th:each="option : ${field.options}" th:value="${option.value}"
+                        th:selected="${option.selected}" th:text="${option.label}">Choice</option>
+            </select>
+            <input th:unless="${field.picker}" type="text" th:id="${field.name}" th:name="${field.name}"
+                   th:value="${field.value}" th:readonly="${!field.editable}"
+                   th:required="${field.required or (unRequiredFields != null and unRequiredFields.contains(field.name))}"/>
+        </th:block>
+    </div>
+</th:block>
+</body>
+</html>

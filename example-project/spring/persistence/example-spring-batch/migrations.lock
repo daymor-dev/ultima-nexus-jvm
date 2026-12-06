@@ -1,0 +1,5 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_pallet id uuid not null, label varchar(255) not null, depot varchar(255) not null, PRIMARY KEY (id)
+002 create_consignment id uuid not null, reference varchar(255) not null, carrier varchar(255) not null, PRIMARY KEY (id)
+003 create_waybill id uuid not null, reference varchar(255) not null, carrier varchar(255) not null, PRIMARY KEY (id)

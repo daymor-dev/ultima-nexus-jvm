@@ -1,0 +1,196 @@
+-- The local record of one entity's rows.
+--
+-- Rows are stored as their encoded form rather than as columns per field, because the store is
+-- generic over the row type: the framework's store contract is one table for every entity, so a
+-- column-per-field schema would need a migration for every entity a build adds. The sequence
+-- column keeps insertion order, which the contract guarantees so a screen does not reshuffle.
+CREATE TABLE IF NOT EXISTS storedRow (
+    entity TEXT NOT NULL,
+    id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    PRIMARY KEY (entity, id)
+);
+
+CREATE TABLE IF NOT EXISTS pendingWrite (
+    entity TEXT NOT NULL,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    sequence INTEGER NOT NULL,
+    PRIMARY KEY (entity, id)
+);
+
+-- The version a queued change was based on. A table of its own rather than a column of pendingWrite:
+-- every statement here is CREATE TABLE IF NOT EXISTS and runs on each open, so a column added to a table an
+-- older build already created would never appear on that device. A separate table is created on first open and
+-- an older queue's rows simply have no entry, which reads as "no known version".
+CREATE TABLE IF NOT EXISTS pendingWriteVersion (
+    entity TEXT NOT NULL,
+    id TEXT NOT NULL,
+    baseVersion TEXT NOT NULL,
+    PRIMARY KEY (entity, id)
+);
+
+-- The queue. One row per queued change, named by its key: a create that was already sent stays as it was while
+-- the later changes to its row are queued behind it, so a row can hold several. The pendingWrite and
+-- pendingWriteVersion tables above are what builds before keys existed wrote; their rows are moved here, each with
+-- a key of its own, when the database is opened.
+CREATE TABLE IF NOT EXISTS pendingEntry (
+    entity TEXT NOT NULL,
+    entryKey TEXT NOT NULL,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    baseVersion TEXT,
+    dispatched INTEGER NOT NULL DEFAULT 0,
+    sequence INTEGER NOT NULL,
+    PRIMARY KEY (entity, entryKey)
+);
+
+-- Which server identity a row created offline received. A NULL server identity means the create was queued
+-- and has not reached the server yet. Shared by every entity: a write for one entity names a row of another.
+CREATE TABLE IF NOT EXISTS localIdentity (
+    localId TEXT NOT NULL PRIMARY KEY,
+    serverId TEXT
+);
+
+-- The links a relationship holds between rows of one entity and the rows they relate to, as the server last
+-- said them. One row per link, shared by every entity and relationship for the reason storedRow is.
+CREATE TABLE IF NOT EXISTS storedLink (
+    entity TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    target TEXT NOT NULL,
+    PRIMARY KEY (entity, relation, owner, target)
+);
+
+selectRows:
+SELECT body FROM storedRow WHERE entity = :entity ORDER BY sequence;
+
+selectRow:
+SELECT body FROM storedRow WHERE entity = :entity AND id = :id;
+
+-- Reuses the row's existing position when it is already known, so replacing a row does not move it
+-- to the end of a list a screen is showing; a new row takes the next free position.
+nextRowSequence:
+SELECT COALESCE(
+    (SELECT sequence FROM storedRow WHERE entity = :entity AND id = :id),
+    (SELECT COALESCE(MAX(sequence), 0) + 1 FROM storedRow WHERE entity = :entity)
+);
+
+-- Written as REPLACE rather than as an UPSERT because ON CONFLICT ... DO UPDATE needs SQLite
+-- 3.24, and the version bundled with a device is not something the framework chooses. The
+-- sequence is resolved before the write instead, which the default dialect expresses portably.
+upsertRow:
+REPLACE INTO storedRow(entity, id, body, sequence)
+VALUES (:entity, :id, :body, :sequence);
+
+selectRowIds:
+SELECT id FROM storedRow WHERE entity = :entity;
+
+deleteRow:
+DELETE FROM storedRow WHERE entity = :entity AND id = :id;
+
+deleteRows:
+DELETE FROM storedRow WHERE entity = :entity;
+
+selectPending:
+SELECT entity, id, kind, body, attempts, baseVersion, entryKey, dispatched, sequence
+FROM pendingEntry
+WHERE entity = :entity
+ORDER BY sequence;
+
+-- The last change queued for a row: the one a new change to the row is merged with.
+selectPendingTail:
+SELECT entity, id, kind, body, attempts, baseVersion, entryKey, dispatched, sequence
+FROM pendingEntry
+WHERE entity = :entity AND id = :id
+ORDER BY sequence DESC
+LIMIT 1;
+
+countPending:
+SELECT COUNT(*) FROM pendingEntry WHERE entity = :entity;
+
+nextPendingSequence:
+SELECT COALESCE(MAX(sequence), 0) + 1 FROM pendingEntry WHERE entity = :entity;
+
+upsertEntry:
+REPLACE INTO pendingEntry(entity, entryKey, id, kind, body, attempts, baseVersion, dispatched, sequence)
+VALUES (:entity, :entryKey, :id, :kind, :body, :attempts, :baseVersion, :dispatched, :sequence);
+
+deleteEntry:
+DELETE FROM pendingEntry WHERE entity = :entity AND entryKey = :entryKey;
+
+deleteEntriesOfRow:
+DELETE FROM pendingEntry WHERE entity = :entity AND id = :id;
+
+deleteAllEntries:
+DELETE FROM pendingEntry WHERE entity = :entity;
+
+raiseAttempts:
+UPDATE pendingEntry SET attempts = attempts + 1 WHERE entity = :entity AND entryKey = :entryKey;
+
+raiseAttemptsOfRow:
+UPDATE pendingEntry SET attempts = attempts + 1 WHERE entity = :entity AND id = :id;
+
+resetAttempts:
+UPDATE pendingEntry SET attempts = 0 WHERE entity = :entity AND entryKey = :entryKey;
+
+resetAttemptsOfRow:
+UPDATE pendingEntry SET attempts = 0 WHERE entity = :entity AND id = :id;
+
+markDispatched:
+UPDATE pendingEntry SET dispatched = 1 WHERE entity = :entity AND entryKey = :entryKey;
+
+markDispatchedOfRow:
+UPDATE pendingEntry SET dispatched = 1 WHERE entity = :entity AND id = :id;
+
+selectLegacyPending:
+SELECT p.entity, p.id, p.kind, p.body, p.attempts, v.baseVersion, p.sequence
+FROM pendingWrite AS p
+LEFT JOIN pendingWriteVersion AS v ON v.entity = p.entity AND v.id = p.id
+ORDER BY p.sequence;
+
+upsertPending:
+REPLACE INTO pendingWrite(entity, id, kind, body, attempts, sequence)
+VALUES (:entity, :id, :kind, :body, :attempts, :sequence);
+
+upsertPendingVersion:
+REPLACE INTO pendingWriteVersion(entity, id, baseVersion) VALUES (:entity, :id, :baseVersion);
+
+deleteLegacyPending:
+DELETE FROM pendingWrite;
+
+deleteLegacyPendingVersions:
+DELETE FROM pendingWriteVersion;
+
+selectLocalIdentities:
+SELECT localId, serverId FROM localIdentity;
+
+-- Ignored when the identity is already known: expecting twice must not forget an answer.
+expectLocalIdentity:
+INSERT OR IGNORE INTO localIdentity(localId, serverId) VALUES (:localId, NULL);
+
+resolveLocalIdentity:
+REPLACE INTO localIdentity(localId, serverId) VALUES (:localId, :serverId);
+
+deleteLocalIdentities:
+DELETE FROM localIdentity;
+
+selectLinks:
+SELECT owner, target FROM storedLink WHERE entity = :entity AND relation = :relation ORDER BY owner, target;
+
+insertLink:
+INSERT OR IGNORE INTO storedLink(entity, relation, owner, target) VALUES (:entity, :relation, :owner, :target);
+
+deleteLink:
+DELETE FROM storedLink WHERE entity = :entity AND relation = :relation AND owner = :owner AND target = :target;
+
+deleteRelationLinks:
+DELETE FROM storedLink WHERE entity = :entity AND relation = :relation;
+
+deleteEntityLinks:
+DELETE FROM storedLink WHERE entity = :entity;

@@ -1,0 +1,62 @@
+= Adapter Layer
+:description: Input and output adapters that translate between external formats and application logic.
+
+The adapter layer handles **transformations** between external representations and the application's internal models.
+
+== Role
+
+Adapters sit between the outside world and the application layer. They:
+
+* **Input adapters**: Transform incoming requests into application commands
+* **Output adapters**: Transform application results into external responses
+
+== The Adaptable Pattern
+
+Ultima Nexus provides the `Adaptable` pattern for chaining transformations:
+
+[source,java]
+----
+Adaptable<RequestModel, DomainModel, StopCondition> adapter = inputAdapter
+    .then(businessLogic)
+    .then(outputAdapter);
+
+ResponseEntity<?> result = adapter.adapt(request);
+----
+
+This creates a clean pipeline: parse request -> execute business logic -> build response.
+
+== Dependency Rule
+
+[cols="1,1"]
+|===
+| Allowed imports | Application, Domain
+| Forbidden imports | Infrastructure, Configuration
+|===
+
+== Modules
+
+[cols="2,3"]
+|===
+| Module | Description
+
+| `adapter`
+| Core adapter abstractions and the `Adaptable` pattern
+
+| `adapter-serializer`
+| Serialization adapter interfaces
+
+| `adapter-input-readable`
+| Input adapters for read operations
+
+| `adapter-input-writable`
+| Input adapters for write operations (save, update, patch, delete)
+
+| `adapter-output-readable`
+| Output adapters for read transformations
+
+| `adapter-output-writable`
+| Output adapters for write transformations
+
+| `web-exception`
+| Web exception adapters for HTTP error handling
+|===

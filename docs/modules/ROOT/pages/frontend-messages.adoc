@@ -1,0 +1,307 @@
+= Frontend Messages and Languages
+:toc: left
+:toclevels: 3
+
+Every word a generated frontend shows a person comes from a closed set, and each
+one can be translated without touching framework code — button labels and column
+headings as much as failure messages. This page covers both halves: what the
+framework guarantees about the words it shows, and how to supply them in another
+language.
+
+== What is translatable
+
+|===
+| Catalogue | Covers | Keys
+
+| `UiFailure` / `KmpFailureKind` | What went wrong | `ultima-nexus.failure.*`
+| `UiText` | The CRUD chrome every screen shows — Save, Cancel, Edit, Delete, empty states | `ultima-nexus.ui.*`
+| `UiOpsText` | The operational pages — sagas, service registry, webhooks, history, privacy | `ultima-nexus.ui.*`
+| `UiEntityText` | *Your* entity names and field labels, which come from the annotations | `ultima-nexus.entity.*`, `ultima-nexus.field.*`
+|===
+
+`UiText` and `UiOpsText` are separate enumerations for separate concerns — an
+application generating plain CRUD never renders a saga step — but they share one key
+namespace through the `UiWord` interface, so a translation file never has to care
+which one a word came from.
+
+To declare which languages you ship:
+
+[source,properties]
+----
+ultima-nexus.frontend.languages = en,fr,ja
+----
+
+Vaadin negotiates the browser's `Accept-Language` against that list; Spring's
+`MessageSource` has no such list of its own, so it is stated once and both renderers
+honour it.
+
+== Why the words are a closed set
+
+A failure reaches a screen as a value, never as a message. The server-rendered
+frontends use `UiFailure`; the multiplatform client uses `KmpFailureKind`. Both are
+enumerations with one sentence each, and both deliberately say the same things.
+
+The reason is that a string carrier cannot separate audiences. Anything that holds
+a message will eventually render it, and the messages a framework has on hand are
+written for whoever wrote the code: `could not execute statement` tells a person
+nothing they can act on, while telling a stranger the shape of a schema. Choosing a
+value instead makes the audience part of the type.
+
+Nothing is left to that discipline alone. Both server stacks install a catch-all,
+so an exception nobody classified still resolves to `UNKNOWN` and still reads
+*Something went wrong. Please try again.* rather than reaching the page.
+
+TIP: `UiFailure.retryable()` says whether repeating the request could plausibly
+succeed. The shipped error page offers *Try again* only when it can — offering it
+for a rejected credential trains people to press a button that cannot help.
+
+== Translating the framework's own sentences
+
+Each constant carries a stable key, of the form
+`ultima-nexus.failure.conflict`, derived from the constant name. The framework
+ships its English wording in `ultima-nexus-messages.properties` and adds that
+bundle to `spring.messages.basename` automatically, appending to whatever an
+application already declares rather than replacing it.
+
+To translate, put the keys in your own `messages_<language>.properties`:
+
+[source,properties]
+----
+# src/main/resources/messages_fr.properties
+ultima-nexus.failure.unknown=Une erreur est survenue. Veuillez réessayer.
+ultima-nexus.failure.not_found=Ceci n'est plus disponible.
+ultima-nexus.failure.conflict=Quelqu'un a modifié ceci avant vous. Rechargez pour voir la dernière version.
+----
+
+Your bundle is consulted first, so a key you define wins over the shipped wording —
+that is also how you reword a sentence in English without translating anything.
+
+**Every key is optional.** A key with no entry falls back to the sentence baked
+into the enumeration, so a half-translated application reads correctly rather than
+showing a blank space or a raw key.
+
+=== The failure key set
+
+|===
+| Key | Raised by
+
+| `ultima-nexus.failure.unauthenticated` | Both
+| `ultima-nexus.failure.forbidden` | Both
+| `ultima-nexus.failure.not_found` | Both
+| `ultima-nexus.failure.invalid` | Both
+| `ultima-nexus.failure.conflict` | Both
+| `ultima-nexus.failure.throttled` | Both
+| `ultima-nexus.failure.server_error` | Both
+| `ultima-nexus.failure.unknown` | Both
+| `ultima-nexus.failure.offline` | Multiplatform client only
+| `ultima-nexus.failure.timeout` | Multiplatform client only
+|===
+
+`offline` and `timeout` exist only on the client — a server rendering a page is not
+offline from itself — but they share the same bundle so one file covers every
+frontend an application ships.
+
+=== Start from the generated template
+
+You do not have to discover your keys by hand. Every build writes a
+ready-to-translate template of your application's own words, from the annotations it
+just read:
+
+[source]
+----
+build/classes/java/main/META-INF/ultima-nexus/messages-template.properties
+----
+
+[source,properties]
+----
+# Track
+ultima-nexus.entity.track=Track
+ultima-nexus.field.track.title=Title
+ultima-nexus.field.track.tracknumber=Track Number
+ultima-nexus.field.track.durationseconds=Duration Seconds
+----
+
+Copy it to `src/main/resources/messages_<language>.properties` and replace the right
+column. The English label is carried through as each value, so a translator can see
+what the word is supposed to mean, and a half-finished file still renders correctly.
+
+The template covers whichever renderer you generated — the words it keys are yours, and
+a Compose-only frontend needs them translated just as much as an htmx one.
+
+The framework itself ships French and Japanese for all of these keys, and a multiplatform client generates typed words, plurals and placeholders from the same bundles: see xref:translations.adoc[Translations for Multiplatform Clients].
+
+TIP: Apply the `translation-check` Gradle plugin to have the build tell you which keys
+a language is still missing, and to refuse an incomplete language in CI. See the Gradle
+plugins documentation.
+
+=== Translating your own entities and fields
+
+Entity names and field labels come from your annotations, so the framework cannot
+enumerate them — but it states where their translations live:
+
+[source,properties]
+----
+# messages_ja.properties
+ultima-nexus.entity.track=トラック
+ultima-nexus.field.track.title=タイトル
+----
+
+Field keys are scoped by entity, because the same field name legitimately reads
+differently on two entities — a `title` on a track and on a playlist may want
+different words in a language that inflects. Untranslated is the normal case: the
+screen falls back to the label the annotation declared.
+
+== Translating your own entity names and field labels
+
+Your domain words are not a set the framework can enumerate — they come from your
+annotations — but the keys they are translated under are fixed, and the generated
+screens resolve them:
+
+[source,properties]
+----
+# src/main/resources/messages_fr.properties
+ultima-nexus.entity.track       = Morceau
+ultima-nexus.field.track.title  = Titre
+ultima-nexus.field.track.artist = Artiste
+----
+
+The entity key is `ultima-nexus.entity.<entity>`, and a field's is
+`ultima-nexus.field.<entity>.<field>`, both lower-cased. Fields are scoped by entity
+because the same field name legitimately reads differently on two of them — a
+`title` on a track and on a playlist may want different words in a language that
+inflects.
+
+You do not have to work the keys out. The annotation processor writes every key your
+application could translate, with its current English text, to
+`META-INF/ultima-nexus/messages-template.properties` in your build output — copy the
+lines you want into a `messages_<lang>.properties` and translate them.
+
+IMPORTANT: A field's key is built from its **name**, not from the label shown today.
+The label is wording a translation replaces; the name is the stable identifier. So
+`releaseYear`, shown as "Release year", is keyed
+`ultima-nexus.field.track.releaseyear`.
+
+Untranslated is the normal case and costs nothing: the declared label is passed as
+the fallback, so a screen with no translations renders exactly what the annotations
+said. Both server-rendered backends resolve the same keys, so one file covers the
+Vaadin grid and the htmx table alike.
+
+TIP: `checkTranslations` reports language files that have drifted from the template —
+a key you added to one language and forgot in another, or one that no longer exists.
+It reports without failing by default; set `translationCheck.strict` to make it fail,
+so a half-translated release cannot ship from CI while a local build stays quiet.
+
+== Which language a reader gets
+
+The two rendering backends disagree about where the answer lives, and both are
+right for their own stack, so the framework states the question as a
+`UiLocaleSource` and lets each backend answer it.
+
+* **htmx / Thymeleaf** — the locale Spring resolved for the request, from
+  `Accept-Language`, a cookie, or the session, according to your `LocaleResolver`.
+* **Vaadin** — the locale held on the `UI`. A Flow view outlives the request that
+  created it, so reading a request-bound value there would answer with the server's
+  own language whatever the reader chose.
+* **Compose** — the `KmpTextResolver` the application provides through
+  `LocalUiText`. A language there is a value rather than a request attribute, so
+  the app can switch it while running; the two server backends cannot.
+
+Both server backends read one set of bundles through Spring's `MessageSource`, so
+the same key cannot answer differently on a Vaadin view and an htmx page.
+
+NOTE: Bundles are read as UTF-8, so non-Latin translations need no escaping. Write
+Japanese, Greek or Cyrillic directly in the `.properties` file.
+
+== Writing your own rendered controller
+
+A hand-written controller that returns view names should carry `@HtmxView` rather
+than `@Controller`:
+
+[source,java]
+----
+@HtmxView
+@RequestMapping("/ui/reports")
+public final class ReportController {
+    // Returns view names; never a response body.
+}
+----
+
+`@HtmxView` is itself a `@Controller`, so it needs no second annotation. It exists
+because `@Controller` cannot distinguish a page from a REST endpoint — Spring's own
+`@RestController` is meta-annotated with it — and the framework's rendered-failure
+advice must apply to the pages only. A controller annotated `@Controller` still
+works; it simply renders the container's default error page instead of the
+framework's when something fails, and a REST controller is unaffected either way.
+
+== Replacing a message resolver
+
+Declaring your own `UiTextResolver` bean replaces the framework's. It is the seam
+to use when translations live somewhere other than a properties bundle — a
+database, or a translation service:
+
+[source,java]
+----
+@Bean
+UiTextResolver uiTextResolver(final TranslationService translations) {
+
+    return (key, fallback) -> translations.lookup(key).orElse(fallback);
+}
+----
+
+WARNING: Always honour the `fallback`. Returning `null`, a blank string, or the key
+itself for an untranslated key is what puts developer-facing text on a user's
+screen — the one thing this whole mechanism exists to prevent.
+
+== On the multiplatform client
+
+The generated Compose screens resolve every word they show through the resolver in
+scope — the fixed chrome under `ultima-nexus.ui.*`, and the entity titles and
+field labels under the same `ultima-nexus.entity.*` and `ultima-nexus.field.*`
+keys the server-rendered pages use. One bundle entry therefore names a field on
+every surface it appears on. Provide the resolver once, around the content:
+
+[source,kotlin]
+----
+CompositionLocalProvider(LocalUiText provides resolver) {
+    AppTheme { MyNavHost() }
+}
+----
+
+`LocalUiText` defaults to `KmpTextResolver.Identity`, so an application that ships
+no translations renders the built-in English and a screen in a preview draws words
+without any setup. A hand-written screen reaches the same words with `uiText`:
+
+[source,kotlin]
+----
+Text(text = uiText(UiText.SAVE))
+Text(text = uiText("ultima-nexus.field.track.title", "Title"))
+----
+
+Because the client cannot read a `.properties` file on every target, the resolver
+holds the translations however the application chooses — a map in code, a
+platform resource lookup, or a fetch from the server. Only the keys are fixed.
+
+`KmpFailureKind.messageKey()` gives a failure's key the same way, and a
+`KmpTextResolver` resolves it, falling back to the built-in wording:
+
+[source,kotlin]
+----
+val resolver = KmpTextResolver { key, fallback ->
+    stringResourceOrNull(key) ?: fallback
+}
+
+val shown = when (val state = load) {
+    is LoadState.Failed -> state.message(resolver)
+    else -> ""
+}
+----
+
+`LoadState.Failed.message()` and `SyncState.Failed.message()` both take an optional
+resolver; called with no argument they return the built-in English.
+
+== See Also
+
+* xref:frontend-appearance.adoc[Light and Dark Appearance] — the other preference a person sets once.
+* xref:multiplatform-frontend.adoc[Multiplatform Frontend]
+* xref:multiplatform-client.adoc[Multiplatform Client]
+* xref:configuration.adoc[Configuration]

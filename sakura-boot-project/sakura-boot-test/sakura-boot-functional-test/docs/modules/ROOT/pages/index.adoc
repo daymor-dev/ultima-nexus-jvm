@@ -1,8 +1,0 @@
-= Sakura Boot — functional test
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot — functional test module — main page documentation
-
-[discrete]
-=== Functional testing the application
-
-The documentation will be updated soon.

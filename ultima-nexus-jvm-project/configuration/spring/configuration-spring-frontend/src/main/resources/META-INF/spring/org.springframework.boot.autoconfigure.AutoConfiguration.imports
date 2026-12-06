@@ -1,0 +1,5 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.frontend.FrontendAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.frontend.FrontendAppearanceAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.frontend.FrontendViewerAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.frontend.ServiceRegistryViewAutoConfig$HtmxServiceRegistryConfiguration
+dev.daymor.ultimanexus.jvm.configuration.spring.frontend.VaadinCsrfAutoConfig

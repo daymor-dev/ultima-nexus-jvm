@@ -1,0 +1,19 @@
+services:
+  database:
+    image: 'postgres:alpine'
+    container_name: example-spring-batch-postgres
+    ports:
+      - '5432'
+    environment:
+      - 'POSTGRES_USER=sa'
+      - 'POSTGRES_DB=database'
+      - 'POSTGRES_PASSWORD=password'
+
+  # The broker the Pallet @BatchDrain job drains. The image advertises localhost:9092 to its
+  # clients, so the host port must be 9092 too — a random one would hand every client an address
+  # nothing listens on.
+  kafka:
+    image: 'apache/kafka-native:3.8.0'
+    container_name: example-spring-batch-kafka
+    ports:
+      - '9092:9092'

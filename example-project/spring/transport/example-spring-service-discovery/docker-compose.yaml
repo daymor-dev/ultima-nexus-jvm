@@ -1,0 +1,31 @@
+services:
+  database:
+    image: 'postgres:alpine'
+    container_name: example-spring-service-discovery-postgres
+    ports:
+      - '5432'
+    environment:
+      - 'POSTGRES_USER=sa'
+      - 'POSTGRES_DB=database'
+      - 'POSTGRES_PASSWORD=password'
+
+  # Two instances of the same logical "billing" service. Nothing in the
+  # application knows either address: it names the service, and the resolver
+  # spreads consecutive calls across whichever instances are configured.
+  billing-1:
+    image: 'wiremock/wiremock:latest'
+    container_name: example-spring-service-discovery-billing-1
+    command: [ '--disable-banner', '--disable-http2-plain' ]
+    ports:
+      - '9101:8080'
+    volumes:
+      - './wiremock:/home/wiremock'
+
+  billing-2:
+    image: 'wiremock/wiremock:latest'
+    container_name: example-spring-service-discovery-billing-2
+    command: [ '--disable-banner', '--disable-http2-plain' ]
+    ports:
+      - '9102:8080'
+    volumes:
+      - './wiremock:/home/wiremock'

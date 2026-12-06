@@ -1,0 +1,61 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_voucher id uuid not null, code varchar not null, balance numeric not null, PRIMARY KEY (id), CONSTRAINT chk_voucher_balance CHECK (balance >= 0)
+002 create_manifest id uuid not null, reference varchar not null, recipient varchar, PRIMARY KEY (id)
+003 create_manifest_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_manifest_file_owner_source (owner_id, source_id)
+004 create_manifest_seal_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_manifest_seal_file_owner_source (owner_id, source_id)
+005 create_manifest_seal_current owner_id uuid not null, source_id uuid not null, PRIMARY KEY (owner_id)
+006 create_manifest_seal_preview_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_manifest_seal_preview_file_owner_source (owner_id, source_id)
+007 create_manifest_photo_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_manifest_photo_file_owner_source (owner_id, source_id)
+008 create_manifest_photo_current owner_id uuid not null, source_id uuid not null, PRIMARY KEY (owner_id)
+009 create_manifest_photo_thumbnail_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_manifest_photo_thumbnail_file_owner_source (owner_id, source_id)
+010 create_reading id uuid not null, sensor varchar not null, PRIMARY KEY (id)
+011 create_consignment id uuid not null, reference varchar not null, carrier varchar not null, PRIMARY KEY (id)
+012 create_parcel id uuid not null, label varchar not null, depot varchar not null, weight integer not null, courier varchar, PRIMARY KEY (id)
+013 create_shipment id uuid not null, reference varchar not null, status varchar not null, paid boolean not null, PRIMARY KEY (id)
+014 create_telemetry id uuid not null, metric varchar not null, PRIMARY KEY (id)
+015 create_annotation id uuid not null, note varchar not null, "owner" varchar, PRIMARY KEY (id)
+016 create_beacon id uuid not null, label varchar not null, PRIMARY KEY (id)
+017 create_ledger id uuid not null, name varchar not null, entries integer not null, PRIMARY KEY (id)
+018 create_manifest_photo_backdrop_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_manifest_photo_backdrop_file_owner_source (owner_id, source_id)
+019 alter_annotation published boolean
+020 create_annotation_reply id uuid not null, text varchar not null, annotation_id uuid, PRIMARY KEY (id), INDEX idx_annotation_reply_annotation_id (annotation_id)
+021 create_annotation_pin id uuid not null, note varchar not null, "owner" varchar, annotation_id uuid, PRIMARY KEY (id), INDEX idx_annotation_pin_annotation_id (annotation_id)
+022 add_foreign_keys fk_annotation_reply_annotation_id FOREIGN KEY (annotation_id) REFERENCES annotation (id) ON DELETE SET NULL, fk_annotation_pin_annotation_id FOREIGN KEY (annotation_id) REFERENCES annotation (id) ON DELETE SET NULL
+023 create_memo id uuid not null, title varchar not null, search_vector tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(title, ''))) STORED, PRIMARY KEY (id)
+024 create_waybill id uuid not null, reference varchar not null, status varchar not null, PRIMARY KEY (id)
+025 create_annotation_share id uuid not null, annotation_id uuid, inviter varchar, invitee varchar not null, status varchar not null, PRIMARY KEY (id), INDEX idx_annotation_share_annotation_id (annotation_id)
+026 add_foreign_keys fk_annotation_share_annotation_id FOREIGN KEY (annotation_id) REFERENCES annotation (id) ON DELETE SET NULL
+027 create_handover id uuid not null, label varchar not null, courier varchar, status varchar not null, PRIMARY KEY (id)
+028 create_diary id uuid not null, entry varchar not null, "owner" varchar, PRIMARY KEY (id)
+029 create_docket id uuid not null, title varchar not null, version bigint not null, PRIMARY KEY (id)
+030 create_docket_note id uuid not null, text varchar not null, docket_id uuid, PRIMARY KEY (id), INDEX idx_docket_note_docket_id (docket_id)
+031 create_docket_binder id uuid not null, name varchar not null, PRIMARY KEY (id)
+032 create_docket_binder_docket docket_binder_id uuid not null, docket_id uuid not null, PRIMARY KEY (docket_binder_id, docket_id), INDEX idx_docket_binder_docket_docket_id (docket_id)
+033 add_foreign_keys fk_docket_note_docket_id FOREIGN KEY (docket_id) REFERENCES docket (id) ON DELETE SET NULL, fk_docket_binder_docket_docket_binder_id FOREIGN KEY (docket_binder_id) REFERENCES docket_binder (id) ON DELETE CASCADE, fk_docket_binder_docket_docket_id FOREIGN KEY (docket_id) REFERENCES docket (id) ON DELETE CASCADE
+034 create_binder_tab id uuid not null, label varchar not null, binder_id uuid, PRIMARY KEY (id), INDEX idx_binder_tab_binder_id (binder_id)
+035 create_tab_note id uuid not null, text varchar not null, tab_id uuid, PRIMARY KEY (id), INDEX idx_tab_note_tab_id (tab_id)
+036 create_tab_note_docket_binder tab_note_id uuid not null, docket_binder_id uuid not null, PRIMARY KEY (tab_note_id, docket_binder_id), INDEX idx_tab_note_docket_binder_docket_binder_id (docket_binder_id)
+037 add_foreign_keys fk_binder_tab_binder_id FOREIGN KEY (binder_id) REFERENCES docket_binder (id) ON DELETE SET NULL, fk_tab_note_tab_id FOREIGN KEY (tab_id) REFERENCES binder_tab (id) ON DELETE SET NULL, fk_tab_note_docket_binder_tab_note_id FOREIGN KEY (tab_note_id) REFERENCES tab_note (id) ON DELETE CASCADE, fk_tab_note_docket_binder_docket_binder_id FOREIGN KEY (docket_binder_id) REFERENCES docket_binder (id) ON DELETE CASCADE
+038 create_folio id uuid not null, title varchar not null, version bigint not null, PRIMARY KEY (id)
+039 create_crate id uuid not null, label varchar not null, zone varchar, weight integer, PRIMARY KEY (id)
+040 create_locker id uuid not null, label varchar not null, zone varchar, "owner" varchar, PRIMARY KEY (id)
+041 framework_create_feature_flag_override sha256=73372d6884be28367c9aee3f656f0f37f12b37d0d4d7f3ffa991d9911003c674
+042 framework_create_transition_history sha256=2c1580d17199e60af12e51047d4391020860b55ecb1e1607e5f2aeb3e31a7f1f
+043 create_dossier id uuid not null, title varchar not null, deleted boolean not null, PRIMARY KEY (id)
+044 alter_folio created_at timestamptz, last_modified_at timestamptz, created_by varchar, last_modified_by varchar
+045 create_jotting id uuid not null, body varchar not null, "owner" varchar, deleted boolean not null, PRIMARY KEY (id)
+046 create_pickup id uuid not null, address varchar not null, sender varchar, carrier varchar not null, "window" varchar, status varchar not null, PRIMARY KEY (id)
+047 create_tune id uuid not null, title varchar not null, genre varchar, PRIMARY KEY (id)
+048 create_pouch id uuid not null, label varchar not null, "owner" varchar, PRIMARY KEY (id)
+049 create_pouch_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_pouch_file_owner_source (owner_id, source_id)
+050 create_pouch_seal_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_pouch_seal_file_owner_source (owner_id, source_id)
+051 create_pouch_seal_current owner_id uuid not null, source_id uuid not null, PRIMARY KEY (owner_id)
+052 create_pouch_seal_preview_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_pouch_seal_preview_file_owner_source (owner_id, source_id)
+053 create_receipt id uuid not null, reference varchar not null, body varchar not null, "owner" varchar, PRIMARY KEY (id), UNIQUE (reference)
+054 create_wharf id uuid not null, name varchar not null, PRIMARY KEY (id)
+055 create_derrick id uuid not null, label varchar not null, PRIMARY KEY (id)
+056 create_derrick_winch derrick_id uuid not null, winch_id uuid not null, PRIMARY KEY (derrick_id, winch_id), INDEX idx_derrick_winch_winch_id (winch_id)
+057 create_gangway id uuid not null, label varchar not null, wharf_id uuid, PRIMARY KEY (id), INDEX idx_gangway_wharf_id (wharf_id)
+058 create_winch id uuid not null, name varchar not null, PRIMARY KEY (id)
+059 add_foreign_keys fk_derrick_winch_derrick_id FOREIGN KEY (derrick_id) REFERENCES derrick (id) ON DELETE CASCADE, fk_derrick_winch_winch_id FOREIGN KEY (winch_id) REFERENCES winch (id) ON DELETE CASCADE, fk_gangway_wharf_id FOREIGN KEY (wharf_id) REFERENCES wharf (id) ON DELETE SET NULL

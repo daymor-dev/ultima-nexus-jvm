@@ -1,0 +1,726 @@
+= Filtering
+:description: Typed-record filtering of paginated find-all results, composable with custom JPA specifications.
+:toc:
+:toclevels: 3
+
+Filtering lets clients narrow a paginated `findAll` to rows that match a per-property operator predicate (`?nameLike=Acme%`, `?statusIn=ACTIVE&statusIn=PENDING`, `?companyNameStartsWith=Acme`, ...).
+The framework generates a typed `\{Entity}FilterRequest` record per `@Queryable(filterable = true)` entity, binds it from query parameters via Spring's implicit data binding, folds non-null components into a vendor-neutral `FilterRequest`, and resolves them at the persistence layer with Spring Data's `Specification` API.
+
+== Module map
+
+[cols="1,3"]
+|===
+| Module | Purpose
+
+| `application-contract-filter`
+| Vendor-neutral records and contracts: `FilterRequest`, `FilterCriterion`, `Operator`, `TypedFilterRequest`, `Filterable`.
+
+| `application-port-input-filter`
+| `InputPortFindAllFiltered` — service-side entry point.
+
+| `application-port-output-filter`
+| `OutputPortFindAllFiltered` — persistence-facing port.
+
+| `adapter-input-filter` / `adapter-output-filter`
+| Pass-through adapter shells; the inbound side takes the typed record directly (no input pipeline needed).
+
+| `spring-data-filter`
+| `RepositoryFindAllFiltered`, `FilterSpecificationBuilder`, `CriterionPredicateFactory` — turns a `FilterRequest` (and an optional custom `Specification`) into a Spring Data `Specification`.
+
+| `spring-service-filter`
+| `ServiceFindAllFiltered` (`@Transactional(readOnly = true)`).
+
+| `spring-web-mvc-filter`
+| `MvcControllerFindAllFiltered<F extends TypedFilterRequest, I, E>` exposes the `GET /` endpoint binding the typed record via Spring's implicit `@ModelAttribute` data binding.
+|===
+
+The capability hierarchy is `Filterable extends Pageable extends ListReadable`, so any service or controller that already supports pagination can opt into filtering by switching its port and repository to the filtered variants.
+
+== Operators
+
+`Operator` enumerates the predicates the framework knows how to render against a Spring Data `Specification`:
+
+[cols="1,1,3"]
+|===
+| Operator | Arity | Semantics
+
+| `EQ`, `NEQ`
+| Unary
+| Equality / inequality. Works for any comparable scalar.
+
+| `LIKE`
+| Unary
+| `LIKE` with caller-provided wildcards.
+
+| `STARTS_WITH`, `ENDS_WITH`, `CONTAINS`
+| Unary
+| `LIKE 'value%'` / `LIKE '%value'` / `LIKE '%value%'` with the literal value escaped. `CONTAINS` is the substring-match operator on `String` properties.
+
+| `I_EQ`, `I_NEQ`, `I_LIKE`, `I_STARTS_WITH`, `I_ENDS_WITH`, `I_CONTAINS`
+| Unary
+| Case-insensitive variants of the equality / `LIKE` family — compile to `lower(field) <op> lower(value)` (PostgreSQL `ILIKE`-equivalent). `String`-only.
+
+| `NOT_LIKE`, `NOT_STARTS_WITH`, `NOT_ENDS_WITH`, `NOT_CONTAINS`, `NOT_IN`, `NOT_BETWEEN`, `NOT_I_LIKE`, `NOT_I_STARTS_WITH`, `NOT_I_ENDS_WITH`, `NOT_I_CONTAINS`
+| Unary / Variadic / Binary (matches the positive variant)
+| Negation family — each compiles to `NOT (positive predicate)`. `NOT_IN` and `NOT_BETWEEN` keep the variadic / binary arity of their positive counterparts.
+
+| `GT`, `GTE`, `LT`, `LTE`
+| Unary
+| Strict / inclusive comparisons. Requires `Comparable` values.
+
+| `BETWEEN`
+| Binary
+| Inclusive range — `field BETWEEN low AND high`.
+
+| `IN`
+| Variadic
+| Set membership — `field IN (v1, v2, ...)`. May contain `null` entries.
+
+| `IS_NULL`, `IS_NOT_NULL`
+| Nullary
+| Null-presence checks.
+
+| `MEMBER_OF`
+| Unary
+| Element membership in a collection — JPQL `value MEMBER OF field`. Hibernate compiles to an `EXISTS` subquery.
+
+| `CONTAINS_ALL`
+| Variadic
+| Conjunction of `MEMBER OF` predicates — every supplied value must be a member.
+
+| `SIZE_EQ`, `SIZE_GT`, `SIZE_GTE`, `SIZE_LT`, `SIZE_LTE`
+| Unary
+| Collection cardinality comparisons — JPQL `SIZE(field) <op> value`.
+
+| `IS_EMPTY`, `IS_NOT_EMPTY`
+| Nullary
+| Collection emptiness checks — JPQL `field IS EMPTY` / `IS NOT EMPTY`.
+
+| `MATCHES`
+| Unary
+| PostgreSQL full-text search — compiles to `(search_vector @@ plainto_tsquery('english', cast(? as text)))`. Auto-registered on the synthetic `searchVector` property of entities that declare `@Schema(searchable = ...)` or annotate at least one field with `@Searchable`.
+|===
+
+`Operator.Arity` (`NULLARY`, `UNARY`, `BINARY`, `VARIADIC`) is enforced by `FilterCriterion`'s canonical constructor — building a criterion with the wrong number of values fails fast at construction time.
+
+== Type-driven default operators
+
+When a property has no explicit `@Filter(operators = {...})` override, the framework picks a default operator set based on the property's Java type:
+
+[cols="1,3"]
+|===
+| Property type | Default operators
+
+| `String`
+| `EQ`, `NEQ`, `LIKE`, `STARTS_WITH`, `ENDS_WITH`, `CONTAINS`, `IN`, plus the case-insensitive `I_*` family (`I_EQ`, `I_NEQ`, `I_LIKE`, `I_STARTS_WITH`, `I_ENDS_WITH`, `I_CONTAINS`) and the negation variants (`NOT_LIKE`, `NOT_STARTS_WITH`, `NOT_ENDS_WITH`, `NOT_CONTAINS`, `NOT_IN`, `NOT_I_LIKE`, `NOT_I_STARTS_WITH`, `NOT_I_ENDS_WITH`, `NOT_I_CONTAINS`).
+
+| `Number` (and subclasses), `Instant`, `LocalDate`, `LocalDateTime`
+| `EQ`, `NEQ`, `GT`, `GTE`, `LT`, `LTE`, `BETWEEN`, `NOT_BETWEEN`
+
+| `Boolean` / primitive `boolean`
+| `EQ`, `NEQ`
+
+| `enum`, `UUID`
+| `EQ`, `NEQ`, `IN`, `NOT_IN`
+
+| `@Embeddable` value object
+| Recurse into the embeddable's leaves with the embeddable name as a path prefix. The embeddable property itself receives no operators.
+
+| `Set<scalar>` / `List<scalar>` / `Collection<scalar>` (element collection of basic)
+| `MEMBER_OF`, `CONTAINS_ALL`, `SIZE_EQ`, `SIZE_GT`, `SIZE_GTE`, `SIZE_LT`, `SIZE_LTE`, `IS_EMPTY`, `IS_NOT_EMPTY`
+
+| `Set<Entity>` / `List<Entity>` (relationship collection)
+| `SIZE_EQ`, `SIZE_GT`, `SIZE_GTE`, `SIZE_LT`, `SIZE_LTE`, `IS_EMPTY`, `IS_NOT_EMPTY`
+
+| `Set<@Embeddable>` (element collection of embeddable)
+| `SIZE_EQ`, `SIZE_GT`, `SIZE_GTE`, `SIZE_LT`, `SIZE_LTE`, `IS_EMPTY`, `IS_NOT_EMPTY`
+
+| Anything else
+| `EQ`, `NEQ`
+|===
+
+Properties annotated `@Nullable` (jspecify or JSR-305) additionally receive `IS_NULL` and `IS_NOT_NULL`.
+
+== Enabling filtering
+
+Place `@Queryable(filterable = true)` on the source record:
+
+[source,java]
+----
+@Queryable(filterable = true)
+public record Company(
+        @Nullable UUID id,
+        String name,
+        CompanyStatus status,
+        @Nullable Instant createdAt) {}
+----
+
+The framework generates four companion classes per entity:
+
+* `CompanyFilterRequest` — the typed filter-request record bound on the controller.
+* `CompanySpecifications` — a utility class with one static `Specification<CompanyEntity>` factory per `(property, operator)` pair, for hand-rolled spec composition.
+* `CompanyPaths` — a constants class exposing type-safe `ScalarPath<T>` / `RelationPath` / `EmbeddablePath` constants for every filterable property; composes through `FilterPredicates.and / or / not` and `Specifications.from(...)` for programmatic multi-hop predicates. See <<paths-dsl>>.
+* `CompanyCustomSpecResolver` — a Spring `@Component` that wires an optional `@Bean Specification<CompanyEntity> companyCustomSpec` into the generated repository's `customSpec()` hook.
+
+== Fine-grained operator selection
+
+Per-property override via field-level `@Filter`:
+
+[source,java]
+----
+@Queryable(filterable = true)
+public record Company(
+        @Nullable UUID id,
+        @Filter(operators = {Operator.EQ, Operator.LIKE, Operator.STARTS_WITH}) String name,
+        CompanyStatus status) {}
+----
+
+Top-level whitelist / blacklist via nested `@FilterableFields`:
+
+[source,java]
+----
+@Queryable(filterable = true, fields = @FilterableFields(
+        include = {"name", "status"},
+        exclude = {"password"}))
+public record Company(...) {}
+----
+
+`include` acts as a whitelist when non-empty; `exclude` subtracts from the candidate set. Both apply only to top-level property names; relationship sub-paths inherit the include/exclude decision of their owning relationship.
+
+== The typed `\{Entity}FilterRequest` record
+
+Every `(property, operator)` pair becomes a nullable component on the generated record:
+
+[source,java]
+----
+public record CompanyFilterRequest(
+        @Nullable String nameEq,
+        @Nullable String nameLike,
+        @Nullable String nameStartsWith,
+        @Nullable String nameEndsWith,
+        @Nullable List<String> nameIn,
+        @Nullable CompanyStatus statusEq,
+        @Nullable List<CompanyStatus> statusIn,
+        @Nullable Instant createdAtEq,
+        @Nullable Instant createdAtGt,
+        @Nullable Instant createdAtGte,
+        @Nullable Instant createdAtLt,
+        @Nullable Instant createdAtLte,
+        @Nullable Instant createdAtBetweenStart,
+        @Nullable Instant createdAtBetweenEnd) implements TypedFilterRequest {
+
+    @Override
+    public FilterRequest toFilterRequest() {
+        // ... folds non-null components into FilterCriterion list ...
+    }
+}
+----
+
+Component-name conventions:
+
+* `EQ`, `NEQ`, `GT`, `GTE`, `LT`, `LTE`, `MEMBER_OF` → single-value of the property's Java type, suffixed with the operator name (`nameEq`, `createdAtGt`, `tagsMemberOf`, ...).
+* `LIKE`, `STARTS_WITH`, `ENDS_WITH`, `CONTAINS`, the case-insensitive `I_*` family, and the negation variants `NOT_*` / `NOT_I_*` → single `String` (`nameLike`, `nameStartsWith`, `nameContains`, `nameIContains`, `nameNotLike`, `nameNotIContains`, ...).
+* `BETWEEN`, `NOT_BETWEEN` → two components: `\{prop}BetweenStart` / `\{prop}BetweenEnd` (or `\{prop}NotBetweenStart` / `\{prop}NotBetweenEnd`).
+* `IN`, `NOT_IN` → `List<\{type}>` — Spring binds repeated `?statusIn=A&statusIn=B` (or `statusNotIn`) natively.
+* `IS_NULL`, `IS_NOT_NULL` → `Boolean` (presence + true triggers the predicate).
+* `or` → `Boolean` (top-level OR-composition flag — see the wire format table below).
+
+The record is **vendor-neutral** — it imports only `java.util.*`, jspecify, and the framework filter contracts. No Spring, no JPA, no springdoc imports. The same record can be bound by any framework that supports record data binding.
+
+The record IS the allowlist. Spring binding can only populate components that exist on the record, so a request for an unknown filter (`?unknownProperty=foo`) is silently ignored — it is structurally impossible to send a filter the entity doesn't declare.
+
+== Wire format
+
+[cols="1,2"]
+|===
+| URL | Effect
+
+| `GET /companies`
+| Unfiltered — every component is null.
+
+| `GET /companies?nameStartsWith=Acme`
+| `name LIKE 'Acme%'`.
+
+| `GET /companies?nameEq=Globex&statusEq=ACTIVE`
+| `name = 'Globex' AND status = 'ACTIVE'`.
+
+| `GET /companies?statusIn=ACTIVE&statusIn=PENDING`
+| `status IN ('ACTIVE', 'PENDING')`. Repeat the same parameter for each value.
+
+| `GET /companies?createdAtBetweenStart=2025-01-01T00:00:00Z&createdAtBetweenEnd=2025-12-31T23:59:59Z`
+| `createdAt BETWEEN '2025-01-01' AND '2025-12-31'`. Both endpoints required.
+
+| `GET /companies?nameIsNull=true`
+| `name IS NULL`. Set to `true` to apply.
+
+| `GET /companies?nameContains=acme`
+| `name LIKE '%acme%'` (case-sensitive substring match).
+
+| `GET /companies?nameIContains=acme`
+| `lower(name) LIKE '%acme%'` (case-insensitive substring match — also `?nameIEq=`, `?nameILike=`, `?nameIStartsWith=`, `?nameIEndsWith=`).
+
+| `GET /companies?statusNotIn=DRAFT&statusNotIn=DELETED`
+| `status NOT IN ('DRAFT', 'DELETED')`. Each `NOT_*` operator is the negation of its positive variant.
+
+| `GET /companies?nameNotStartsWith=internal`
+| `name NOT LIKE 'internal%'`.
+
+| `GET /companies?nameContains=acme&descriptionContains=acme&or=true`
+| `name LIKE '%acme%' OR description LIKE '%acme%'`. The top-level `?or=true` flag switches the conjunction over criteria into a disjunction. Default (no `?or=true`) is conjunction. Mixed nested `(a AND b) OR (c AND d)` boolean trees are intentionally not supported by the typed-record contract — for arbitrary boolean expressions, compose hand-rolled `Specification<E>` predicates via the <<custom-spec,`customSpec` escape hatch>>.
+|===
+
+Pagination and sorting compose with filtering — `?nameStartsWith=Acme&page=1&size=20&sort=name,desc` is a valid combined request.
+
+=== Boolean composition: `?or=true` (top-level OR)
+
+By default, every criterion in a request is combined with logical conjunction (`AND`). To switch the whole request to disjunction (`OR`), add the top-level `?or=true` flag — every component still maps to its own criterion, but the persistence chain emits `OR` instead of `AND` over the criterion list.
+
+[source]
+----
+GET /companies?nameContains=acme&descriptionContains=acme&or=true
+=> WHERE name LIKE '%acme%' OR description LIKE '%acme%'
+----
+
+This is the typical search-bar pattern: "match this term in any of these fields". For arbitrary nested boolean trees (`(a AND b) OR (c AND d)`), the typed-record contract intentionally does not introduce a runtime-parsed expression syntax — use the <<custom-spec,`customSpec` escape hatch>> to compose hand-rolled `Specification<E>` predicates.
+
+== Relationship traversal
+
+This section covers *forward* traversal — filtering by properties on the relationship's target. The companion section <<inverse-relationships>> covers the inverse direction (filtering parents by properties of their owned children) and applies whenever the framework discovers an owning-side `@ManyToOne` / `@OneToOne` in the round, with no extra annotation needed.
+
+`@Filter(traversable = true)` on a relationship property recurses one hop into the target entity and exposes its filterable members on the parent's typed record, flattened with the relationship name as a prefix:
+
+[source,java]
+----
+@Queryable(filterable = true)
+public record Department(
+        @Nullable UUID id,
+        String title,
+        @Filter(traversable = true)
+        @Relationship(generate = {RelationshipFeature.FIND}) @Nullable Company company) {}
+----
+
+The generated `DepartmentFilterRequest` carries `companyNameEq`, `companyNameStartsWith`, `companyStatusEq`, etc. — every filterable property of `Company` is exposed as `company` + capitalised member name. Cycles are short-circuited (the framework will not recurse back into the source type).
+
+[NOTE]
+====
+*Single-hop only on the wire.* `@Filter(traversable = true)` registers leaves at one level of indirection. Chains like `a.b.c.field` (e.g. `?companyAddressCity=...` reaching from `Department` through `Company.address`) are *not* registered as wire-form components — only `Company`'s own scalar leaves are.
+
+Reasons mirror the collection-element opt-in: the typed-record component count would explode quickly, every additional hop costs another JOIN at runtime, and most multi-hop predicates are query-shape decisions that belong in a programmatic specification.
+
+For multi-hop predicates, use the type-safe path DSL via the generated `\{Entity}Paths` constants composed through the `@Bean Specification<T> \{entity}CustomSpec` escape hatch — see <<paths-dsl>>. The relationship-finder sub-resource endpoint that the target's `@GenerateStack` already provides is an alternative when the multi-hop access is itself a first-class read pattern.
+
+Traversed-relationship filters (`?companyNameEq=Acme`) join through `dept.company` for the WHERE clause but leave the relationship LAZY by default — accessing it after the page returns triggers an N+1 query. Pair the filter with `?expand=company` (or declare `@Queryable(defaultExpand = { "company" })` on the entity) to fetch the relationship eagerly. The same `?expand=` works on every paginated read endpoint — filtered, unfiltered, and programmatic callers — and on every entity that uses `@GenerateStack`. See xref:fetch-graph.adoc[Fetch graph] for the full contract, including the multiple-bag-fetch guard.
+====
+
+`@Filter` on a to-one relationship, or `@Relationship(generate = FIND | COUNT | EXISTS)` (both without `traversable = true`), registers a `<rel>.id` path with `EQ`, `NEQ`, `IN` operators, exposed as `companyIdEq`, `companyIdIn`, etc. on the typed record. The identifier is the foreign key the row holds, so every backend can filter by it. Filtering by the relationship reference itself (`?company=...`) is not registered — filtering by id or by traversed members is the documented entry point.
+
+[#inverse-relationships]
+== Inverse-relationship filtering
+
+The forward-traversal section above lights up paths in the direction of the declared `@ManyToOne`: `?companyIdEq=…` on the `Department` filter request follows `dept.company`. The framework also lights up the *inverse* direction automatically — `?departmentsIdEq=…` on the `Company` filter request — without requiring the parent entity to declare a `@OneToMany` collection and without forcing a JPA bidirectional mapping.
+
+The path is auto-registered for every owning-side `@ManyToOne` / `@OneToOne` discovered in the round of generated entities. The runtime compiles each criterion to a correlated `EXISTS` subquery rooted at the owner-side entity:
+
+[source,sql]
+----
+-- ?departmentsIdEq=<deptId> on /companies
+SELECT c.* FROM company c
+WHERE EXISTS (SELECT 1 FROM department d
+              WHERE d.company_id = c.id
+              AND d.id = :deptId);
+----
+
+The framework correlates via the child's existing `@ManyToOne` join column — the parent does not need a `Set<DepartmentEntity> departments` collection in the JPA mapping for the predicate to compile.
+
+=== Path-name resolution
+
+Two resolution rules apply, in this order:
+
+. *User's declared collection name wins.* When the parent entity declares a collection-typed component whose element is the owner type, the framework reuses that field name as the inverse path. Bidirectional users get `?tasksIdEq=…` on `Project` for free using their own `tasks` collection name (regardless of whether `@Relationship(mappedBy = "project")` is also declared).
+. *Auto-derived fallback.* When the parent has no matching collection (the unidirectional case), the inverse path is derived from the owner's simple name in lower case with an `s` suffix — `Department` → `departments`, `Employee` → `employees`. The user gets a sensible default for free.
+
+When two distinct owners would auto-derive the same inverse name on the same parent, the framework raises a compile-time conflict pointing at both owner-side fields with actionable guidance.
+
+=== `@Filter(inverseRegister, inverseTraversable)` opt-out and deeper traversal
+
+Two attributes on the owning-side `@Filter` annotation control inverse-path emission:
+
+* `inverseRegister` (default `true`) — the inverse is auto-registered. Set to `false` on the owning-side reference to suppress the inverse path on the parent's filter request entirely.
+* `inverseTraversable` (default `false`) — when `true`, the parent's filter request additionally exposes every queryable scalar leaf of the owner entity, prefixed with the inverse path name (`tasksDescriptionEq`, `tasksTitleEq`, …). Without the opt-in, only the cheap `<inverse>.id` path family (`tasksIdEq`, `tasksIdIn`, …) is registered. Recursion is single-hop — deeper relationships on the owner are not flattened further (mirrors forward `@Filter(traversable = true)` semantics).
+
+[source,java]
+----
+@Queryable(filterable = true)
+public record Task(
+        @Nullable UUID id,
+        String description,
+        @Filter(inverseTraversable = true)
+        @Relationship(generate = {RelationshipFeature.FIND}) @Nullable Project project) {}
+----
+
+The `Project` filter request now carries `tasksIdEq`, `tasksIdIn`, `tasksIdNeq`, `tasksIdNotIn` (always) and `tasksDescriptionEq`, `tasksDescriptionLike`, etc. (because `inverseTraversable = true`).
+
+[NOTE]
+====
+*Single-query EXISTS.* The runtime emits exactly one prepared statement per inverse-filtered read — the `EXISTS` subquery is part of the `WHERE` clause, not a separate join or post-load fetch. Unlike forward-traversal filters that pair well with `?expand=` to avoid LAZY-load N+1 traffic, inverse filters never trigger N+1 because the parent's collection is not navigated for the predicate.
+====
+
+== Total count, related-row filters and joined sorts
+
+A screen that pages through a large list needs three things beyond the filters above: how many rows match in all, only the rows linked to a related entity, and an order by a column of that related entity. What the framework offers for each, and where it stops, is stated here so a backend is chosen knowing it.
+
+=== Total count
+
+The list endpoint counts the matching rows only when asked: `?total=true` makes the response page carry `totalElementsOrNull`, and without it the field is `null` and no count query runs. The count applies the same filter and the same ownership scope as the page, so it is the size of the list the caller could page through. A deployment can switch counting on for every request with `ultima-nexus.pagination.default-request-total`.
+
+The generated multiplatform client reads it through the opt-in `@GenerateClient(pages = true)`, which adds a `<operation>Page` twin of every list operation; see xref:ROOT:multiplatform-client.adoc#_listing_with_a_total[Multiplatform Client].
+
+=== A list scoped to a related row
+
+`@Relationship(type = MANY_TO_MANY, generate = FIND)` on the owning side declares a read from the other side: `GET /tags/\{tagId}/tracks` lists the tracks linked to one tag. That endpoint takes the *owner's own* typed filter, paging, sort and `total=true`, exactly as `GET /tracks` does, and ANDs them with the link:
+
+[source,text]
+----
+GET /tags/3f2a…/tracks?titleContains=blue&sort=title,asc&size=50&total=true
+----
+
+On JPA the association is walked in the criteria (`tags.id = :tagId`); on the relational backends the owner ids are read from the join table, through the tag's own ownership scope, and the page is cut with `id IN (…)`. A tag that its caller does not own is read through the tag's ownership scope, so it answers the empty page rather than revealing which rows it links.
+
+The filter's `or=true` cannot be combined with the link when it joins several criteria, because a flat criteria list cannot mix AND and OR; that request is refused as invalid input. Several tags at once are not offered by this endpoint. On JPA, `@Filter(traversable = true)` on the collection exposes the element's own leaves on `GET /tracks` (see <<_element_leaf_traversal_opt_in>>), routed through an `EXISTS` subquery, so one request can filter by a member of any of the tags. On the relational backends the same `tags.label` leaf is resolved by looking the matching tags up first and filtering on the owners the join table links them to (see <<_relationship_paths_on_relational_stores>>).
+
+=== Sorting by a column of a related entity
+
+A sort names a property of the entity, and the property may be a dotted path (`sort=album.title,asc`, `sort=album.artist.name,desc`).
+
+* *JPA*: the path is handed to Spring Data, which joins to the related table to order by it. The related entity must be mapped as a JPA association, and the path must exist; an unknown path is a client error.
+* *Relational backends (R2DBC, JDBC, jOOQ)*: not offered. These backends query a single table and hold a relationship as its foreign key, so a column of another table cannot appear in `ORDER BY`. A dotted sort reaches the database as an unknown column. The supported alternative is a column on the row itself that holds the value to sort by (for example `albumTitle`, kept current when the album changes), which then sorts and filters like any other column and pages with a stable keyset cursor.
+
+The limit is deliberate: emulating a join sort in memory would break paging (the first page would not be the first rows in order) and a hand-written join would give each backend its own copy of the filter translation.
+
+== Embeddable filtering
+
+`@Embeddable` value-object properties are flattened automatically — every leaf scalar of the embeddable becomes a top-level component on the parent's typed record, prefixed with the embeddable property name. No opt-in annotation is needed; embeddables are always part of the parent's logical state.
+
+[source,java]
+----
+@Embeddable
+public record Address(String street, String city, String zipCode) {}
+
+@Queryable(filterable = true)
+public record Company(
+        @Nullable UUID id,
+        String name,
+        Address address) {}
+----
+
+The generated `CompanyFilterRequest` exposes `addressStreetEq`, `addressStreetStartsWith`, `addressCityEq`, `addressCityIn`, `addressZipCodeEq`, etc. — one component per `(leaf, operator)` pair. The persistence chain resolves the dotted path via JPA Criteria's chained `path.get("address").get("city")` (no JOIN — embeddables share the parent's table).
+
+[cols="1,2"]
+|===
+| URL | Effect
+
+| `GET /companies?addressCityEq=Tokyo`
+| `address.city = 'Tokyo'`.
+
+| `GET /companies?addressZipCodeStartsWith=100`
+| `address.zip_code LIKE '100%'`.
+|===
+
+Only one-hop flattening is supported — nested embeddables (an `@Embeddable` whose property is itself another `@Embeddable`) are not registered.
+
+== Collection filtering
+
+Collection-typed properties (`Set<X>`, `List<X>`, `Collection<X>`) expose a fixed cardinality + emptiness operator vocabulary on the collection name itself. The framework distinguishes three structural cases:
+
+* *Relationship collections* (`Set<Company>`, `List<Department>` where the element is another generated entity) — register `SIZE_EQ`, `SIZE_GT`, `SIZE_GTE`, `SIZE_LT`, `SIZE_LTE`, `IS_EMPTY`, `IS_NOT_EMPTY` on the relationship name.
+* *Embeddable collections* (`Set<Address>` where `Address` is `@Embeddable`) — register the same cardinality / emptiness operators on the collection name.
+* *Element collections of basic types* (`Set<String> tags`, `List<UUID> tagIds`) — register `MEMBER_OF`, `CONTAINS_ALL`, plus the cardinality / emptiness operators on the collection name. The element type drives the value type of `MEMBER_OF` / `CONTAINS_ALL`.
+
+[source,java]
+----
+@Queryable(filterable = true)
+public record Company(
+        @Nullable UUID id,
+        String name,
+        Set<String> tags,
+        @Relationship(generate = {RelationshipFeature.FIND}) Set<Department> departments) {}
+----
+
+The generated `CompanyFilterRequest` exposes:
+
+* `tagsMemberOf`, `tagsContainsAll`, `tagsSizeEq`, `tagsSizeGt`, `tagsSizeGte`, `tagsSizeLt`, `tagsSizeLte`, `tagsIsEmpty`, `tagsIsNotEmpty` (element collection of basic).
+* `departmentsSizeEq`, `departmentsSizeGt`, ..., `departmentsIsEmpty`, `departmentsIsNotEmpty` (relationship collection).
+
+[cols="1,2"]
+|===
+| URL | Effect
+
+| `GET /companies?tagsMemberOf=premium`
+| `'premium' MEMBER OF tags`.
+
+| `GET /companies?tagsContainsAll=premium&tagsContainsAll=enterprise`
+| `'premium' MEMBER OF tags AND 'enterprise' MEMBER OF tags`.
+
+| `GET /companies?tagsSizeGte=2`
+| `SIZE(tags) >= 2`.
+
+| `GET /companies?tagsIsEmpty=true`
+| `tags IS EMPTY`.
+
+| `GET /companies?departmentsIsNotEmpty=true&departmentsSizeLte=10`
+| `departments IS NOT EMPTY AND SIZE(departments) <= 10`.
+|===
+
+Hibernate compiles `MEMBER OF`, `SIZE`, and `IS EMPTY` to efficient `EXISTS` subqueries — no JOINs, no cartesian-product duplicate-row issues, and no `distinct` workarounds. This keeps the generated SQL pagination-safe.
+
+=== Element-leaf traversal (opt-in)
+
+Add `@Filter(traversable = true)` to a collection-typed property to additionally expose the element type's filterable scalar leaves on the parent's typed record. Leaves are flattened with the collection name as a prefix and routed through a JPA `EXISTS` subquery at runtime, so the same no-cartesian-product / pagination-safe semantics applies to per-element predicates.
+
+[source,java]
+----
+@Queryable(filterable = true)
+public record Company(
+        @Nullable UUID id,
+        String name,
+        @Filter(traversable = true)
+        @Relationship(type = RelationshipType.MANY_TO_MANY,
+                generate = {RelationshipFeature.LINK, RelationshipFeature.FIND})
+        @Nullable Set<Tag> tags) {}
+----
+
+The generated `CompanyFilterRequest` carries the collection-level operators _and_ the per-element leaves:
+
+* `tagsSizeGte`, `tagsIsEmpty`, ... (collection-level — always present).
+* `tagsLabelEq`, `tagsLabelStartsWith`, `tagsLabelLike`, `tagsLabelIn`, ... (one component per leaf operator from `Tag.label`'s type-driven defaults).
+
+[cols="1,2"]
+|===
+| URL | Effect
+
+| `GET /companies?tagsLabelEq=premium`
+| `EXISTS (SELECT 1 FROM company.tags t WHERE t.label = 'premium')`.
+
+| `GET /companies?tagsLabelStartsWith=Pre`
+| `EXISTS (SELECT 1 FROM company.tags t WHERE t.label LIKE 'Pre%' ESCAPE '\\')`.
+
+| `GET /companies?tagsLabelIn=premium&tagsLabelIn=enterprise`
+| `EXISTS (SELECT 1 FROM company.tags t WHERE t.label IN ('premium','enterprise'))`.
+|===
+
+The opt-in is intentional. Without `@Filter(traversable = true)`, only the collection-level cardinality / emptiness operators are registered — the per-element leaves stay off the typed surface. Three reasons:
+
+* *Surface cost* — flattening every queryable leaf of every collection element multiplies the typed-record component count quickly.
+* *Predictable runtime cost* — `EXISTS` subqueries are cheap but not free; opting in signals the per-entity choice.
+* *Composability with sub-resource endpoints* — relationship-finder endpoints (`GET /companies/\{id}/tags?...`) already expose the target entity's full filter surface; element-leaf filtering on the parent is a different access pattern.
+
+Element-leaf traversal is single-hop only on the wire — chains through a collection cannot be re-traversed (e.g. `?tagsCompanyName=...`). For multi-hop predicates use the type-safe path DSL described in <<paths-dsl>>.
+
+Collection criteria — element leaves, cardinality, and inverse paths — are a JPA capability. The relational stores (R2DBC, Spring Data JDBC, jOOQ) filter on the columns of the table they read, so their generated request, typed client and GraphQL input carry only the entity's own properties and each to-one relationship's identifier; a collection criterion you asked for by name is reported at compile time. See xref:processors:jdbc-persistence.adoc[Spring Data JDBC], xref:processors:jooq-persistence.adoc[jOOQ] and xref:processors:r2dbc-persistence.adoc[R2DBC].
+
+== Full-text search (PostgreSQL `tsvector` + GIN)
+
+When an entity declares `@Schema(searchable = ...)` on the type or annotates one or more record components with `@Searchable`, the framework wires a complete PostgreSQL full-text search surface — no extra runtime dependencies beyond `spring-data-filter`:
+
+[source,java]
+----
+@GenerateStack(path = "/articles")
+@Queryable(filterable = true)
+@Schema(searchable = {"title", "body"})
+public record Article(@Nullable UUID id, String title, String body) {}
+----
+
+What gets generated and wired at runtime:
+
+* **A read-only `tsvector` column** on the entity (`columnDefinition = "tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(title, '') || ' ' || coalesce(body, ''))) STORED"`) plus a `getSearchVector()` getter — see the processor's xref:processors:annotations.adoc#_schema_searchable_postgresql_full_text_search[`@Schema(searchable = ...)`] section for the full DDL emission.
+* **A `GIN` index** created at runtime via Hibernate's `AdditionalMappingContributor` SPI (`spring-data-filter`'s `FullTextSearchAdditionalMappingContributor`) — the contributor scans entity bindings for `tsvector`-typed columns and emits `create index if not exists idx_<table>_search_vector on <table> using GIN (search_vector)` scoped to the PostgreSQL dialect family.
+* **Two HQL / Criteria functions** registered via `FunctionContributor` (`fts_matches(searchVector, term) -> Boolean`, `fts_rank(searchVector, term) -> Float`) — discovered automatically through `META-INF/services/org.hibernate.boot.model.FunctionContributor`.
+* **A synthetic `searchVector` queryable property** on the resolved query config carrying the `MATCHES` operator — the typed `\{Entity}FilterRequest` record exposes a `@Nullable String searchVectorMatches` component.
+
+=== Wire form: filtering
+
+[source,bash]
+----
+# Find articles whose tsvector matches the term "rocket"
+GET /articles?searchVectorMatches=rocket
+
+# Combine with other filters
+GET /articles?searchVectorMatches=rocket&page=1&size=20
+----
+
+The `MATCHES` predicate compiles to `cb.isTrue(cb.function("fts_matches", Boolean.class, root.get("searchVector"), cb.literal("rocket")))`, which Hibernate emits as `(search_vector @@ plainto_tsquery('english', cast(? as text)))`. PostgreSQL's `plainto_tsquery` parses the user-supplied term using the `english` text-search configuration — punctuation is ignored, words are stemmed, and stop-words are dropped before the lookup.
+
+=== Wire form: ranking
+
+`?sort=_searchRank,desc` is a synthetic sort key: when present alongside a `searchVectorMatches` filter, the framework adds an `ORDER BY ts_rank(search_vector, plainto_tsquery('english', '<term>')) DESC` clause to the generated query. The synthetic key is stripped from the Spring Data sort so the underlying SQL stays well-formed.
+
+[source,bash]
+----
+# Order matches by relevance, highest score first
+GET /articles?searchVectorMatches=rocket&sort=_searchRank,desc
+
+# Combine with a deterministic secondary sort for stable pagination
+GET /articles?searchVectorMatches=rocket&sort=_searchRank,desc&sort=id,asc
+----
+
+Without a `MATCHES` criterion, `_searchRank` is silently ignored — there is no search term to rank against.
+
+=== Limitations
+
+* **PostgreSQL only.** The runtime `GIN`-index DDL is scoped to the PostgreSQL dialect family. Other targets (H2, MySQL, ...) skip the index emission entirely; the typed-record `searchVectorMatches` component is still declared but the runtime predicate will fail because the dialect does not implement `plainto_tsquery`.
+* **`english` text-search configuration only.** Multi-language corpora are out of scope for the framework's opinionated default. To use a different configuration, drop `@Schema(searchable = ...)` and roll your own column + index via a Flyway migration.
+* **`GIN` index method only.** `GIST` is not exposed as a knob. If you need `GIST` (rare for `tsvector`), drop the framework's emission and define the index manually.
+* **Hibernate Search 7** integration (Lucene index, multi-field analysers, fuzzy match) is not part of this surface — for those workloads, integrate `org.hibernate.search:hibernate-search-mapper-orm` directly in the consumer application.
+
+== `\{Entity}Specifications` utility
+
+The framework also generates a static utility class with one factory per `(property, operator)` pair, for hand-rolling `Specification<E>` composition outside the typed-record surface:
+
+[source,java]
+----
+import static dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.CompanySpecifications.*;
+import static org.springframework.data.jpa.domain.Specification.where;
+
+Specification<CompanyEntity> spec = where(nameStartsWith("Acme"))
+        .and(statusEq(CompanyStatus.ACTIVE))
+        .and(createdAtGte(Instant.parse("2025-01-01T00:00:00Z")));
+
+Page<CompanyEntity> page = companyRepository.findAll(spec, pageable);
+----
+
+Each generated method delegates to `CriterionPredicateFactory.render(...)` so escape rules (`LIKE` wildcards), null handling (`EQ null` becomes `IS NULL`), and value-arity checks stay centralised. Method-name conventions mirror the typed record's component names.
+
+`JpaSpecificationExecutor<E>` is implicitly available on every generated repository (inherited via `RepositoryFindAllFiltered`), so calling `findAll(spec, pageable)` and `findBy(spec, ...)` on the repository works without extra wiring.
+
+[[paths-dsl]]
+== Type-safe path DSL (programmatic predicates)
+
+Each `@Queryable` entity also generates a `\{Entity}Paths` companion class — a constants class exposing one type-safe path per filterable scalar, relationship, and embeddable. The constants compose into a vendor-neutral `FilterPredicate` tree that the `Specifications.from(...)` bridge converts to a Spring Data `Specification<E>`.
+
+The DSL gives the long-tail "I need a multi-hop predicate that the wire form does not expose" use case a first-class form: no `(root, query, builder)` lambdas, no string-typed property paths, and typo'd field names refuse to compile.
+
+[source,java]
+----
+@Configuration
+class CompanyCustomSpecConfig {
+
+    @Bean
+    Specification<CompanyEntity> companyCustomSpec() {
+
+        return Specifications.from(FilterPredicates.and(
+                CompanyPaths.NAME.startsWith("Acme"),
+                FilterPredicates.not(CompanyPaths.STATUS.eq(CompanyStatus.INACTIVE))));
+    }
+}
+----
+
+The DSL surface exposes:
+
+* `ScalarPath<T>` — terminal path (`CompanyPaths.NAME`, `CompanyPaths.ADDRESS_CITY`). Methods: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `between`, `in`, `like`, `startsWith`, `endsWith`, `contains`, `iEq`, `iLike`, `iStartsWith`, `iEndsWith`, `iContains`, `isNull`, `isNotNull`, `matches` (FTS).
+* `RelationPath<P>` — non-terminal collection / singular relation chaining node (`CompanyPaths.TAGS`, `CompanyPaths.DEPARTMENTS`). Use `through(...)` to descend into the related entity's `*Paths` constants. Collection relationships additionally expose `isEmpty`, `isNotEmpty`, `sizeEq`, `sizeGt`, `sizeGte`, `sizeLt`, `sizeLte`, `containsValue`, `containsAll`.
+* `EmbeddablePath<P>` — non-terminal embeddable chaining node (`CompanyPaths.ADDRESS`). Use `through(...)` for nested chains; flat top-level constants like `CompanyPaths.ADDRESS_CITY` are also generated for convenience.
+* `FilterPredicates.and(...)` / `or(...)` / `not(...)` — boolean combinators producing trees the renderer walks verbatim (no automatic flattening).
+
+`Specifications.from(predicate)` reuses the same `CriterionPredicateFactory` the wire-form surface uses, so chained leaves render to the same primitives — `path.get(...)` walks for scalar paths, correlated `EXISTS` subqueries for collection-boundary crossings (no cartesian-product duplication, pagination-safe).
+
+Multi-hop chains compose by combining the source entity's `RelationPath` with the target entity's `*Paths` constants:
+
+[source,java]
+----
+@Bean
+Specification<DepartmentEntity> departmentCustomSpec() {
+
+    // Find departments whose company has the "premium" tag
+    return Specifications.from(
+            DepartmentPaths.COMPANY
+                    .through(CompanyPaths.TAGS)
+                    .through(TagPaths.LABEL)
+                    .eq("premium"));
+}
+----
+
+The DSL is the preferred form for `customSpec` beans — it composes directly with the request-driven filter, surfaces refactor-safety (rename a property and every reference updates), and replaces hand-rolled `Specification<E>` lambdas for almost every case.
+
+[[custom-spec]]
+== Custom specification escape hatch
+
+For predicates the path DSL cannot express (raw SQL functions, vendor-specific Hibernate features, dynamic context lookups), define a `@Bean` named `\{entity}CustomSpec` with a hand-rolled `Specification<E>` lambda:
+
+[source,java]
+----
+@Configuration
+class CompanySecurityConfig {
+
+    @Bean
+    Specification<CompanyEntity> companyCustomSpec() {
+        return (root, query, builder) -> builder.equal(
+                root.get("tenantId"), TenantContext.current());
+    }
+}
+----
+
+The framework composes the bean with the request-driven filter via `Specification.and(...)` — every filtered request gains the custom predicate as an additional `AND` clause. The bean is optional; when absent, the request-driven filter is unchanged.
+
+For the common cases (multi-hop traversal, boolean composition over typed paths, programmatic equivalents of wire-form filters), prefer <<paths-dsl,the type-safe path DSL>> — it composes directly with this same `customSpec` hook via `Specifications.from(...)`.
+
+== Runtime configuration
+
+The filter runtime exposes two safety caps as application properties bound under `ultima-nexus.filter.*`. Both default to values that fit a typical CRUD API and reject the kind of pathological client input that would translate into unbounded query plans or driver-level pain.
+
+[cols="1,1,3"]
+|===
+| Property | Default | What it caps
+
+| `ultima-nexus.filter.max-filter-criteria`
+| `64`
+| Maximum number of `FilterCriterion` entries the framework accepts in a single filter request. Caps the worst-case `Specification` tree depth and prevents pathological client requests with hundreds of bound parameters.
+
+| `ultima-nexus.filter.max-in-clause-size`
+| `100`
+| Maximum cardinality of a single `IN` clause's value list (also applied to `CONTAINS_ALL`). Many database vendors choke on `IN` clauses past a few hundred entries; PostgreSQL specifically benefits from `= ANY(?)` rewriting past ~30 — keeping the cap modest preserves planner sanity across vendors.
+|===
+
+A request that exceeds either cap is rejected with HTTP `400 Bad Request` carrying an RFC 9457 Problem Detail body whose message names both the actual count and the configured cap so the client can adapt:
+
+[source,http]
+----
+GET /api/companies?statusIn=A,B,C,...,Z (200 values)
+----
+
+[source,http]
+----
+HTTP/1.1 400 Bad Request
+Content-Type: application/problem+json
+
+{
+  "type": "about:blank",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "IN operator received 200 values but the configured maximum is 100 (ultima-nexus.filter.max-in-clause-size) — split the request or raise the cap"
+}
+----
+
+Tune the caps per environment when you have a measured reason to (e.g. a B2B integration that batches 500 IDs per request). Keep them small in tenant-facing public APIs.
+
+[source,properties]
+----
+# application.properties
+ultima-nexus.filter.max-filter-criteria = 128
+ultima-nexus.filter.max-in-clause-size  = 500
+----
+
+The auto-configuration lives in the `configuration-spring-filter` module and activates automatically when the framework starter is on the classpath. It also wires two static-accessor bridge holders (`AggregateExecutorHolder` for tuple-based aggregate queries, `FilteredWriteExecutorHolder` for predicate-driven bulk writes) gated on an `EntityManagerFactory` bean — non-JPA stacks wire only the cap holder.
+
+== OpenAPI documentation
+
+The generated typed `\{Entity}FilterRequest` record is springdoc-compatible: a future OpenAPI integration adds `@ParameterObject` annotation emission so each component appears in the generated OpenAPI spec as an individually documented query parameter (with type, description, and example sourced from the record's Javadoc). Until that integration lands, Swagger UI shows the typed record as a single opaque parameter; runtime binding is unaffected.
+
+[#_relationship_paths_on_relational_stores]
+== Relationship paths on the relational stores
+
+Spring Data JDBC, jOOQ and R2DBC read one table per query, so a filter such as `company.name`, `tags.label` or an inverse `tasks.title` is resolved by the generated adapter in two steps (`RelationshipFilters`): the related rows satisfying the rest of the path are looked up through the related entity's own output port, and the criterion becomes `company_id IN (...)` (to-one) or `id IN (...)` among the owners reached through the join table or the child rows' key. A related entity with no match turns the criterion into `id IS NULL`, which no row satisfies, under AND and OR alike.
+
+* *Confinement.* The lookup goes through the related entity's output port, so its tenant, row owner and soft-delete restriction apply; a filter never matches on a row the caller cannot read.
+* *Bound.* A lookup stops at 10000 rows (`RelationshipFilters.MAX_ROWS`); a predicate matching more is refused as invalid input, never truncated.
+* *Offered when servable.* A path is part of the filter request, the typed client and the GraphQL filter input only when the related entity is `@Queryable(filterable = true)`; deeper paths are resolved by the related entity's adapter in turn.
+* *Not offered.* A collection's size, basic collections and paths into an embeddable.

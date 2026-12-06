@@ -1,0 +1,177 @@
+= Batch Jobs (`@BatchImport` / `@BatchExport` / `@BatchLoad` / `@BatchDrain` / `@BatchJob`)
+:description: The batch annotations generate a Spring Batch chunk job and a REST trigger for an entity, over a source-agnostic launch port. A job reads from a file, a database query, a message broker, or an application-supplied reader — the launch surface never names the source.
+:toc:
+:toclevels: 3
+
+The batch annotations turn an entity into a background job. Each one generates a Spring Batch chunk-oriented job — reader, processor, writer — plus an `\{Entity}BatchController` that triggers it over HTTP and returns `202 Accepted` with a `Location` pointing at the async job-status resource. The job runs through a *source-agnostic* launch port, so the four job kinds — file, database, messaging, custom — share one launch surface and differ only in where the reader draws its items.
+
+== The four job kinds
+
+Each kind is a distinct annotation resolving to one generated job:
+
+[cols="1,3", options="header"]
+|===
+| Annotation | What it generates
+
+| `@BatchImport(format = CSV \| JSON, chunkSize)`
+| A file *import* — a `FlatFileItemReader` (CSV) or `JsonItemReader` (JSON) reads records into the entity's request DTO, the generated processor maps each to the domain model, and the writer saves through the entity's service.
+
+| `@BatchExport(format = CSV \| JSON, chunkSize)`
+| A file *export* — a generated paging reader streams the datastore through the entity's service, the processor maps each model to the response DTO, and a `FlatFileItemWriter` / `JsonFileItemWriter` writes the file.
+
+| `@BatchLoad(query = "SELECT …", sortKey, chunkSize)`
+| A database *ETL load* — a `JdbcPagingItemReader` pages a source SQL query, maps each row onto the request DTO, and saves through the service. No file involved.
+
+| `@BatchDrain(source = KAFKA \| JMS, destination, chunkSize)`
+| A messaging *drain* — a `KafkaItemReader` or `JmsItemReader` drains a topic / queue into the request DTO and saves through the service.
+
+| `@BatchJob(name, reader, writer, processor, chunkSize)`
+| A *custom* job — a generated chunk step and trigger around application-supplied `ItemReader` / `ItemWriter` (and optional `ItemProcessor`) beans, injected by name. The escape hatch for any source or sink the built-in kinds do not cover. Repeatable.
+|===
+
+Every kind except `@BatchJob` binds external records — file rows, source rows, messages — onto the entity's generated request DTO, so the entity must declare a DTO topology (`@GenerateDto(mode = SINGLE)` or `SPLIT`). Under the `NONE` topology the entity itself is the wire shape and has no constructor or setter to bind onto; the processor rejects such an entity at compile time with a message naming the fix.
+
+=== Database load
+
+The load reads `SELECT * FROM (<query>) batch_src` a page at a time, ordered by `sortKey` (`id` when left empty), so an arbitrarily large source never sits in the heap. Each row maps onto the request DTO's components *by column name*, and every component must have a column — select the source's key under its own name to page by, and a `NULL` id so each loaded row is stored under a fresh one:
+
+[source,java]
+----
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+@BatchLoad(
+    query = "SELECT legacy_id, CAST(NULL AS uuid) AS id, reference, carrier FROM legacy_consignment",
+    sortKey = "legacy_id")
+public record Consignment(@Nullable UUID id, String reference, String carrier) {}
+----
+
+The source is read through the application's `DataSource`.
+
+=== Messaging drain
+
+A drain ingests a backlog: it reads until the destination stays empty for five seconds, then the run completes.
+
+* *Kafka* — the reader starts from the application's own consumer settings (the auto-configured `ConsumerFactory`), so the broker connection is whatever `spring.kafka.*` or a service connection resolved. It reads every partition of the topic from the offsets its consumer group committed, so the next drain ingests only what was published since; a group that committed nothing starts at the earliest record. The group is the job name (`\{Entity}Drain`) unless `spring.kafka.consumer.group-id` names one. Each record value is decoded from JSON onto the request DTO, whatever type headers the producer attached.
+* *JMS* — the reader drains the named queue through a template of its own, built from the application's `JmsTemplate` connection factory, destination resolver, and message converter; the destination and the receive timeout never leak into the shared template. The converter must produce the request DTO from a message — configure a JSON `MessageConverter` on the application's `JmsTemplate`.
+
+=== Custom job
+
+A `@BatchJob` step receives the beans the annotation names — `reader`, `writer`, and `processor` when set — through `@Qualifier`, each typed on the entity's domain model (`ItemReader<\{Entity}Model>`, `ItemProcessor<\{Entity}Model, \{Entity}Model>`, `ItemWriter<\{Entity}Model>`). Nothing else is generated around them: the writer decides where an item goes. A stateful reader such as a `ListItemReader` should be `@StepScope`, so each launch reads afresh:
+
+[source,java]
+----
+@GenerateStack
+@GenerateDto(mode = GenerateDtoMode.SINGLE)
+@BatchJob(name = "TariffRefresh", reader = "tariffRefreshReader", writer = "tariffRefreshWriter")
+public record Tariff(@Nullable UUID id, String lane, String currency) {}
+
+@Configuration(proxyBeanMethods = false)
+class TariffRefreshBatchConfig {
+
+    @Bean
+    @StepScope
+    ListItemReader<TariffModel> tariffRefreshReader() {
+        return new ListItemReader<>(List.of(TariffModel.builder().lane("NL-DE").currency("EUR").build()));
+    }
+
+    @Bean
+    ItemWriter<TariffModel> tariffRefreshWriter(TariffService tariffs) {
+        return chunk -> chunk.getItems().forEach(tariffs::save);
+    }
+}
+----
+
+[source,java]
+----
+@GenerateStack
+@BatchImport(format = BatchFormat.CSV)
+@BatchExport(format = BatchFormat.JSON)
+public record Order(@Nullable UUID id, String reference, BigDecimal amount) {}
+----
+
+This `Order` gets `POST /orders/batch/orderimport` (a multipart CSV upload) and `POST /orders/batch/orderexport` (a JSON export). Each dispatches through the async responder and returns a job-status `Location`.
+
+== Source-agnostic launch
+
+The generated controller never names Spring Batch, and never names the job's source. It launches a *named* job through a vendor-neutral port:
+
+[source,java]
+----
+public interface BatchJobPort {
+    BatchJobResult run(BatchJobRequest request);
+}
+----
+
+`BatchJobRequest` carries only a job name and a `Map<String, String>` of parameters — no file handle, no direction, no engine type. The default backend resolves the named Spring Batch `Job` from the context and launches it through the `JobOperator`; an alternative batch engine is a separate module implementing the same port, with no change to the generated controller. A file job passes its storage key as one such parameter; a database, messaging, or custom job passes none. Every launch also carries a fresh run id, so each trigger starts a new job instance — a job with no parameters of its own can be triggered again after it completed.
+
+== Reading a job's outcome
+
+The trigger's `Location` points at the async job-status resource. Its `status` reports the *launch*: `SUCCEEDED` once the job ran, `FAILED` when it could not be launched. The batch run's own outcome is in `result` — its exit `status` and the `readCount` / `writeCount` of every step:
+
+[source,json]
+----
+{
+  "status": "SUCCEEDED",
+  "result": { "jobId": "…", "status": "COMPLETED", "readCount": 3, "writeCount": 3 }
+}
+----
+
+A run that failed part-way still launched, so check `result.status` — `COMPLETED` means the whole input was processed.
+
+== File format selection
+
+`@BatchImport` and `@BatchExport` take a `format` — `CSV` or `JSON` — chosen per entity, per direction. An entity can import CSV and export JSON, or any combination. The format is purely a code-generation concern: it decides which reader / writer implementation is emitted. The launch port stays format-agnostic.
+
+The delimited CSV reader / writer bind the entity's scalar fields, in declaration order, as columns; the import reader skips the header row and the export writer emits one. The JSON reader / writer round-trip the DTO through the batch infrastructure's Jackson object reader / marshaller.
+
+== Independence — batch, files, and CLI are separate puzzle pieces
+
+The batch feature depends on nothing from the file-storage feature. A `@BatchLoad`, `@BatchDrain`, or `@BatchJob` entity touches no file at all. Only a *file* job (`@BatchImport` / `@BatchExport`) needs storage, and it reaches it through the vendor-neutral `FileStoragePort` contract — the same contract the local and S3 storage backends fulfil — via an optional staging bridge:
+
+* A file *import* stages its multipart upload through the bridge, which stores the bytes under the configured bucket and hands the job a storage key. The generated reader resolves that key to a local file (spooled from storage, never held in the heap) and streams from disk.
+* A file *export* writes to a staged local file whose contents are stored back through `FileStoragePort` when the writer closes — no completion listener needed.
+
+The bridge is the only component that depends on both batch and file storage, so either feature is usable on its own. A batch-only application drops the file-storage backend; a file-storage-only application never sees the batch runtime.
+
+== Configuration
+
+The batch runtime is gated on `ultima-nexus.batch.*`:
+
+[source,yaml]
+----
+ultima-nexus:
+  batch:
+    enabled: true                 # register the framework's batch port (default true)
+    bucket: ultima-nexus-batch    # storage bucket a file job stages under
+    staging-directory:            # empty → ${java.io.tmpdir}/ultima-nexus-batch-staging
+----
+
+Running any batch job needs a `DataSource` for Spring Batch's job repository — Spring Boot's own `spring.batch.*` auto-configuration supplies the repository once one is present. Two of its switches are wrapped: `ultima-nexus.batch.launch-on-startup=false` stops it launching every job at startup, which a service that starts jobs on demand needs, and `ultima-nexus.batch.initialize-schema=always` creates the job repository tables. A file job additionally needs a `FileStoragePort` bean (from a storage backend) and the staging bridge on the classpath; absent either, the bridge is simply not contributed and file jobs have no storage.
+
+A messaging drain needs the broker client on the classpath at runtime — `spring-kafka` for a Kafka drain, a JMS provider for a JMS drain. These are the consumer's to add, matching the broker the drain targets.
+
+== Generated tests
+
+`@GenerateTests` proves each job kind end to end in the entity's functional test, through the generated trigger and the job-status resource. Every suite asserts the run's `result.status` is `COMPLETED`, not only that it launched:
+
+[cols="1,3", options="header"]
+|===
+| Job | What the generated functional test asserts
+
+| `@BatchImport` + `@BatchExport`
+| A CSV upload imports, the rows list back through the collection, and the export completes.
+
+| `@BatchLoad`
+| The load writes at least one row, and the collection grows by exactly the rows written — so the application must seed the rows its query selects.
+
+| `@BatchDrain` (Kafka)
+| Messages published to the topic are drained, each becoming one row. The test starts a Kafka broker in a container and publishes through the application's `KafkaTemplate`. A JMS drain has no generated suite: the application chooses its broker and message converter, so it proves the drain itself.
+
+| `@BatchJob`
+| The job completes having handed at least one item to the application's writer.
+|===
+
+== See also
+
+* xref:async-operations.adoc[Asynchronous Operations] — the `202 Accepted` + job-status polling the batch triggers reuse.
+* xref:transports.adoc[Transports & Persistence] — the annotation-driven stack the batch job saves through.

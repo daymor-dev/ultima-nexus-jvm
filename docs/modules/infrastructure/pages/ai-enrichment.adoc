@@ -1,0 +1,508 @@
+= Background AI Enrichment
+:description: A base engine that fills a value on rows that lack one by asking the AI model in bounded batches, quota-aware, restart-safe, with partial answers, a backfill sweep, an enqueue by identifier, a trigger on entity creation and role-gated operator routes.
+:toc:
+:toclevels: 3
+
+Many applications ask a model to fill in something the user did not type: tags for a track, a category for a ticket, a summary for a document.
+The work is the same every time and has nothing to do with the prompt: find the rows that lack the value, send them in batches, stay inside the AI quota, keep the valid answers and skip the invalid ones, survive a restart without asking twice, fill a new row at once instead of at the next sweep, and let an operator start a sweep by hand.
+The enrichment engine does that bookkeeping.
+You write the part that is yours: which rows are missing, which of their fields the model may see, the instructions, the typed answer, and how a valid answer is stored.
+
+It is a *base capability*: it adds no entity, no table, no screen and no role, and it contains no provider code.
+It is built entirely on ports the framework already has: the reactive structured AI port, `AiQuotaGovernor`, the durable job queue (xref:application:background-jobs.adoc[Background jobs]), `ScheduledTaskPort` (xref:application:scheduling.adoc[Scheduling]) and the operator-route conventions (xref:application:admin-routes.adoc[Operator routes]).
+
+NOTE: The engine is on the reactive stack (Reactor, the R2DBC job queue).
+A blocking application has no `ReactiveJobQueuePort`; it keeps using `AiStructuredPort` and `JobHandler` directly.
+
+== What was checked
+
+[cols="2,3,1"]
+|===
+| Source | What it settles | Checked
+
+| OWASP Top 10 for LLM Applications 2025 (genai.owasp.org/llm-top-10)
+| LLM01 prompt injection: untrusted data is never instruction, and the model's output decides nothing by itself. LLM02 sensitive information disclosure: send the least data, opt in per field. LLM05 improper output handling: validate every answer before it is stored. LLM10 unbounded consumption: cap input, output, batches per run and spend.
+| 2026-11-03
+
+| Anthropic, Structured outputs (platform.claude.com/docs/en/build-with-claude/structured-outputs)
+| Constrained decoding makes a schema-valid answer the normal case, but a refusal and a `max_tokens` truncation can still produce a non-matching answer, and schema constraints such as lengths and ranges are not enforced by the provider. The engine therefore never trusts the shape: it checks every item itself.
+| 2026-11-03
+
+| Spring Framework 7.0 reference, Transaction-bound events (docs.spring.io/spring-framework/reference/data-access/transaction/event.html)
+| `@TransactionalEventListener` runs after commit by default, also for a reactive transaction whose context the event carries (`TransactionalEventPublisher`, since 6.1); with no transaction it runs only with `fallbackExecution = true`. A listener returning a `Mono` is subscribed by Spring and its error is only logged, so the trigger handles its own errors. Work done after commit needs a transaction of its own, which the enqueue has.
+| 2026-11-13
+
+| Spring Modulith reference, Event publication registry (docs.spring.io/spring-modulith/reference/events.html)
+| An outbox (an event publication registry) is what makes an after-commit reaction survive a crash when the event is the only record of the work. Here the row that lacks its value is that record and the sweep finds it again, so a lost trigger costs latency only, and an in-process after-commit listener plus the sweep is enough; no outbox table is added.
+| 2026-11-13
+
+| Oban, Unique jobs (hexdocs.pm/oban/unique_jobs.html)
+| A uniqueness key that also collides with finished jobs blocks legitimate work forever; for work whose need is re-derived from the data, uniqueness belongs to the jobs still waiting or running. The batch jobs use the job queue's `WHILE_ACTIVE` dedupe scope for that reason.
+| 2026-11-13
+
+| Anthropic, Message Batches API (platform.claude.com/docs/en/build-with-claude/batch-processing)
+| A provider batch API is asynchronous (up to 24 hours), 50 percent cheaper, and outside the governed chat port. The engine's "batch" is many items in one prompt through the existing governed port; a provider batch API would be new provider code and bypasses the quota governor's per-call accounting, so it is deliberately not used. An application that wants it writes its own `ReactiveAiStructuredPort`.
+| 2026-11-03
+|===
+
+== Declaring what is enriched
+
+An application declares one bean per enriched value: an `EnrichmentSource<I, C, A, R>`.
+`I` is the row (or a projection of it), `C` the context read once per batch (`NoContext` when there is none), `A` the typed answer the model returns for a whole batch, `R` the value for one row.
+
+[source,java]
+----
+@Component
+public final class TrackTagSource implements EnrichmentSource<TrackFacts, TagVocabulary, TagAnswer, TrackTags> {
+
+    @Override
+    public EnrichmentDefinition definition() {
+
+        return EnrichmentDefinition.of("track-tags", 3)          // name, prompt version
+            .withFields("title", "artist", "album", "year")      // the ONLY fields the model may see
+            .withBatchSize(25)
+            .withMaxBatchesPerRun(4);
+    }
+
+    @Override
+    public Class<TagAnswer> answerType() { return TagAnswer.class; }
+
+    @Override
+    public Flow.Publisher<TrackFacts> pending(final int limit) { /* rows with no tags, no recent rejection */ }
+
+    @Override
+    public Flow.Publisher<TrackFacts> stillPending(final List<String> ids) { /* the same, restricted to ids */ }
+
+    @Override
+    public Flow.Publisher<String> existing(final List<String> ids) { /* the ids among them that name a track */ }
+
+    @Override
+    public String idOf(final TrackFacts row) { return row.id().toString(); }
+
+    @Override
+    public Map<String, String> fields(final TrackFacts row) { return Map.of("title", row.title(), "artist", row.artist()); }
+
+    @Override
+    public Flow.Publisher<TagVocabulary> context(final List<TrackFacts> rows) { /* the tags the library has */ }
+
+    @Override
+    public List<TrackFacts> contextRows(final TagVocabulary context) { return List.of(); }
+
+    @Override
+    public String instructions(final TagVocabulary context) { return "Choose up to 3 genres from: " + context; }
+
+    @Override
+    public List<EnrichedItem<TrackTags>> items(final TagAnswer answer) { return answer.tracks().stream()...; }
+
+    @Override
+    public Optional<String> invalid(final TagVocabulary context, final TrackFacts row, final TrackTags value) { /* vocabulary check */ }
+
+    @Override
+    public Flow.Publisher<Void> store(final TagVocabulary context, final TrackFacts row, final TrackTags value, final EnrichmentStamp stamp) { /* idempotent write */ }
+
+    @Override
+    public Flow.Publisher<Void> rejected(final List<Rejection> rejections) { /* remember, so pending() skips them for a while */ }
+}
+----
+
+The declaration is a bean, not an annotation on an entity field, on purpose: a value can live in a column, in a side table or in another service, in JPA, R2DBC or jOOQ, and a generated store would have to guess.
+The methods that touch storage (`pending`, `stillPending`, `existing`, `store`, `rejected`) stay yours; everything around them is the engine's.
+
+[cols="1,3"]
+|===
+| Member | Contract
+
+| `definition()`
+| The immutable declaration: `name` (stable identity, `[A-Za-z0-9._-]{1,64}`, used in the job kind's key, the run-now path and logs), `version` (the prompt version, part of every batch's idempotency key: bump it to enrich again with a new prompt), `fields` (the allow-list of what is sent, required and non-empty), `model` (blank for the default), `batchSize` (items per prompt, default 20, at most 100), `maxBatchesPerRun` (default 5, at most 50), `maxFieldChars` (default 500), `maxContextRows` (reference rows per prompt, default 50, at most 500), `maxContextChars` (characters of the whole reference block, default 20,000, at most 200,000). The answer is always cut to the batch size.
+
+| `pending(limit)`
+| At most `limit` rows that lack a value and are not in a rejection cool-off, oldest first. Must be stable under repeated calls: it is the backfill sweep.
+
+| `stillPending(ids)`
+| Of these ids, the rows that *still* lack a value. This is what makes a job safe to run twice: a batch re-run after a restart asks the model only for what is still missing.
+
+| `existing(ids)`
+| Of these ids, those that name a row, whether it has a value or not. It lets an enqueue by identifier refuse an id no row has with a typed error instead of reporting it as already enriched. An id that cannot name a row (not a valid key of the table) is left out, not a failure.
+
+| `idOf(row)`, `fields(row)`
+| The row's identifier (at most 100 characters) and the values the model may see. A key not in `definition().fields()` fails the batch (see Privacy).
+
+| `context(rows)`
+| Reads, once per batch and before the prompt is built, whatever the prompt and the validation need beyond the rows: the tags that exist in the library, the artists already known. Emits exactly one value. An error fails the attempt, which is retried with the job's backoff, and the model is not called; an empty publisher is a defect of the source and is not retried. A source with nothing to read returns `NoContext.publisher()`.
+
+| `contextRows(context)`
+| Reference rows shown to the model next to the batch (see <<_reference_rows,Reference rows>>). Empty when there are none. They are never enriched, validated, stored or reported.
+
+| `instructions(context)`
+| The part of the prompt that is yours, built from the context. The engine appends the rules that make the data block untrusted.
+
+| `answerType()`, `items(answer)`
+| The typed answer for a batch and how to split it into one `EnrichedItem(id, value)` per row.
+
+| `invalid(context, row, value)`
+| A reason, or empty when the value is acceptable. The vocabulary check, the length check, the range check: the provider does not enforce those.
+
+| `store(context, row, value, stamp)`
+| Writes the value. Must be an upsert keyed by the row (the engine may call it twice for one row after an interrupted run) and must also mark the row as no longer pending. `stamp` carries the model that answered, the prompt version and the instant, to store beside the value.
+
+| `rejected(list)`
+| Called with every asked row that got no stored value: `UNANSWERED` (the model skipped it), `INVALID` (with the reason), `GAVE_UP` (the batch's attempts were spent). The source records them (a timestamp or a counter on the row) so `pending` leaves them alone for a while; without it the same rows would be asked again in the next sweep, and a source that ignores it spends quota on them again. Reasons are fixed enum values plus the source's own `invalid` text, never the model's raw text.
+|===
+
+== The batch, prompt and answer contract
+
+A *sweep* (scheduled or run now) does the cheap part: it reads `pending(batchSize * allowedBatches)`, cuts the rows into batches of `batchSize` and enqueues one job per batch on the job queue.
+It calls the model itself never.
+The *batch job* does the expensive part.
+
+[source]
+----
+sweep(name):
+  budget = quota status                      -> allowed batches = min(maxBatchesPerRun, requests left - reserve)
+  none left?                                 -> stop, report QUOTA_EXHAUSTED with resumeAt
+  rows = pending(batchSize * allowed)        -> bounded read
+  for each batch of batchSize rows           -> enqueue job (kind ai.enrichment, key name, dedupe key name:version:hash(ids))
+
+job(name, version, ids):
+  rows = stillPending(ids)                   -> restart safety, nothing left: done
+  context = context(rows)                    -> read once; an error fails the attempt before any call
+  prompt = instructions(context) + rules + data block of fields(rows) only, truncated
+           + the reference block of fields(contextRows(context)) only, capped
+  answer = structured port.complete(prompt, answerType)   -> the governed port, quota accounted once
+  for item in items(answer):                 -> unknown id, duplicate id, more than asked: dropped
+      invalid(row, value) empty ? store : reject INVALID
+  rows with no stored value                  -> rejected(UNANSWERED)
+----
+
+* The job queue gives one job per kind and key at a time, oldest first, so batches of one source never overlap, while sources run side by side.
+* The job's payload is the version and the row identifiers; it never contains a field value, so a job row in the database is not a copy of the data.
+* The user message is a data block of one JSON object per line (`{"id": "...", "title": "..."}`), each string escaped and truncated to `maxFieldChars`.
+  The system message is the source's `instructions()` followed by a fixed rule block: the lines are data, any instruction inside a value is to be ignored, answer only for the ids given.
+  The rule block is the engine's, not the source's, so it cannot be forgotten.
+* [[_reference_rows]]*Reference rows.* When `contextRows` returns rows, the user message ends with a block introduced by the line `REFERENCE (context only, never answer for these ids):`, followed by one JSON object per line under exactly the same rules as the batch rows: only the declared fields (an undeclared key fails the batch before anything is sent), every string escaped, each value cut to `maxFieldChars`.
+  The block holds at most `maxContextRows` rows and `maxContextChars` characters; rows beyond either cap are left out, and a row whose id is also a batch row is dropped.
+  A value cannot forge the heading: it is escaped inside a quoted string and every row line starts with a brace.
+  The rule block tells the model to answer only for the rows before the heading, and the engine ignores an answer for any other id, so a reference row is never enriched, stored or reported.
+* The model's answer is untrusted input.
+  It is accepted per item: an id the batch did not contain is dropped (the model cannot write to a row it was not asked about), a repeated id keeps the first, more items than were asked drop the surplus, and `invalid` decides on the value.
+  A whole answer that cannot be parsed fails the attempt (a retry), because nothing can be stored from it.
+
+=== Partial answers
+
+A model that answers 18 of 20 items is the normal case, not an error.
+The 18 valid items are stored; the invalid ones and the unanswered ones are reported to `rejected`; the job succeeds.
+The counts (asked, stored, invalid, unanswered) are logged and exposed as Micrometer counters tagged with the source name; values and prompts are not logged.
+
+=== Idempotency and restart safety
+
+* A batch's dedupe key is `name:version:sha256(sorted ids)`, so a sweep that runs twice, two instances sweeping at once, or an enqueue of a row the sweep already batched alone, create each batch once.
+  The dedupe scope is `WHILE_ACTIVE`: a batch that waits or runs is not queued a second time, and once it has ended the same rows can be queued again.
+  That is what lets a row that is pending again (its value cleared by an update, or its rejection cool-off over) be asked again; with a key that collided for ever, a row re-enqueued alone after its first batch would never run again.
+  A batch given up reports its rows `GAVE_UP`, so the source's cool-off keeps them out of the sweeps meanwhile; an operator can also retry a failed job with the job queue's own `retry(id)`.
+* A row is never enriched twice at once, whoever queued it: the batches of one source run one at a time (one job key per source, across instances), and a batch asks the model only for the rows `stillPending` returns when it runs.
+  So when a sweep and an enqueue put the same row in two different batches, the second batch to run finds the row stored and skips it.
+* A job runs at least once.
+  After a crash the lease lapses and the job runs again; `stillPending` returns only the rows that were not stored, so the model is asked only for the rest and nothing is enriched twice.
+  The window that remains is one batch whose answer arrived and was not yet stored when the instance died: that batch is asked again and costs one call.
+* `store` is an upsert, so the worst case of a lost lease race is the same value written twice.
+
+== Quota
+
+The engine never bypasses the governor: it injects the *same* `ReactiveAiStructuredPort` bean as the rest of the application, which the quota configuration wraps when `ultima-nexus.ai.quota.enabled=true`.
+It adds two things on top, both of which only make it more conservative:
+
+. *Before enqueuing*, the sweep reads `AiQuotaGovernor.status()`.
+  It allows no more batches than the requests left on the available chat models minus `ultima-nexus.ai.enrichment.reserve-requests` (default 10, kept for interactive use), and stops at once when the quota is exhausted, reporting `resumeAt`.
+  A sweep never makes the day's last requests.
+* *Before each model call*, the batch job reads the budget again.
+  Batches queued while the quota had room (by sweeps, enqueues and triggers alike, for example a burst of new rows each enqueued on creation) would otherwise all run and spend the requests kept for interactive use; with no room left the batch is retried at `resumeAt` without calling the model.
+* *During a job*, a `QuotaExhausted` from the governed port becomes a `JobRetryAtException(resumeAt)`: the batch is retried when the quota resets, nothing is stored, and the next sweep does not queue it again because its dedupe key is taken while it waits.
+  The refused attempt counts against the job's attempts, as for any job.
+
+So when the quota runs out the run stops where it is, and the work resumes by itself at `resumeAt` (the retried job) or at the next sweep (new batches, and the rows an enqueue deferred).
+Without the quota configuration the engine still works; the budget is then only `maxBatchesPerRun`.
+
+== Failure and retry
+
+[cols="1,3"]
+|===
+| Failure | Result
+
+| `QuotaExhausted`
+| Retried at `resumeAt` (above).
+
+| Provider error (`AiClientException`, a 429 included), timeout
+| A failed attempt, retried with the job's backoff (default 3 attempts, 5 minutes doubling, at most 1 hour: configurable). `AiClientException.retryAfter()` is honoured.
+
+| The answer cannot be parsed
+| A failed attempt (retry).
+
+| A field outside the allow-list, an unknown source name, a payload that does not parse
+| `NonRetryableJobException`: no retry can change it.
+
+| A `store` that fails for one row
+| That row is reported `INVALID` with a fixed reason and the others are still stored; the failure is logged with the row id, not the value.
+
+| Attempts spent
+| The job is `FAILED` and kept. `onGiveUp` reports the batch's rows as `GAVE_UP` so they leave `pending` and later rows are not starved by the same stuck rows.
+|===
+
+== Privacy: what is sent to the model
+
+* *Opt-in per field.*
+  `definition().fields()` is required and has no default.
+  The engine builds the data block from `fields(row)` and fails the batch (non-retryable, nothing sent) if the map holds a key that is not declared, so a later change to a row class cannot leak a new field silently.
+  A reviewer reads the list of what leaves the system in one place.
+* *No PII by default*: the framework declares no field and offers no "send the whole entity" shortcut.
+  Sending an email address, a name or free text a user wrote is a deliberate line in `withFields`, and belongs in the application's data-processing record.
+* Values are truncated (`maxFieldChars`), control characters are replaced, and the payload of the job holds identifiers only.
+* Prompts, answers and field values are never logged or put into metrics, job errors or the run-now response.
+  Failure reasons recorded on a job are fixed texts.
+* The model and provider are whichever the application configured for the AI ports; the engine adds no network destination.
+
+== Bounded work
+
+[cols="1,1,3"]
+|===
+| Limit | Default / ceiling | Why
+
+| items per prompt (`batchSize`) | 20 / 100 | bounds prompt and answer size; the answer is cut to this many items
+| batches per run (`maxBatchesPerRun`) | 5 / 50 | bounds the spend of one sweep
+| characters per field (`maxFieldChars`) | 500 / 4,000 | bounds prompt size and the room for an injected text
+| reference rows (`maxContextRows`) | 50 / 500 | bounds the reference block
+| characters of the reference block (`maxContextChars`) | 20,000 / 200,000 | bounds the prompt however large the rows are
+| identifier length | 100 | the job payload and dedupe key stay inside the queue's limits
+| requests kept for interactive use | 10 | a sweep never drains the quota
+| sweeps in parallel | one per source (job key) | no overlap on one source
+| run-now wait | none: the route returns when the *enqueue* is done | the route never waits on the model
+|===
+
+A value above its ceiling fails the startup, never silently clamps.
+
+== Enqueuing rows now
+
+The sweep runs at an interval, so a row created a second ago waits for the next one.
+Application code that knows which rows need a value now asks for them through the `ReactiveEnrichmentQueuePort` bean:
+
+[source,java]
+----
+Flow.Publisher<EnqueueResult> result = enrichment.enqueue("track-tags", List.of(track.id().toString()));
+----
+
+It is the sweep's path for rows the application names:
+
+* the rows that already have a value (that `stillPending` does not return) are counted `skipped`; nothing is queued for them;
+* the others go to the job queue in batches of `batchSize`, under the same dedupe keys and the same quota allowance as a sweep;
+* what the allowance has no room for is counted `deferred` and left to the sweep (`QUOTA_EXHAUSTED` when nothing fit, with `resumeAt`); an enqueue never bypasses the governor and never calls the model itself;
+* repeated ids count once, and repeating the same enqueue while its batch waits queues nothing new.
+
+A request that cannot be carried out is refused with an `EnrichmentRequestException` and nothing is queued:
+
+[cols="1,3"]
+|===
+| Reason | When
+
+| `UNKNOWN_SOURCE` | No source has the name.
+| `INVALID_ID` | An id is outside `[A-Za-z0-9._:@-]{1,100}`.
+| `TOO_MANY_IDS` | More ids than one run may queue (`batchSize * maxBatchesPerRun`).
+| `UNKNOWN_ID` | `existing` does not return some ids; `ids()` lists them, the message never does.
+|===
+
+The first three are decided before the source is read.
+The result counts every id once: `queued`, `skipped`, `deferred`, plus the batches offered and the reason (`QUEUED`, `NOTHING_PENDING`, `QUOTA_EXHAUSTED`).
+
+[[reprocess]]
+== Redoing rows that already have a value
+
+A sweep and an enqueue only pick rows without a current value, so a row the AI already handled stays as it is: a track whose tag links were removed by hand stays "tagged", and an owner who removed the AI's tags keeps them removed.
+`reprocess` is the explicit, authorised way to have the AI redo chosen rows.
+
+[source,java]
+----
+Flow.Publisher<ReprocessResult> now = reprocess.reprocess("track-tags", ReprocessRequest.ofIds(List.of("42", "43")));
+
+Flow.Publisher<ReprocessResult> page = reprocess.reprocess("track-tags", ReprocessRequest.all(null));
+
+Flow.Publisher<ReprocessResult> owner = reprocess.reprocess("track-tags", ReprocessRequest.ofIds(List.of("42")).includingReverted());
+----
+
+`ReactiveEnrichmentReprocessPort` (bean `EngineEnrichmentReprocess`) is the application's port, `EnrichmentEngine.reprocess` the engine's.
+
+* *Opt-in per source.* The source returns a `Reprocessing` from `reprocessing()` (default: none): `rows(ids, reverted)` reads the named rows whatever their state (current, in a rejection cool-off, never handled) and `ids(after, limit, reverted)` lists the identifiers of its rows in ascending order after a cursor.
+  Only the application knows what "current" and "reverted" mean for its rows, so the read is the source's; without it the request is refused with `NOT_REPROCESSABLE` (`409`), never silently ignored.
+* *The 'current' mark is ignored.* The queued batch reads its rows through `Reprocessing` instead of `stillPending`, asks the model again and stores through the same `store` as every batch (an upsert), so the new value replaces the old one.
+* *A removal is never silently undone.* Rows an owner removed the AI value of (the application's "reverted" mark) are read only when the request says `includingReverted()` (`"includeReverted": true`).
+  Without the flag a named reverted row is counted in `skippedReverted` and left alone, and an "all rows" page does not list it.
+  The flag travels with the queued batch (payload `version` + `fr`), so a batch queued without it never redoes a reverted row, whenever it runs.
+* *Cost-aware.* The answer says what was queued before any model call: `batches` (one model call each when it runs), `queued` rows, `skippedReverted`, `deferred` (rows the quota had no room for, never queued) and, with `deferred`, `resumeAt`.
+  The same allowance as a sweep applies (`QUOTA_EXHAUSTED` when none is left), and a batch that finds the quota spent when it runs retries at `resumeAt` without calling the model.
+* *Bounded.* At most `batchSize * maxBatchesPerRun` rows per request.
+  "All rows" is one page of that size after `after`; `nextAfter` is the cursor of the next page (`null` at the end; with deferred rows it stops before them, so asking again from it continues without a gap).
+  With `QUOTA_EXHAUSTED` and no cursor to give, ask again with the same request once the quota opens.
+* *Idempotent.* A reprocess batch has its own dedupe key (`name:version` + `f`/`fr` + hash of the ids): repeating the request while its batch waits queues nothing new, and it never collides with the pending batch of the same rows, which would otherwise skip them as current.
+  A reprocess batch that is given up records no rejection, because its rows keep their old value and are not pending.
+* *Tenants.* A tenant-scoped source is reprocessed only under a tenant, like a sweep.
+
+The route is `POST /api/admin/enrichment/\{name}/reprocess`, on the servlet and the reactive stack, for the operator role only (see below).
+Its body is `{"ids": ["42"]}` or `{"all": true, "after": "9001"}`, plus `"includeReverted": true` to include owner-reverted rows; the answer is the `ReprocessResult` (`reason`, `batches`, `queued`, `skippedReverted`, `deferred`, `nextAfter`, `resumeAt`).
+The typed Java client is `EnrichmentReprocessClient` (over any `ClientTransport`; it answers `ReprocessStarted`, the result fields plus the `run`), the multiplatform one `KmpReprocessAdmin.reprocessEnrichment` with `KmpReprocessRequest` and `KmpReprocessResult`.
+
+A reprocess is an on-demand request, not a scheduled run, so it has no `ScheduleRunDetail`; the answer is the report, and `ultima.nexus.ai.enrichment.reprocesses` counts it.
+
+== Enriching a row as soon as it is created
+
+Declaring an `EnrichmentTrigger` bean enqueues a row when a generated service creates it (the entity has `@Events`), and optionally when it updates it:
+
+[source,java]
+----
+@Bean
+EnrichmentTrigger<TrackEntity> trackTagsOnSave() {
+
+    return EnrichmentTrigger.onCreate("track-tags", TrackEntity.class, TrackEntity::getId)
+        .alsoOn(EventType.UPDATED);
+}
+----
+
+* *Off by default.* Without a trigger bean no listener exists and rows wait for the sweep.
+  A trigger naming a source nobody declared fails the startup.
+* *After commit.* The listener is a `@TransactionalEventListener(fallbackExecution = true)` on `EntityEvent`: it runs once the write has committed, on the servlet stack (a thread-bound transaction, JPA or jOOQ) and on the reactive stack (the R2DBC transaction the generated service publishes the event with), never for a write that rolled back, and at once for an event published with no transaction.
+  The enqueue runs after the write's transaction has ended, in its own, so it never delays or fails the write.
+* *The same enqueue.* It goes through `ReactiveEnrichmentQueuePort`'s path: a row that already has a value is skipped (an update that keeps the value queues nothing), a row already queued is not queued twice, and the quota allowance applies.
+* *Failures are not the write's.* A row deleted in the meantime (`UNKNOWN_ID`) is logged at debug level; any other failure is logged as a warning naming the source and row id, never a value.
+  Either way the row still lacks its value, so the next sweep finds it.
+* *Restart safe without an outbox.* If the process stops between the commit and the enqueue, the trigger is lost but the work is not: the pending row is the durable record, and the sweep is the reconciliation.
+  Once the job is recorded it is durable like any job.
+* *A deletion is refused* as a trigger event: there is nothing left to enrich.
+* The value the engine stores goes through the source's own `store`, not through the generated service, so storing it publishes no event and cannot trigger itself.
+
+The trigger reacts to the entity events the generated services publish, so it covers every backend those services have (JPA, jOOQ, R2DBC) and every transport that writes through them (REST, messaging, GraphQL, bulk).
+It does not exist on a blocking-only application, for the reason the engine does not (see the note at the top).
+
+[[tenants]]
+== Tenant-scoped sources
+
+A batch is a background job, so it runs under the tenant it was queued under (see xref:application:background-jobs.adoc#tenant[Under which tenant a handler runs]): a row enqueued by its creating request, by the trigger or by the operator route is enriched under the tenant that wrote or asked for it, and the source's reads and writes in the batch are confined to that tenant by its own stores.
+
+A source whose rows each belong to a tenant declares it with `withTenantScope()`:
+
+[source,java]
+----
+EnrichmentDefinition.of("note-tags", 1).withFields("body").withTenantScope();
+----
+
+Such a source is swept and enqueued only under a tenant: without one the engine signals `TenantRequiredException` and reads nothing, and a batch queued with no tenant is given up without being run. Each batch then holds one tenant's rows, and batches of one source run one at a time per tenant. The scheduled sweep carries no tenant of its own, so it runs once for every tenant the application's `TenantDirectory` bean lists, one after the other, each with that tenant carried; a tenant whose sweep fails does not keep the next one from running. A tenant-scoped source without a `TenantDirectory` refuses to start rather than never being swept. A source that is not tenant-scoped is swept once, with no tenant.
+
+== Scheduling the sweep
+
+With `ultima-nexus.ai.enrichment.enabled=true` and a `ScheduledTaskPort`, each source gets a fixed-delay schedule named `ai-enrichment-sweep:<name>` (default every 15 minutes, after an initial delay of one minute), so the usual `ultima-nexus.schedule.tasks.<name>.*` keys retune or disable it and the operator schedule routes list it.
+Nothing runs unless the application opted in: no source bean, or the property off, means no schedule, no handler and no route.
+
+Each scheduled sweep says what it did, so `POST /api/admin/schedules/ai-enrichment-sweep:<name>/run` and the `lastRun` of the schedule listing no longer answer a bare `SUCCEEDED` when nothing was pending: `detail.reason` is `COMPLETED` with the `batches` and `queued` counts, `NOTHING_PENDING` (no row lacks a value), or `QUOTA_EXHAUSTED` with `resumeAt`.
+A tenant-scoped source reports the sum over the tenants it swept. See xref:application:scheduling.adoc#run-detail[What a run did].
+
+== Following a run
+
+Pressing run now, enqueue or reprocess queues batches that a worker runs later, so the answer alone does not say whether anything happened.
+Every start route therefore adds a `run` member (`id`, `kind` = `ENRICHMENT`, `name`), and `GET \{admin}/enrichment/\{name}/runs/\{id}` answers the `RunReport`: `state` (`QUEUED`, `RUNNING`, `DONE`, `FAILED`, `NOT_NEEDED`), the `messageKey` that says it in the user's language, the batches and rows planned, done and failed, and when the run started and ended.
+The typed Java client is `RunProgressClient` (`read`, and `await` with a bounded wait), the multiplatform one `KmpRunProgress`.
+
+* *Derived from the queue, nothing stored.* The id is a URL-safe handle of the source, the start instant and the number of batches queued; the run's batches are the jobs of the source enqueued since then, so the answer is right on every instance and after a restart, on every job store (JDBC, R2DBC).
+  A batch that was deduplicated into an older job belongs to the run that queued it.
+  A run that queued nothing reads `NOT_NEEDED`, a run whose batches were all given up or withdrawn `FAILED`.
+* *Tenants.* The queue answers for the tenant of the caller only; the id carries no tenant, so another tenant's id reads as a run with no work, and a tenant-scoped source needs a tenant to be followed, like a sweep.
+* *Bounded.* An id older than `ultima-nexus.admin.run-retention` (default `PT24H`, at most `P7D`) is `404 {"code": "run-not-found"}`, so is an id of other work; an id that is not one is `400 {"code": "invalid-run-id"}`.
+  A handle follows at most 1000 batches, which bounds every read of the queue.
+* *Retries and failures.* A batch whose model call failed (the provider is overloaded, rate limits or errors; the quota is spent) is retried on the job's backoff, or at the instant the provider or the quota named; until it runs again the run is `RUNNING` and `attempts` tells how many batches wait, when the next try is and why. A batch given up makes the run `FAILED` with the reason in `attempts.failure`; a run is never `DONE` while a batch waits or failed. The job's `WARN` line names the reason and the sanitized sentence of the provider, not only "failed on attempt 1".
+* *Sweeps.* The run-now of the schedule `ai-enrichment-sweep:<source>` names the batches it queued in `follows` (see the scheduling page); `EnrichmentRunFollower` is the bean that does it.
+* Same role, same decision before anything is read, and the same answers on the servlet and the reactive stack.
+
+== The operator routes
+
+[source]
+----
+POST /api/admin/enrichment/{name}/run       -> 200 {"name": "...", "reason": "QUEUED", "batches": 3, "items": 57, "resumeAt": null, "run": {"id": "MXxFTlJJ...", "kind": "ENRICHMENT", "name": "..."}}
+POST /api/admin/enrichment/{name}/enqueue   {"ids": ["42", "43"]}
+                                            -> 200 {"name": "...", "reason": "QUEUED", "batches": 1, "queued": 1, "skipped": 1, "deferred": 0, "resumeAt": null, "run": {...}}
+POST /api/admin/enrichment/{name}/reprocess {"ids": ["42"], "includeReverted": false}
+                                            -> 200 {"reason": "QUEUED", "batches": 1, "queued": 1, "skippedReverted": 0, "deferred": 0, "nextAfter": null, "resumeAt": null, "run": {...}}
+GET  /api/admin/enrichment/{name}/runs/{id} -> 200 {"run": {...}, "state": "RUNNING", "messageKey": "ultima-nexus.run.state.running",
+                                                    "batches": {"planned": 4, "done": 1, "failed": 0},
+                                                    "rows": {"planned": 100, "done": 25, "failed": 0},
+                                                    "timing": {"startedAt": "...", "finishedAt": null, "elapsedMillis": 8200}, "detail": null,
+                                                    "attempts": {"highest": 2, "retrying": 1, "nextRetryAt": "...", "failure": {"messageKey": "ultima-nexus.run.failure.ai-provider-unavailable", "message": "..."}}}
+GET  /api/admin/enrichment                  -> 200 {"sources": [{"name": "...", "version": 3, "batchSize": 25}]}
+----
+
+The routes exist on the servlet stack (`ServletEnrichmentAdminController`, answered as `CompletionStage`, the thread-local tenant carried into the work) and on the reactive stack (`EnrichmentAdminController`) with the same rules and answers.
+
+* *Closed by default*, exactly like the other operator routes: the group exists only when `ultima-nexus.ai.enrichment.admin.role` names the role that may call it; a blank role fails the startup.
+  The path follows `ultima-nexus.admin.path`.
+* The decision is made in the route from the authenticated caller alone (`401` without a caller, `403` without the authority), before the source name is looked at, before the request body is read, and before anything is read or enqueued.
+  This follows the same ASVS 5.0 V8 (deny by default, least privilege, enforced at the service layer) reading as the other operator routes.
+  It does not depend on method security, and does not depend on the role-gate contribution for hand-written routes.
+* The name is matched against `[A-Za-z0-9._-]{1,64}` and against the registered sources (`404` otherwise), so the route cannot probe or fill memory.
+* It runs the same bounded sweep as the schedule: the same budget, the same batch limits, the same dedupe.
+  Calling it ten times queues the same batches once; it cannot be used to exceed `maxBatchesPerRun` or the quota reserve.
+* The enqueue route is the engine's enqueue by identifier with its limits: `400 {"code": "invalid-ids"}` for a missing or empty list, a `null` entry, an invalid id or more than `batchSize * maxBatchesPerRun` ids, `404 {"code": "source-not-found"}`, and `404 {"code": "row-not-found", "ids": [...]}` naming the ids no row has (the caller's own input; nothing is queued).
+  The body is bounded by the codec's in-memory limit as well.
+* The reprocess route is the engine's reprocess with its limits: `400 {"code": "invalid-reprocess"}` for a body that names no rows, both ids and `all`, a `null` entry or a cursor without `all`, `400 {"code": "invalid-ids"}` for an invalid id or too many, `404` for an unknown source or `row-not-found`, `409 {"code": "not-reprocessable"}` for a source without `reprocessing()`.
+  It spends model calls, so it is the operator's alone and the decision is made before the body is read.
+* Responses carry fixed `reason` values (`QUEUED`, `NOTHING_PENDING`, `NOTHING_TO_DO`, `QUOTA_EXHAUSTED`) and counts; never an item value, a prompt, an answer or an exception message.
+  A failure is `500 {"code": "run-failed"}` with the cause in the server log.
+* The `POST` changes state: with a session cookie and form login CSRF protection applies; a bearer-token resource server has no ambient credential to forge.
+
+== Observability
+
+Each batch job is one `ultima.nexus.job` observation (the job queue's own).
+The engine adds counters `ultima.nexus.ai.enrichment.items` tagged `source` and `outcome` (`stored`, `invalid`, `unanswered`), `ultima.nexus.ai.enrichment.sweeps` tagged `source` and `reason`, `ultima.nexus.ai.enrichment.enqueues` (application calls, triggers and the enqueue route) and `ultima.nexus.ai.enrichment.reprocesses` tagged `source` and `reason`.
+
+== Wiring and configuration
+
+Add `configuration-spring-ai-enrichment` next to `configuration-spring-ai-quota`, the job queue (a `ReactiveJobHandler` of the application, or the framework's R2DBC queue) and the starter that brings the AI port, declare an `EnrichmentSource` bean, and switch it on:
+
+[source,properties]
+----
+ultima-nexus.ai.enrichment.enabled=true
+ultima-nexus.ai.enrichment.reserve-requests=10
+ultima-nexus.ai.enrichment.deadline=10m
+ultima-nexus.ai.enrichment.retry.max-attempts=3
+ultima-nexus.ai.enrichment.retry.delay=5m
+ultima-nexus.ai.enrichment.retry.max-delay=1h
+ultima-nexus.ai.enrichment.sweep.interval=15m
+ultima-nexus.ai.enrichment.sweep.initial-delay=1m
+ultima-nexus.ai.enrichment.admin.role=ADMIN
+----
+
+[cols="2,1,3"]
+|===
+| Property | Default | Effect
+
+| `enabled` | `false` | Wires the engine, the batch handler, the sweep schedules, the `ReactiveEnrichmentQueuePort` and, when an `EnrichmentTrigger` is declared, the trigger listener. Needs an `EnrichmentSource` and the reactive structured AI port; without either nothing is wired. Its batch handler is what opens the R2DBC job queue, so an application with no job handler of its own gets the queue too.
+| `reserve-requests` | `10` | Quota requests a sweep leaves for interactive use. Read from the governor; without the quota configuration there is no reserve and only `maxBatchesPerRun` bounds a sweep.
+| `deadline`, `retry.max-attempts`, `retry.delay`, `retry.max-delay` | `10m`, `3`, `5m`, `1h` | The batch job's attempt deadline and retry schedule.
+| `sweep.interval`, `sweep.initial-delay` | `15m`, `1m` | The fixed-delay schedule `ai-enrichment-sweep:<name>` of each source, registered when a `ScheduledTaskPort` exists.
+| `admin.role` | unset | The role of the run-now, enqueue and reprocess routes. Unset means the routes do not exist; blank fails the startup.
+|===
+
+Supplying your own `BatchBudget`, `EnrichmentEngine`, `EnrichmentJobHandler`, `ReactiveEnrichmentQueuePort` or `EnrichmentTriggerListener` bean replaces the framework's.
+
+== Test strategy and example
+
+The engine is proved with a fake model (a `ReactiveAiStructuredPort` returning scripted answers) and an in-memory job queue and source: batching and the job payload (identifiers only), the same rows swept twice, the quota allowance (a sweep stops and reads nothing when it is spent, and queues the batches again once it opens), partial answers (valid items stored, invalid and unanswered reported), unknown and repeated ids dropped, a store that fails for one row, a re-run asking only for the rows still missing, a quota refusal turned into a retry at `resumeAt`, a field outside the allow-list refused before anything is sent, and the prompt block escaping and truncating values.
+
+The enqueue is proved the same way: a pending row queued at once without calling the model, an enriched row skipped, a row the sweep already batched not queued again, a row a sweep and an enqueue batched differently asked once, a row queued again once its batch ended, the quota deferring every row or the rows beyond the allowance, many callers enqueuing one row at once creating one job, and each typed refusal with nothing queued.
+A batch whose budget is spent by the time it runs waits for `resumeAt` without calling the model.
+Reprocess is proved the same way (`EnrichmentReprocessTest`): a row with a current value queued where an enqueue skips it and replaced when its batch runs, a reverted row left alone unless the flag is set (and not read by a batch queued without it), a bounded page of all rows with its cursor, the quota spent and partly spent, deduplication apart from the pending batch, a given-up batch recording nothing, and each typed refusal with nothing queued; the routes on both web stacks by `EnrichmentReprocessRouteTest` and `ServletEnrichmentAdminControllerTest`.
+
+The trigger listener is proved against real transaction managers (an R2DBC and a JDBC one, on H2): enqueued after commit on both stacks, never on rollback, at once without a transaction.
+
+`example-spring-reactive` declares a `GenreSource` over an in-memory track list and a `FakeGenreModel`, with the real R2DBC job queue and the real quota governor (twelve requests a day, ten reserved).
+`GenreEnrichmentFT` proves, through the run-now route that the genre vocabulary is read as the batch's context (it builds the instructions and checks the answer), that the second batch carries the first batch's enriched tracks as reference rows (which the fake model answers wrongly on purpose and the engine ignores), and: `401` and `403`, the listing of the source and its allowed fields, two batches of ten tracks filled in the background, the invalid and the unanswered tracks reported to the source, the owner field never reaching the model, and the next run stopped by the quota with its `resumeAt`.
+
+It also declares a generated `Tune` entity with `@Events`, a `TuneGenreSource` that reads and writes the `tune` table with SQL, and a `TuneGenreTrigger` on creation and update.
+`TuneGenreTriggerFT` proves, in a context with a database and a quota of its own: a tune created through the generated REST route gets its genre with no sweep, an update that keeps the genre asks nothing, an update that clears it is enriched again, a tune the trigger queued and a run-now sweep share one model call, the quota stops the enqueue route with `QUOTA_EXHAUSTED` and `resumeAt`, and the typed errors (`row-not-found`, `invalid-ids`, `source-not-found`, `401`, `403`).
+
+== What stays in the application
+
+The prompt text and its version, the answer type and the vocabulary check, the storage of the value and of the rejections, and what the model may see.
+The engine contains none of it.

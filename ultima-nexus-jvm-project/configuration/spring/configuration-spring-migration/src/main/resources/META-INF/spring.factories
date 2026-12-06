@@ -1,0 +1,7 @@
+org.springframework.boot.EnvironmentPostProcessor=\
+dev.daymor.ultimanexus.jvm.configuration.spring.migration.MigrationLocationPostProcessor,\
+dev.daymor.ultimanexus.jvm.configuration.spring.migration.FrameworkSchemaPostProcessor,\
+dev.daymor.ultimanexus.jvm.configuration.spring.migration.MigrationWrapperPostProcessor
+
+org.springframework.boot.diagnostics.FailureAnalyzer=\
+dev.daymor.ultimanexus.jvm.configuration.spring.migration.MigrationRunnerNotConfiguredFailureAnalyzer

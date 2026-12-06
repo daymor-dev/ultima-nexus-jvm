@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.config.strict-namespace",
+      "type": "java.lang.Boolean",
+      "description": "Fail startup on an unrecognised ultima-nexus property instead of logging a warning.",
+      "defaultValue": false
+    }
+  ]
+}

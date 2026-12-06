@@ -1,0 +1,7 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_instrument id uuid not null, name varchar not null, PRIMARY KEY (id)
+002 create_sector id uuid not null, name varchar not null, PRIMARY KEY (id)
+003 create_quote id uuid not null, symbol varchar not null, price numeric not null, instrument_id uuid, PRIMARY KEY (id), INDEX idx_quote_instrument_id (instrument_id)
+004 create_quote_sector quote_id uuid not null, sector_id uuid not null, PRIMARY KEY (quote_id, sector_id), INDEX idx_quote_sector_sector_id (sector_id)
+005 add_foreign_keys fk_quote_instrument_id FOREIGN KEY (instrument_id) REFERENCES instrument (id) ON DELETE SET NULL, fk_quote_sector_quote_id FOREIGN KEY (quote_id) REFERENCES quote (id) ON DELETE CASCADE, fk_quote_sector_sector_id FOREIGN KEY (sector_id) REFERENCES sector (id) ON DELETE CASCADE

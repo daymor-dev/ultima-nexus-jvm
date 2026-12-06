@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::errorContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="#{ultima-nexus.ui.failure.heading}">Something went wrong</h1>
+</th:block>
+<th:block th:fragment="errorContent">
+    <div class="un-failure" th:fragment="failure" role="alert">
+        <p class="un-failure-message" th:text="${unFailureMessage}">Something went wrong. Please try again.</p>
+        <div class="un-actions">
+            <a class="un-button" th:if="${unFailure.retryable() and unRetryPath != null}"
+               th:href="@{${unRetryPath}}" th:text="#{ultima-nexus.ui.try.again}">Try again</a>
+            <a class="un-button" th:href="@{/}" th:text="#{ultima-nexus.ui.back}">Back</a>
+        </div>
+    </div>
+</th:block>
+</body>
+</html>

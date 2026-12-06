@@ -1,0 +1,315 @@
+= Domain Events (`@Events`)
+:description: A single @Events annotation on a CRUD entity makes the generated service publish a typed domain event after each create, update, and delete commits. Events carry an immutable snapshot of the entity and are delivered to @TransactionalEventListener consumers after the write transaction commits, so a consumer never reacts to a change the database rolled back.
+:toc:
+:toclevels: 3
+
+Decoupling side effects — search indexing, cache invalidation across services, notifications, audit streams — from the write that triggered them is a 2026 baseline for maintainable services. The framework publishes domain events behind one annotation: place `@Events` on a `@GenerateStack` entity and its generated service emits a typed event after each write, with no hand-written publisher.
+
+Events are published from inside the write transaction and delivered after it commits, so consumers observe only changes that actually persisted.
+
+== Quick start
+
+[source,java]
+----
+@GenerateStack
+@Events
+public record Article(@Nullable UUID id, String title) {}
+----
+
+Generating an `Article` now emits three event records next to it and weaves a publish call into the generated service:
+
+[source,java]
+----
+// Generated in the entity's .event sub-package:
+public record ArticleCreatedEvent(Article entity) implements EntityEvent<Article> { ... }
+public record ArticleUpdatedEvent(Article entity) implements EntityEvent<Article> { ... }
+public record ArticleDeletedEvent(Article entity) implements EntityEvent<Article> { ... }
+----
+
+Consume them with a transaction-bound listener:
+
+[source,java]
+----
+@Component
+class ArticleSearchIndexer {
+
+    @TransactionalEventListener
+    void onArticleChanged(ArticleCreatedEvent event) {
+
+        searchIndex.add(event.entity());
+    }
+}
+----
+
+The in-process publisher is auto-configured by the application starter; no extra dependency is needed.
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-base:<version>")
+----
+
+== The annotation
+
+`@Events` is a source-level marker the code generator reads; it is legal on a `@GenerateStack` type (and on the inner records of a `@GenerateApplication` type).
+
+[cols="1m,1,3",options="header"]
+|===
+| Attribute | Default | Meaning
+
+| publish
+| (all three)
+| Which lifecycle changes publish an event, as a subset of `{"CREATED", "UPDATED", "DELETED"}`. Empty (the default) publishes all three. An unrecognised value fails the build with a clear error.
+
+| on
+| `AFTER_COMMIT`
+| The transaction phase consumers are bound to. `AFTER_COMMIT` (the default) delivers after the write commits; `BEFORE_COMMIT`, `AFTER_ROLLBACK`, and `AFTER_COMPLETION` cover the other boundaries.
+
+| outbox
+| `false`
+| Reserved for per-entity outbox routing. Reliable outbox delivery is currently selected application-wide through `ultima-nexus.events.backend=outbox` (see <<event-delivery-backends>>); this per-entity flag is parsed but does not yet override the global backend.
+
+| async
+| `false`
+| Signals that consumers should react off the request thread. The framework auto-configures a dedicated event executor (`ultimaNexusEventExecutor`); a listener annotated `@Async("ultimaNexusEventExecutor")` runs on it after the write commits. See <<Asynchronous delivery>>.
+|===
+
+Publish only specific changes:
+
+[source,java]
+----
+@GenerateStack
+@Events(publish = {"CREATED", "DELETED"})
+public record Article(@Nullable UUID id, String title) {}
+----
+
+== What the generator emits
+
+For an entity carrying `@Events`, the generator:
+
+* Emits one immutable record per published change — `\{Entity}CreatedEvent`, `\{Entity}UpdatedEvent`, `\{Entity}DeletedEvent` — in the entity's `.event` sub-package. Each implements `EntityEvent<\{Domain}>` and carries the entity snapshot plus a fixed `EventType`.
+* Injects an `EventPublisherPort` into the generated service.
+* Overrides the generated service's `save`, `updateById`, and `deleteById` to publish the matching event after the persistence call returns, then return the result. The publish runs inside the existing write transaction.
+
+The delete event carries the entity as it stood before removal: the override loads the snapshot through the entity's find-by-id surface, deletes, then publishes. An entity that publishes `DELETED` must therefore expose a `findById` operation; if it does not, the delete event is skipped and the build emits a warning (the deletion itself is unaffected).
+
+== Delivery semantics
+
+The publish call is made *inside* the write transaction. The delivery timing is governed by the consumer:
+
+* `@TransactionalEventListener` (default phase `AFTER_COMMIT`) — the recommended pattern. The listener runs after the transaction commits, so it never reacts to a rolled-back write. Note that the originating transaction has already closed, so a listener that needs its own database work should open a new transaction (`@Transactional(propagation = REQUIRES_NEW)`).
+* `@EventListener` — runs synchronously at publish time, inside the write transaction.
+
+A generic consumer can listen on `EntityEvent<?>` and switch on `event.type()`; a typed consumer listens on a specific generated record.
+
+[source,java]
+----
+@TransactionalEventListener
+void onAnyArticleChange(EntityEvent<Article> event) {
+
+    switch (event.type()) {
+        case CREATED, UPDATED -> reindex(event.entity());
+        case DELETED          -> removeFromIndex(event.entity());
+    }
+}
+----
+
+== Asynchronous delivery
+
+By default a `@TransactionalEventListener` runs on the request thread once the write commits — the HTTP response is held until the listener returns. For side effects that should not block the response (search indexing, notifications, fan-out to other services), mark the entity `@Events(async = true)` and run the consumer off-thread.
+
+[source,java]
+----
+@GenerateStack
+@Events(async = true)
+public record Bulletin(@Nullable UUID id, String headline) {}
+----
+
+The framework auto-configures a dedicated event executor named `ultimaNexusEventExecutor` and ships a single meta-annotation, `@OnEntityEvent`, that wires the whole off-thread setup. Place it on the consumer method instead of stacking `@Async` and `@TransactionalEventListener` by hand:
+
+[source,java]
+----
+@Component
+class BulletinSearchIndexer {
+
+    @OnEntityEvent
+    void onBulletinChanged(BulletinCreatedEvent event) {
+
+        searchIndex.add(event.entity());
+    }
+}
+----
+
+`@OnEntityEvent` composes `@Async("ultimaNexusEventExecutor")` with `@TransactionalEventListener(AFTER_COMMIT)`. It exposes `phase` and `condition` (aliased onto the underlying listener), so you can narrow what the consumer reacts to without unpacking the meta-annotation:
+
+[source,java]
+----
+@OnEntityEvent(condition = "#event.type().name() == 'DELETED'")
+void onBulletinDeleted(EntityEvent<Bulletin> event) { ... }
+----
+
+Two details matter for an async listener:
+
+* *The originating transaction has already closed.* The async method runs after commit on its own thread, so database work inside it needs a fresh transaction — add `@Transactional(propagation = REQUIRES_NEW)` alongside `@OnEntityEvent`. The meta-annotation deliberately does not bake this in: `REQUIRES_NEW` always opens a physical transaction and a database connection even when the listener does no persistence work, so it is opt-in per consumer.
+* *Request context is propagated.* The framework's executor copies the request thread's SLF4J MDC — correlation id, authenticated user, tenant — onto the executor thread, so logs emitted from the listener keep the originating context. When the tenancy runtime is active it additionally restores the programmatic tenant context, so a tenant-scoped repository or cache lookup on the listener thread resolves the right tenant; see xref:multi-tenancy.adoc#_tenant_aware_events[Tenant-aware events].
+
+The executor is backed by virtual threads by default, which suits the I/O-bound work a listener typically performs. Setting `ultima-nexus.events.async.virtual-threads=false` switches to a bounded thread pool when explicit back-pressure is wanted. The whole executor is omitted when `ultima-nexus.events.async.enabled=false`.
+
+NOTE: Spring delivers a `@TransactionalEventListener` on the publishing thread unless the listener itself carries `@Async`; this is a Spring constraint, not a framework choice. `@OnEntityEvent` exists precisely so a consumer opts into off-thread delivery with one annotation. The framework does not generate consumers — a consumer's body is your business logic, which the generator cannot know. (Consumers whose body is itself a *framework capability* — broker externalisation, read-model sync — are generated where that capability lives; see <<Generated capability consumers>>.)
+
+== Runtime configuration
+
+[cols="2m,1m,3",options="header"]
+|===
+| Property | Default | Meaning
+
+| ultima-nexus.events.backend
+| `spring`
+| The delivery backend: `spring` (in-process, the default), `outbox` (transactional outbox), `kafka`, or `rabbitmq`. See <<event-delivery-backends>>.
+
+| ultima-nexus.events.kafka.topic-prefix
+| `ultima-nexus.`
+| Prepended to the entity type to form the Kafka topic (`kafka` backend only).
+
+| ultima-nexus.events.rabbitmq.exchange
+| `ultima-nexus.events`
+| The exchange every event is published to (`rabbitmq` backend only).
+
+| ultima-nexus.events.outbox.batch-size
+| `100`
+| Rows the relay forwards per poll (`outbox` backend only).
+
+| ultima-nexus.events.outbox.poll-interval
+| `PT1S`
+| Delay between successive relay polls (`outbox` backend only).
+
+| ultima-nexus.events.async.enabled
+| `true`
+| Whether the dedicated `ultimaNexusEventExecutor` is registered.
+
+| ultima-nexus.events.async.virtual-threads
+| `true`
+| Whether the executor is backed by virtual threads; `false` falls back to the bounded pool below.
+
+| ultima-nexus.events.async.thread-name-prefix
+| `un-events-`
+| The prefix applied to executor thread names.
+
+| ultima-nexus.events.async.pool.core-size +
+ultima-nexus.events.async.pool.max-size +
+ultima-nexus.events.async.pool.queue-capacity
+| `2` / `8` / `256`
+| Bounded thread-pool sizing, applied only when `virtual-threads` is `false`.
+|===
+
+Whether an entity publishes events at all is decided by `@Events` on the source record; these properties govern only how events are delivered.
+
+[#event-delivery-backends]
+== Event delivery backends
+
+The generated service always calls the same `EventPublisherPort.publish(...)` seam; which backend answers that call is a pure runtime decision selected by `ultima-nexus.events.backend`. Generated code never changes when you switch backends — you change one property and add one dependency.
+
+Every external backend serializes the entity snapshot through *your application's chosen serializer* (the same `BaseSerializer` the rest of the framework uses), not a hardcoded one. An app on DSL-JSON publishes DSL-JSON payloads; an app on Jackson publishes Jackson payloads. The wire shape is a small vendor-neutral record — entity type (the routing discriminator), entity id (the ordering key), the serialized payload, and the publish instant.
+
+[cols="1m,3",options="header"]
+|===
+| Backend | Behaviour
+
+| spring
+| In-process Spring `ApplicationEventPublisher` — the default. Listeners run in the same JVM, transaction-bound. No broker, no extra dependency.
+
+| outbox
+| Persists each event to the `un_event_outbox` table inside the write transaction, and a scheduled relay forwards unprocessed rows to the broker. At-least-once delivery without a distributed transaction.
+
+| kafka
+| Sends each event to a per-entity-type topic through Spring Boot's auto-configured `KafkaTemplate`, keyed by entity id so events for one entity keep their order.
+
+| rabbitmq
+| Sends each event to a configurable exchange through Spring Boot's auto-configured `RabbitTemplate`, with a routing key of `<entityType>.<change>` (for example `Company.created`).
+|===
+
+=== Kafka
+
+Add the opt-in starter and select the backend; configure the broker through the standard `spring.kafka.*` properties.
+
+[source,kotlin]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-event-kafka:<version>")
+}
+----
+
+[source,properties]
+----
+ultima-nexus.events.backend=kafka
+spring.kafka.bootstrap-servers=localhost:9092
+----
+
+=== RabbitMQ
+
+[source,kotlin]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-event-rabbitmq:<version>")
+}
+----
+
+[source,properties]
+----
+ultima-nexus.events.backend=rabbitmq
+spring.rabbitmq.host=localhost
+----
+
+=== Transactional outbox
+
+The outbox eliminates the dual-write problem: the event row is committed atomically with the data change, then a scheduled relay forwards it to the broker for at-least-once delivery. Select `backend=outbox` *and* keep one broker (Kafka or RabbitMQ) on the classpath for the relay to forward to.
+
+The `un_event_outbox` table is provisioned by the framework, but only when the outbox backend is active: selecting `backend=outbox` registers a startup initializer that creates the table if it is absent, so a broker-backed application never gets a table it does not use. The DDL is idempotent, so if you prefer to own the schema through your own migrations, create the table yourself and the framework's create is skipped. A portable DDL is: An application whose schema is managed by migrations takes the table from the generated chain instead (`event-outbox` in `ultimanexus.migration.frameworkTables`, see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]).
+
+[source,sql]
+----
+CREATE TABLE un_event_outbox (
+    id           VARCHAR(36)  PRIMARY KEY,
+    event_type   VARCHAR(32)  NOT NULL,
+    entity_type  VARCHAR(255) NOT NULL,
+    entity_id    VARCHAR(255) NOT NULL,
+    payload      TEXT         NOT NULL,
+    occurred_at  TIMESTAMP WITH TIME ZONE NOT NULL,
+    processed_at TIMESTAMP WITH TIME ZONE,
+    attempts     INTEGER      NOT NULL DEFAULT 0
+);
+----
+
+The relay claims rows with `FOR UPDATE SKIP LOCKED`, so multiple application instances poll the same table safely without forwarding a row twice. Delivery happens before the commit that marks a row processed, so a crash between send and commit re-delivers — at-least-once, never at-most-once.
+
+== Replacing the publisher
+
+The default publisher is registered with `@ConditionalOnMissingBean`. Declaring your own `EventPublisherPort` bean — for example one that forwards to a message broker — transparently takes over for every generated service, with no change to generated code.
+
+[source,java]
+----
+@Bean
+EventPublisherPort brokerEventPublisher(StreamBridge bridge) {
+
+    return new BrokerEventPublisher(bridge);
+}
+----
+
+== Composition with caching
+
+When an entity carries both `@Events` and `@Cached`, the generated write override carries the cache annotation (`@CachePut` / `@CacheEvict`) alongside the publish call, so caching and event publishing coexist on a single method.
+
+[#generated-capability-consumers]
+== Generated capability consumers
+
+A consumer whose body is *your* business logic is always hand-written — the generator cannot know what your code should do, and `@OnEntityEvent` keeps that hand-written method to a single annotation. But a consumer whose body is a *framework capability* — one the framework already knows how to perform — can be generated in full. Those land in the sub-wave that owns the capability, not as standalone event scaffolding:
+
+* *Broker externalisation* — forwarding an entity event to Kafka or RabbitMQ. This is the publisher/output side of events, delivered through the <<event-delivery-backends>> selected by `ultima-nexus.events.backend` (and the transactional outbox) rather than as a generated listener.
+* *Read-model synchronisation* — refreshing a CQRS read model when its write model changes. The generated sync consumer belongs with the read/write repository split, where the read model it updates is defined.
+* *Cross-entity cache eviction* — evicting one entity's cache region when a related entity changes. This needs a cross-entity cache-region registry to target the eviction, and is generated once that registry exists.
+
+The unifying rule: the framework generates a consumer only when it owns the consumer's body. Everything else stays a hand-written `@OnEntityEvent` method.
+
+== See also
+
+* xref:cache.adoc[Caching (`@Cached`)] — the cache annotations the event weave composes with.
+* xref:test-generation.adoc[Test Generation] — generated tests for entities carrying `@Events`.

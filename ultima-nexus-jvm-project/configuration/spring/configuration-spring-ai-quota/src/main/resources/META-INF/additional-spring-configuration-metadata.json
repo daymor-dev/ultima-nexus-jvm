@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.ai.quota.initialize-schema",
+      "type": "java.lang.Boolean",
+      "description": "Whether the AI usage table is created at startup when missing. Set to false when the generated migration chain (ai-usage) owns the table.",
+      "defaultValue": true
+    }
+  ]
+}

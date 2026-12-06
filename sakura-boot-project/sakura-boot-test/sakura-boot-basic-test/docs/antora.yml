@@ -1,5 +1,0 @@
-name: sakura-boot-basic-test
-version: 'latest'
-title: Sakura Boot — basic — test
-nav:
-  - modules/ROOT/nav.adoc

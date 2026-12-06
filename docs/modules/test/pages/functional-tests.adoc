@@ -1,0 +1,273 @@
+= Functional Tests
+:description: End-to-end functional testing with Ultima Nexus JVM — full HTTP stack with a real PostgreSQL database via Testcontainers.
+
+Functional tests live in `src/functionalTest/java` and exercise the full HTTP stack from request to database and back. They start the complete Spring Boot application with `RANDOM_PORT` and use a real PostgreSQL database via Testcontainers.
+
+== How It Works
+
+Functional test interfaces follow the same composition pattern as integration tests. The base interface `FTTestBase` provides the `HttpTestClient`, the base path, and a `cleanDatabase()` hook; a JPA entity's test also composes `FTJpaTestBase` for the `EntityManagerFactory`. You compose the specific CRUD test interfaces you need.
+
+== Prerequisites
+
+* **Docker** must be running -- Testcontainers starts a `postgres:alpine` container for each test class (see <<postgres-image>> to choose another image).
+
+== Base Setup
+
+Every functional test class needs three things:
+
+1. `@SpringBootTest(webEnvironment = RANDOM_PORT)` to start the full application.
+2. `@AutoConfigureRestTestClient` to inject a `RestTestClient` bound to the running server, which you hand to `HttpTestClients.of(...)`.
+3. `@Import(PostgresContainerTestConfig.class)` to provide the PostgreSQL container.
+
+The `PostgresContainerTestConfig` is a ready-to-use `@TestConfiguration` that creates a `PostgreSQLContainer` with `@ServiceConnection` wiring. Spring Boot automatically configures the datasource from the container.
+
+[[postgres-image]]
+== Choosing the PostgreSQL Image
+
+`PostgresContainerTestConfig` and `IsolatedPostgresContainerTestConfig` start `postgres:alpine` by default. An application whose tests need a PostgreSQL extension (pgvector, PostGIS) selects an image that ships it with the `ultima-nexus.test.postgres.image` system property, or, when the property is unset, the `ULTIMA_NEXUS_TEST_POSTGRES_IMAGE` environment variable:
+
+[source,kotlin]
+----
+tasks.named<Test>("functionalTest") {
+    systemProperty("ultima-nexus.test.postgres.image", "pgvector/pgvector:pg17")
+}
+----
+
+The image is always declared a compatible substitute for `postgres`, so Testcontainers accepts a derived image without an `ImageNameSubstitutor`. The extension itself is still created by the application's own migration (`CREATE EXTENSION IF NOT EXISTS vector`). Unset, the behaviour is unchanged.
+
+== Database Cleanup
+
+Because `@Transactional` does not work with `RANDOM_PORT` (the test and server run in separate threads), you must clean the database manually between tests. `FTJpaTestBase` (module `spring-jpa-functional-test`) provides a `cleanDatabase()` default method that truncates all mapped tables using Hibernate's `SchemaManager`; the base `FTTestBase` names no JPA type and leaves `cleanDatabase()` to the test of a Spring Data JDBC, jOOQ or R2DBC entity:
+
+[source,java]
+----
+@BeforeEach
+void setUp() {
+    cleanDatabase();
+}
+----
+
+This calls `entityManagerFactory.unwrap(SessionFactory.class).getSchemaManager().truncateMappedObjects()` under the hood.
+
+== Available Interfaces
+
+=== Read-Side
+
+[cols="1,2"]
+|===
+| Interface | Tests
+
+| `FTFindByIdTest`
+| `shouldReturn200WhenEntityExists()`, `shouldReturn404WhenEntityDoesNotExist()`
+
+| `FTExistsByIdTest`
+| `shouldReturn200WhenEntityExistsForExistsById()`, `shouldReturn404WhenEntityDoesNotExistForExistsById()`
+|===
+
+Read-side tests require you to implement:
+
+* `createAndPersistEntityReturningIdPath()` -- persist an entity and return its ID as a URL path segment.
+* `getNonExistentIdPath()` -- return an ID that does not exist (e.g. `"00000000-0000-0000-0000-000000000000"`).
+
+=== Write-Side
+
+[cols="1,2"]
+|===
+| Interface | Tests
+
+| `FTSaveTest`
+| `shouldReturn201WhenSaveSucceeds()`
+
+| `FTUpdateByIdTest`
+| `shouldReturn200WhenUpdateSucceeds()`, `shouldReturn404WhenEntityDoesNotExistForUpdate()`
+
+| `FTPatchByIdTest`
+| `shouldReturn200WhenPatchSucceeds()`, `shouldReturn404WhenEntityDoesNotExistForPatch()`
+
+| `FTDeleteByIdTest`
+| `shouldReturn204WhenDeleteSucceeds()`, `shouldReturn404WhenEntityDoesNotExistForDelete()`
+|===
+
+Write-side tests extend `FTWritableTestBase` which adds:
+
+* `getValidInputJson()` -- return a valid JSON request body for POST/PUT/PATCH endpoints.
+
+For update and patch endpoints, you can optionally override `getValidUpdateInputJson(idPath)` or `getValidPatchInputJson(idPath)` if the endpoint requires the entity ID in the request body.
+
+=== Exception Handling
+
+[cols="1,2"]
+|===
+| Interface | Tests
+
+| `FTExceptionHandlerTest`
+| `shouldReturn404WithProblemDetailForNotFound()` -- verifies RFC 9457 problem-detail with `$.status` = 404 and `$.title` = "not_found".
+|===
+
+This interface requires:
+
+* `getClient()` -- the `HttpTestClient` instance.
+* `getNotFoundRequestPath()` -- a request path that triggers a 404 (e.g. `"/companies/00000000-0000-0000-0000-000000000000"`).
+
+=== Outbound Boundaries
+
+A functional test starts the whole application, so an entity whose writes call a downstream service or a model would need one reachable.
+The framework substitutes the *neutral outbound port* instead, leaving every layer running for real and replacing only the boundary -- the same treatment `PostgresContainerTestConfig` gives the database.
+
+[cols="1,2"]
+|===
+| Test configuration | What it substitutes
+
+| `HttpDownstreamTestConfig`
+| Starts a real downstream server (`HttpDownstream`, a WireMock container) answering every call `200`, and resolves every service the application calls to it -- for the blocking and the reactive HTTP client alike. The application's own client sends real requests, so its status handling runs too. `HttpDownstream.refuseWith(method, path, status)` makes the server answer a status, and `dropConnection(method, path)` makes it reset the connection; `requestCount(method, path)` reads what reached it. The `FTHttpDownstreamTest` mixin uses both to prove a refused or failed call answers `502 Bad Gateway` with a problem body.
+
+| `HttpClientStubTestConfig`
+| Registers a `RecordingHttpClientPort` as the primary `HttpClientPort`. It answers each call with a `200` echoing the request body, and records every request so a test can assert the `@CallHttp` side effect fired with the method, service, path, and body the service layer built.
+
+| `AiStubTestConfig`
+| Registers a `RecordingAiPort` as the primary `AiCompletionPort` and `AiStructuredPort`. A `COMPLETION` directive receives a fixed completion; a `STRUCTURED` directive fails with a message naming the fix, since the stub cannot invent an application type. Every prompt is recorded.
+|===
+
+A generated functional test imports `HttpDownstreamTestConfig` for a `@CallHttp` or `@CallHttpReactive` entity and `AiStubTestConfig` for a `@CallAi` one automatically -- see xref:processors:test-generation.adoc#mirroring-contract[the mirroring contract].
+A hand-written test that only needs to observe the request a side effect built imports the recording stub instead:
+
+[source,java]
+----
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@Import({PostgresContainerTestConfig.class, HttpClientStubTestConfig.class})
+class ShipmentHttpFT {
+
+    @Autowired
+    private RecordingHttpClientPort httpClient;
+
+    @Test
+    void shouldCallDownstreamWhenSaving() {
+        // ... POST /api/shipments ...
+        assertThat(httpClient.requests()).singleElement()
+            .satisfies(request -> assertThat(request.path()).isEqualTo("/shipments"));
+    }
+}
+----
+
+== Complete Example
+
+[source,java]
+----
+import jakarta.persistence.EntityManagerFactory;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.AutoConfigureRestTestClient;
+import org.springframework.context.annotation.Import;
+import org.springframework.test.web.servlet.client.RestTestClient;
+
+import dev.daymor.ultimanexus.jvm.test.functional.spring.client.HttpTestClient;
+import dev.daymor.ultimanexus.jvm.test.functional.spring.client.HttpTestClients;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@AutoConfigureRestTestClient
+@Import(PostgresContainerTestConfig.class)
+class CompanyFT
+    implements FTJpaTestBase,
+               FTFindByIdTest,
+               FTExistsByIdTest,
+               FTSaveTest,
+               FTUpdateByIdTest,
+               FTPatchByIdTest,
+               FTDeleteByIdTest {
+
+    @Autowired
+    private RestTestClient client;
+
+    @Autowired
+    private EntityManagerFactory emf;
+
+    @Autowired
+    private CompanyRepository repository;
+
+    @BeforeEach
+    void setUp() {
+        cleanDatabase();
+    }
+
+    @Override
+    public HttpTestClient getClient() {
+        return HttpTestClients.of(client);
+    }
+
+    @Override
+    public EntityManagerFactory getEntityManagerFactory() {
+        return emf;
+    }
+
+    @Override
+    public String getBasePath() {
+        return "/companies";
+    }
+
+    @Override
+    public String getValidInputJson() {
+        return "{\"name\":\"Acme Corp\"}";
+    }
+
+    @Override
+    public String createAndPersistEntityReturningIdPath() {
+        Company company = repository.save(
+            Company.builder().name("TestCo").build());
+        return company.getId().toString();
+    }
+
+    @Override
+    public String getNonExistentIdPath() {
+        return "00000000-0000-0000-0000-000000000000";
+    }
+}
+----
+
+This single class gets 10 test methods from the framework interfaces: two from `FTFindByIdTest`, two from `FTExistsByIdTest`, one from `FTSaveTest`, two from `FTUpdateByIdTest`, two from `FTPatchByIdTest`, and two from `FTDeleteByIdTest` (minus one shared `shouldReturn404WhenEntityDoesNotExist` which is deduplicated).
+
+== Running on a Reactive Stack
+
+The test interfaces are written against `HttpTestClient`, the framework's own view of an HTTP client, rather than against either Spring test client directly. Spring ships two — `RestTestClient` for a servlet stack, `WebTestClient` for a reactive one — and they share no supertype, so a test written against one cannot drive the other. `HttpTestClient` keeps Spring's method names, so a request chain reads the same either way, and each stack supplies an adapter.
+
+The consequence is that every interface on this page works unchanged on a reactive application. A reactive test binds its own client to the running server and hands it over the same way:
+
+[source,java]
+----
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(PostgresContainerTestConfig.class)
+class ManifestFT implements FTFindByIdTest, FTSaveTest, FTCursorPaginationTest {
+
+    @LocalServerPort
+    private int port;
+
+    private WebTestClient client;
+
+    @BeforeEach
+    void bindReactiveClient() {
+        client = WebTestClient.bindToServer().baseUrl("http://localhost:" + port).build();
+    }
+
+    @Override
+    public HttpTestClient getClient() {
+        return HttpTestClients.of(client);
+    }
+}
+----
+
+A reactive entity persists over R2DBC, so there is no `EntityManagerFactory` to truncate through and no blocking repository bean to autowire. A test therefore seeds it by calling the application's own `POST` and reading the created id back — which `@GenerateTests` emits for you.
+
+== Important Notes
+
+* **Base path does not include the context path.** `RestTestClient` automatically prepends the servlet context path (e.g. `/api`). If your controller is at `/api/companies`, use `"/companies"` as the base path.
+* **Do not set the entity ID when saving.** Let `@GeneratedValue(GenerationType.UUID)` generate it. Setting `UUID.randomUUID()` causes `StaleObjectStateException` with Hibernate.
+* **Testcontainers 2.x**: `PostgreSQLContainer` is non-generic (no type parameters).
+* **Exception handler import**: If `ControllerExceptionHandler` is not auto-scanned, add `@Import(ControllerExceptionHandler.class)` to your test class.
+
+== Running Functional Tests
+
+[source,bash]
+----
+./gradlew functionalTest     # All functional tests (Docker required)
+----

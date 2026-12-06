@@ -1,0 +1,2 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.webhook.r2dbc.R2dbcWebhookAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.webhook.r2dbc.ReactiveWebhookAutoConfig

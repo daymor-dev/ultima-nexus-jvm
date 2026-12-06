@@ -1,0 +1,143 @@
+= Operator routes
+:description: Opt-in HTTP routes to list and run schedules, read the AI quota status and count background jobs by state, each gated by a role the application names, closed by default.
+:toc:
+:toclevels: 3
+
+The framework ships a Java API for the things an operator wants to see: `ScheduledTaskPort` (the registered schedules, their last run, run one now), `AiQuotaGovernor.status()` (what is left of the free AI quota) and the background-job store.
+`starter-spring-api-admin` turns them into HTTP routes, on the servlet and on the reactive stack, so an application does not hand-write a controller per capability.
+It is a base capability: three read-mostly routes and one action, no screens, no predefined roles.
+
+== Closed by default
+
+Adding the starter exposes nothing.
+A route group exists only when `ultima-nexus.admin.<group>.role` names the role that may call it; a group with no role has no routes at all and answers like any unknown path.
+A role that is set but blank fails the startup rather than opening the group.
+
+[source,properties]
+----
+ultima-nexus.admin.schedules.role=OPERATOR   # list schedules, run one now
+ultima-nexus.admin.ai-quota.role=OPERATOR    # AI quota status
+ultima-nexus.admin.jobs.role=OPERATOR        # background-job counts
+ultima-nexus.admin.path=/admin               # below the API prefix
+ultima-nexus.admin.run-timeout=30s           # how long run-now waits before 202, at most 5m
+ultima-nexus.admin.run-retention=24h         # how long a run can be followed by its id, at most 7d
+ultima-nexus.admin.expose-failure-messages=false
+----
+
+A group is also wired only when the capability it reports on is present: the schedule routes need the `ScheduledTaskPort` (`starter-spring-base` or `starter-spring-reactive`), the quota route needs `ultima-nexus.ai.quota.enabled=true`, the job route needs the job queue with its store (a `JobHandler` or `ReactiveJobHandler` in the application).
+Spring Security must be on the classpath; the routes read the caller from its authentication and need no method security, so they work on the blocking and the reactive chain alike.
+The role is given with or without the `ROLE_` prefix.
+
+== Routes
+
+The routes sit under the API prefix like every application controller (`/api` by default); `ultima-nexus.admin.path` moves the group, for example `ultima-nexus.admin.path=/ai` mounts the quota status at `/api/ai/quota`.
+
+[cols="2,3"]
+|===
+| Route | Answers
+
+| `GET \{path}/schedules`
+| `200` with every registered schedule: `name`, `kind` (`CRON`, `FIXED_RATE`, `FIXED_DELAY`), `enabled`, `runNowInProgress`, `cadence` (the cron expression, or the ISO-8601 interval), `nextRunAt`, and `lastRun` (`outcome`, `startedAt`, `durationMillis`, `detail`, and `failure` only when `expose-failure-messages` is on). `enabled` is always `true` for a listed schedule: one switched off by `ultima-nexus.schedule.tasks.<name>.enabled=false` is cancelled, so it is not listed.
+
+| `POST \{path}/schedules/\{name}/run`
+| `200` with the finished run (`outcome`, `startedAt`, `durationMillis`, `detail`, `run`, `follows`). `202` when the run outlasts `run-timeout`: it goes on and the body names it (`code`, `message`, `run`) so the client follows it instead of asking again; a second request is answered `409` until it ends. `400` for a name outside `[A-Za-z0-9._:-]{1,128}`. `404` for a name no schedule has. `409` while the schedule is running or when another instance holds its cluster lock.
+
+| `POST \{path}/schedules/\{name}/runs`
+| `202` at once, without waiting: `{"run": {"id", "kind": "SCHEDULE", "name"}, "report": <run report>}` with the state `RUNNING`. Same refusals as `/run` (`400`, `404`, `409`).
+
+| `GET \{path}/schedules/\{name}/runs/\{id}`
+| `200` with the <<run-progress,run report>> of a run started through this instance (run-now or the route above). `400` for text that is not a run id, `404` for a run of other work, an expired one or one this instance never started.
+
+| `GET \{path}/quota`
+| `200` with the `QuotaStatus` of the governor: every chat model of the chain with `used`, `remaining`, `limit`, `resetsAt` and any `blockedUntil`, the embedding model, `exhausted` and `resumeAt`.
+
+| `GET \{path}/jobs`
+| `200` with `{"counts": {"PENDING": n, "RUNNING": n, "SUCCEEDED": n, "FAILED": n, "CANCELLED": n}}`, every state present. Payloads, keys and errors of single jobs are never returned.
+|===
+
+== What a run did
+
+`outcome` says whether the run worked; `detail` says what it did, or is `null` for a task that does not report it (see xref:scheduling.adoc#run-detail[Scheduling]).
+A run that found nothing to do answers, instead of a bare `SUCCEEDED` that looks like nothing happened:
+
+[source,json]
+----
+{"outcome": "SUCCEEDED", "startedAt": "2026-11-17T10:00:00Z", "durationMillis": 10, "failure": null,
+ "detail": {"reason": "NOTHING_PENDING", "messageKey": "ultima-nexus.schedule.run.nothing-pending",
+            "counts": {"batches": 0, "queued": 0}, "resumeAt": null}}
+----
+
+`reason` is `NOTHING_PENDING`, `COMPLETED`, `PARTIAL`, `PAUSED` or `QUOTA_EXHAUSTED` (`resumeAt`, ISO-8601 in UTC, is set only for the last); `counts` is sorted by name; `messageKey` is the sentence a screen resolves in the user's language, with English, French and Japanese wording for the five reasons and the usual counts (`ultima-nexus.schedule.count.queued` and so on) in the framework's bundles and in the generated `FrameworkTranslations` of the multiplatform frontend.
+The shape is the same on the servlet and the reactive stack and on the run-now answer and the listing's `lastRun`; it carries no row, identifier or value of the application's data.
+The multiplatform client decodes it as `KmpScheduleRun` (`detail: KmpRunDetail?`, with `isNothingToDo()`, `isHeldBack()` and `count(name)`) and the listing as `KmpSchedule`; a reason this runtime does not know is kept as text.
+The framework ships no schedule screen: an application's screen shows `detail.messageKey` and the counts, for example "Nothing to do: nothing is waiting." for the run above.
+
+Every refusal and failure carries a typed body `{"code": "...", "message": "..."}` with a fixed message: `unauthenticated` (`401`), `forbidden` (`403`), `invalid-schedule-name`, `schedule-not-found`, `schedule-running`, `schedule-not-owned`, `run-not-found` (`404`), `invalid-run-id` (`400`), `run-failed` (`500`), `quota-unavailable` and `jobs-unavailable` (`503`).
+No body carries a stack trace, a class name, a connection string or a value taken from the request; the cause is logged on the server.
+
+[#run-progress]
+== Following a run
+
+Every route that starts work answers the run to follow, and one route per kind answers where it stands, the same on the servlet and the reactive stack:
+
+[source,json]
+----
+{"run": {"id": "MXxFTlJJQ0hNRU5U...", "kind": "ENRICHMENT", "name": "track-tags"},
+ "state": "RUNNING", "messageKey": "ultima-nexus.run.state.running",
+ "batches": {"planned": 4, "done": 1, "failed": 0}, "rows": {"planned": 100, "done": 25, "failed": 0},
+ "timing": {"startedAt": "2026-11-18T10:00:00Z", "finishedAt": null, "elapsedMillis": 8200},
+ "detail": null,
+ "attempts": {"highest": 2, "retrying": 1, "nextRetryAt": "2026-11-18T10:05:00Z",
+              "failure": {"messageKey": "ultima-nexus.run.failure.ai-provider-unavailable",
+                          "message": "The AI provider is overloaded or unavailable (HTTP 503): ..."}}}
+----
+
+`attempts` says what a screen needs when background work does not simply succeed. While a batch waits for its retry the run is `RUNNING`, never `DONE`: `retrying` counts the waiting batches, `nextRetryAt` is when the earliest runs again, `highest` the most attempts any batch made, and `failure` why the latest attempt failed. A batch that was given up makes the run `FAILED` (once the others ended) with the reason in `failure`. `failure.messageKey` is one of `ultima-nexus.run.failure.ai-provider-unavailable`, `ai-rate-limited`, `ai-upstream-error`, `ai-quota-exhausted` or `unknown` (shipped in English, French and Japanese) and `failure.message` is a short sanitized sentence. Only a failure that named its reason (the AI batches do) has a message; the text of any other exception is never exposed, because it may hold a row or a secret. A report from a server that predates the field has no `attempts`, which the Java record and `KmpRunReport` read as work that never failed. Handlers of your own name a reason by throwing `ReasonedJobException(key, message, cause)` or `JobRetryAtException(message, retryAt, key, cause)`; the reason is stored with the job as `[key] message`, in every job store.
+
+`state` is `QUEUED`, `RUNNING`, `DONE`, `FAILED` or `NOT_NEEDED`; a client polls until it is one of the last three.
+A batch is one model call (one embedding request); `failed` counts the batches given up, withdrawn or no longer in the queue, and a run with one is `FAILED` once the others ended.
+`detail` is the final `ScheduleRunDetail` of a schedule run (why it ended as it did, counts, when a quota reopens) and `null` for queued batches.
+
+* `GET \{path}/schedules/\{name}/runs/\{id}`, `GET \{path}/enrichment/\{source}/runs/\{id}` and `GET \{path}/embeddings/\{collection}/runs/\{id}` follow the run of that kind. The start routes of the enrichment sources and embedding collections (run now, enqueue, reprocess) add `"run": {...}` to their answer, and a schedule's `run` and `lastRun` carry `run` and, for a sweep, `follows`: the batches the sweep queued, which a worker runs after the schedule's own run is done.
+* A client that reads a run as finished finds the same run as `lastRun` of `GET \{path}/schedules`, with the same `run` reference and `detail`: the listing takes the latest run that finished through the run routes of this instance before the run reports its end, whatever order the scheduler recorded its own last run in. A later run the scheduler recorded (a tick) replaces it.
+* The id is derived, not stored: the batches of a run are the jobs of the source enqueued since it started, so a run is followed on any instance and after a restart, for as long as `run-retention` allows and the queue keeps its finished jobs, on every job store (JDBC and R2DBC). A schedule's own run is followed on the instance that started it, like its `lastRun`.
+* The queue answers for the caller's tenant only, and the id carries no tenant: another tenant's id reads as a run with no work. A batch that was deduplicated into an older job belongs to the run that queued that job.
+* Polling is bounded by the clients: the typed Java `RunProgressClient.await(run, every, atMost)` and the multiplatform `KmpRunFollower` poll no faster than every 200 ms, stop at the first terminal state or when the time is spent, and the Kotlin follower stops when the collector is cancelled.
+* The framework's live stream carries the changes of a generated entity resource, not of an operator run, so a run is followed by polling.
+
+== Run now is bounded
+
+* Only a registered name runs: the name is matched against a short pattern and against `ScheduledTaskPort.schedules()` before anything is started, so the route cannot be used to probe or to fill memory.
+* A schedule runs at most once at a time through the route. The guard is released when the run ends, however it ends, and holds across a `202`.
+* The port's own protection still applies underneath: a schedule with the `SKIP` overrun policy that is running on its cadence answers `409`, and the cluster lock decides across instances (`schedule-not-owned`).
+* The wait is bounded by `run-timeout`, never by the run, and a reactive task is awaited without holding a thread. The blocking controller returns a `CompletionStage`, so no servlet thread waits either.
+* The guard is per instance. Behind a load balancer two requests can reach two instances; with a `ScheduleLockPort` configured the second is `409 schedule-not-owned`, without one both run, exactly as two cadence firings would.
+
+== Access control
+
+The decision is made in the route, from the authenticated caller alone: no caller (or an anonymous one) is `401`, a caller without the authority is `403`, and the action runs only after the decision.
+Default deny, one named role per route group and no hard-coded role follow OWASP ASVS 5.0 (V8 Authorization: enforce at a trusted service layer, least privilege, deny by default) and the Spring Security 7 reference on authorization architecture, both checked on 2026-10-31.
+Two consequences to keep in mind:
+
+* The run-now route is a `POST` that changes state. With a session cookie and form login, Spring Security's CSRF protection applies to it; an application authenticating with a bearer token (the framework's resource-server chain) has no ambient credential to forge, so CSRF stays off there.
+* Put the routes behind the same network boundary as the rest of an operator surface; the role is the application-level control, not the only one.
+
+== Choosing the role
+
+The role names are the application's: `ADMIN` is common, a dedicated `OPERATOR` keeps schedule control apart from user administration, and each group can have its own, so an on-call role can read the job counts without being able to run a schedule.
+
+== Example
+
+`example-spring-reactive` registers a `digest-rollup` schedule, enables the AI quota governor and the job queue it already has, and names `ADMIN` for the three groups in `application.properties`.
+`AdminRoutesFT` proves `401` without a token, `403` for a signed-in `USER`, `200` for the three read routes and for run-now, and `409` for a second run-now while the first is going.
+
+== See also
+
+* xref:infrastructure:ai-enrichment.adoc[Background AI enrichment] -- its run-now and enqueue routes follow the same closed-by-default, role-gated rules.
+* xref:infrastructure:embedding-indexer.adoc[Embedding indexer] -- its status and run-now routes follow the same closed-by-default, role-gated rules.
+
+== Moving a hand-written admin controller onto the routes
+
+A controller that only reads `ScheduledTaskPort`, `QuotaStatus` or the job counts for an administrator can be deleted in favour of these routes.
+Mount the group at the path the clients already call (`ultima-nexus.admin.path`), name the role, and replace the hand-written role check; the response of `GET \{path}/quota` is the `QuotaStatus` itself.
+Status that mixes the framework's capability with application data (counts of the application's own rows) stays a hand-written route.

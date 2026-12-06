@@ -1,0 +1,2 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.web.mvc.path.WebPathAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.web.mvc.path.ApiVersioningAutoConfig

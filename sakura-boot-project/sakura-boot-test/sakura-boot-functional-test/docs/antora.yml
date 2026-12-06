@@ -1,5 +1,0 @@
-name: sakura-boot-functional-test
-version: 'latest'
-title: Sakura Boot — functional test
-nav:
-  - modules/ROOT/nav.adoc

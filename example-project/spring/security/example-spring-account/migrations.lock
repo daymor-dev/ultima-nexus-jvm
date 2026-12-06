@@ -1,0 +1,5 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_note id uuid not null, text varchar(255) not null, "owner" varchar(255), PRIMARY KEY (id)
+002 framework_create_account sha256=26948df03f6069fc7a9b43b5230963e45b13110fd696b45b948cfeabed53ab16
+003 framework_add_account_sign_in_index sha256=d8d98441dd0ea82f86f24b34e6141e7aaa7776b6a0b070139db65175a1df01f5

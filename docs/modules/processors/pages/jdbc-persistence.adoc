@@ -1,0 +1,153 @@
+= Spring Data JDBC Persistence (`@PersistJdbc`)
+:description: The Spring Data JDBC output adapter fulfils an entity's persistence ports over JdbcAggregateTemplate — a blocking relational backend with no ORM, no persistence context, no lazy loading, and no dirty checking.
+:toc:
+:toclevels: 3
+
+`@PersistJdbc` fulfils the framework's blocking persistence output ports over Spring Data JDBC. It sits alongside `@PersistJpa` (an ORM) and `@PersistJooq` (a type-safe SQL DSL) as the third blocking relational backend, and it is the blocking twin of `@PersistR2dbc`: the two read the *same* Spring Data relational mapping, differing only in whether the adapter blocks.
+
+== Why it exists
+
+Spring Data JDBC is deliberately simpler than JPA. There is no persistence context, no lazy loading, no dirty checking, and no first-level cache — every read is a query you asked for and every write is a statement you asked for. That makes the SQL an application issues predictable by construction, which is exactly what you want when an ORM's implicit behaviour has become the thing you spend time debugging.
+
+Choosing it costs nothing at the core: the same annotated model, the same generated use cases, and the same `FilterRequest` / `FindAllQuery` drive it. Swapping `@PersistJpa` for `@PersistJdbc` changes only which output adapter is generated.
+
+== Usage
+
+[source,java]
+----
+@GenerateStack
+@PersistJdbc
+@GenerateMigration
+public record Berth(@Nullable UUID id, String name, int capacity) {}
+----
+
+Add the backend's starter so the runtime and a wired `JdbcAggregateTemplate` are present:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-persistence-jdbc:$version")
+----
+
+== How the generated adapter works
+
+The generated `\{Entity}PersistenceAdapter` is a thin `@Repository` over an injected `JdbcAggregateTemplate`:
+
+* **Reads** — `template.findById(id, Entity.class)` and `template.existsById(id, Entity.class)`.
+* **Save (upsert)** — `save` carries create-or-update semantics, so the adapter assigns a UUID when the id is absent, then chooses `insert` or `update` from an explicit `existsById` check. This is deliberate: Spring Data JDBC infers insert-versus-update from whether the aggregate *looks* new, so an entity carrying a caller-assigned id would otherwise be treated as an update of a row that does not exist. See xref:#new-aggregate[Telling Spring Data JDBC what is new] below.
+* **Update / delete by id** — `template.update(entityWithId)` and `template.deleteById(id, Entity.class)`.
+* **Filtered find and count** — delegated to the runtime `JdbcQueryExecutor`, which translates the framework filter into a Spring Data `Criteria`, applies the ordering as a `Sort`, and paginates by offset or by keyset cursor.
+
+The entity is generated as a plain POJO carrying Spring Data's relational `@Table` / `@Id` / `@Column` annotations — never the JPA `@Entity` mapping or Hibernate-proxy identity methods.
+
+[NOTE]
+====
+`@Table` is emitted explicitly even though the default naming strategy derives the same snake-case name. The generated migration writes that same table name, and an application that installs its own `NamingStrategy` bean would otherwise silently desynchronise the two.
+====
+
+[[new-aggregate]]
+== Telling Spring Data JDBC what is new
+
+Spring Data JDBC decides between an `INSERT` and an `UPDATE` from whether the aggregate looks new — by default, whether its id is `null`. An entity whose id the *caller* supplies therefore looks like an existing row, and a bare `save` would issue an `UPDATE` that matches nothing. The generated adapter avoids this with an explicit existence check rather than relying on the inference, which is why a caller-assigned id works the same way here as on the other backends.
+
+== The read surface
+
+The filter and pagination translation is shared with the reactive R2DBC backend — both speak Spring Data's relational `Criteria`, which is a driver-independent concern:
+
+* Equality, inequality, the four orderings, set membership (`IN` / `NOT IN`), null tests, `BETWEEN` / `NOT BETWEEN`, and the whole `LIKE` family — plain, negated, and case-insensitive — translate directly.
+* Wildcards belong to the *operator*, not the value: a `CONTAINS` always means `%value%`, so a value carrying its own `%` cannot widen an anchored match.
+* A criterion on the row's own columns is rendered as a predicate on the table. A criterion that reaches through a relationship — a leaf of a to-one (`album.title`), of a collection element (`tags.label`) or of an inverse side (`tracks.title`) — is answered in two steps by the generated adapter: the related rows satisfying the rest of the path are looked up first, through the related entity's own output port, and the criterion is replaced by one on the row's own foreign key or identifier (`album_id IN (...)`, or `id IN (...)` among the owners the join table or the child rows point at). The meaning is the one a join gives: an owner matches when a related row satisfies the predicate. Because the lookup is a filtered read of the related entity, the port applies that entity's tenant, row owner and soft-delete restriction, so a filter can never match on, and so never reveal, a value of a row the caller may not read. The path is offered — in the request, the typed client and the GraphQL filter input — only when the related entity is `@Queryable(filterable = true)`. Each lookup is bounded by `RelationshipFilters.MAX_ROWS` (10000 related rows or owners); a predicate matching more is refused as invalid input (`400`) rather than truncated, which would answer a different question. A path matching nothing is the criterion `id IS NULL`, correct under AND and OR. A collection's size, a basic collection and a path into an embeddable have no relational rendering and are left out; a criterion you asked for by name that is left out is reported at compile time as a note.
+* Both pagination modes work. Offset paging maps to `LIMIT` / `OFFSET`; cursor paging translates the keyset into the lexicographic seek predicate, with the unique id appended as the final tiebreaker so a cursor walk neither drops nor repeats rows.
+
+== Aggregates and full-text search
+
+Two surfaces cannot go through Spring Data's `Query` API, which models filtering, sorting, and pagination but has no grouping vocabulary and no `tsvector` comparator. Both are therefore composed as SQL, and both are injection-safe by construction — every table and column name is resolved through the mapping metadata (a field naming no mapped property is rejected), and every value is bound as a named parameter:
+
+* **Aggregates** — `@Aggregatable` grouping and projections become a `SELECT … GROUP BY`.
+* **Full-text search** — a `@Searchable` entity's `MATCHES` filter resolves the `search_vector @@ plainto_tsquery` match to the set of ids it selects, which is folded back into the ordinary query. Sorting by the synthetic `_searchRank` key orders the page by `ts_rank` relevance.
+
+== Relationships
+
+Spring Data JDBC models an *aggregate*: entities inside one aggregate are saved and loaded together, and references *between* aggregates are held by id rather than by object reference. `@Relationship` is mapped to that model rather than around it, so each kind maps to the mechanism the store actually has:
+
+[cols="1,3"]
+|===
+| Relationship | How it is mapped
+
+| `MANY_TO_ONE`, `ONE_TO_ONE`
+| An `AggregateReference<TargetEntity, ID>` field on the entity, stored in the `<field>_id` column (or `joinColumn` when set). The referenced aggregate is *not* loaded with the owner — reading it is a separate, explicit call, which is what keeps one aggregate's read from silently dragging in another's.
+
+| `ONE_TO_MANY`
+| A `Set<ChildEntity>` mapped with `@MappedCollection`, using the child table's back-reference column. The children belong to the aggregate, so they are written and deleted with their owner.
+
+| `MANY_TO_MANY`
+| Not a column or table of either aggregate -- a join table joins two aggregate roots and belongs to neither. The entity holds the members a write carries in a transient `Set` of the related entity (the related model, with a generated model), and the generated adapter rewrites the join table `<owner>_<target>` (columns `<owner>_id` and `<target>_id`) with plain SQL once the owner row is stored, in the same transaction: the supplied collection is the owner's whole desired membership, `null` means "not supplied" and leaves the links alone, an empty one clears them. A member that is absent, or belongs to another tenant, answers `404` and nothing is written. The generated link surface writes the same table one pair at a time, and reads the related side through the same filtering, sorting and pagination as an ordinary find. `@Relationship(patchable = true)` makes the collection replaceable through `PATCH` (see xref:patch-strategies.adoc[Patch Strategies]); on a `@OneToMany` that flag is a compile-time error, because the aggregate's children would be stored as empty stubs.
+|===
+
+With `@GenerateDto(mode = GenerateDtoMode.NONE)` the generated entity, which holds the `AggregateReference`, is the domain type end to end. With a `SINGLE` or `SPLIT` DTO the domain model holds the related model instead, and the generated entity mapper converts between the two by the related row's id: reading a row yields the related model carrying that id alone (resolving the rest of the related row is a second, explicit read), and writing takes the id off the related model. The generated patch applier rebuilds the related model from the id of a patched reference, and the generated functional tests seed through the entity mapper. The `Dock` and `Mooring` entities of `example-spring-persistence-jdbc` show a to-one with a split DTO.
+
+There is no lazy association graph: every load is a query you can see. An entity that genuinely needs an ORM's managed graph — cascading through several levels, or dirty-checking a loaded object tree — is better served by `@PersistJpa`.
+
+== Batch writes
+
+`@Bulk(operations = BulkOperation.SAVE_ALL)` is supported. Spring Data JDBC has no batch-write API of its own, and each item must keep the same create-or-update decision a single `save` makes, so the generated adapter drives the batch through that same path per item inside one transaction rather than a blind multi-row `INSERT`.
+
+== Optimistic locking and the ETag
+
+`@EntityConfig(versioned = true)` works on Spring Data JDBC. The generated entity holds Spring Data's `@Version Long version` mapped to the `version` column (`bigint not null`; a row is created at `0`, and every write moves it forward), and the adapter reports it the way the JPA adapter does:
+
+* `findByIdVersioned`, `saveVersioned` and `updateByIdVersioned` read the version off the stored entity before the entity mapper drops it, so the `ETag` of a `GET`, of the `201` that creates the row and of the `200` of a `PUT` or `PATCH` is the version of the row that response describes, taken in the same lookup or write as the body. The plain `save` and `updateById` delegate to those variants and drop the snapshot, so there is one body for each.
+* `loadVersionSnapshot` serves the precondition of a conditional write from the same lookup as `findById`: a row the caller cannot read (out of scope, or soft-deleted) has no version to precondition against and reads as absent, so `If-Match` on it answers `404`, never `412`.
+* `If-None-Match` answers `304` while the version is current, `If-Match` on a `PUT`, `PATCH` or `DELETE` answers `412` once it is not, and the refused write leaves the row untouched.
+
+`Waybill` of `example-spring-persistence-jdbc` (split DTO) and `WaybillVersioningFT` drive that contract through the write endpoints: a rewrite and a patch advance the `ETag`, a stale `If-Match` is `412` and leaves the row alone, a current one succeeds once and a second use of the same tag is `412`. `Manifest` (the entity as its own wire type) runs the generated `FTConditionalEtagTest`, `FTConditionalEtagMutationTest` and the conditional `PUT`, `PATCH` and `DELETE` suites against a back-door write.
+
+== Audit columns
+
+`@EntityConfig(auditable = true)` works on Spring Data JDBC and maps the same four columns as on JPA: `created_at`, `created_by`, `last_modified_at` and `last_modified_by` (the migration adds them as nullable `timestamptz` and `varchar` columns). The domain type carries none of them, and no request can set one.
+
+Spring Data JDBC's own auditing callback decides between "created" and "modified" from whether the aggregate looks new, which an adapter that assigns the identifier itself defeats, so the generated adapter stamps the entity on every write instead:
+
+* One mark (`AuditStamp.mark()`) is taken per write, so a new row records the same instant and author as created and as last modified. The instant is the server clock, truncated to the microsecond a `timestamptz` keeps; the author is the application's `AuditorAware<String>` bean -- the one hook the JPA stack resolves its author from -- or `null` when the application declares none. With several `AuditorAware` beans the first write fails rather than choosing one; the auditor is resolved when a write is stamped, so building the adapter cannot fail.
+* The creation properties are `@InsertOnlyProperty`: a rewrite, a patch or a conditional write changes `last_modified_*` and leaves `created_*` as they were, even though the replacement is built from a model that does not carry them. A write by field name adds the two last-modification properties to the properties it sets.
+* The `Last-Modified` of a read is the stored `last_modified_at`; `If-Modified-Since` answers `304` while it is current. Together with `versioned = true` the row also carries an `ETag`.
+
+`Waybill` declares `versioned = true` and `auditable = true`, and `WaybillAuditFT` proves, as a signed-in caller, that the author recorded is the principal the framework's Spring Security auditor resolves, the one-mark creation, that a rewrite and a patch move only the last-modification columns, that the `Last-Modified` header is the stored instant, and that a request naming an audit property is refused. The Spring Security auditor lives in the store-independent `configuration-spring-auditing` module, which `starter-spring-persistence-jdbc` brings along, so an application using Spring Security declares nothing; one that wants another author declares its own `AuditorAware<String>` bean.
+
+== Soft delete and restore
+
+`@EntityConfig(softDelete = true)` works on Spring Data JDBC, and `@Persistence(restorable = true)` adds the restore and the trash, exactly as on the JPA stack.
+
+Spring Data JDBC has no soft delete of its own (Hibernate's `@SoftDelete` maps an ORM entity, and this adapter maps none), so the framework maps the flag itself:
+
+* The generated entity declares a `deleted` boolean column marked `@InsertOnlyProperty`. It is written `false` when the row is created and never by an entity write afterwards, so an update built from a stale read cannot bring a deleted row back. The runtime `JdbcSoftDelete` is the only writer of the flag.
+* The migration creates the column (`deleted boolean not null`; a table that already holds rows gets it with `false`). The JDBC backend contributes it, so it needs neither the Hibernate processor nor the JPA stack.
+* `DELETE /\{id}` is one `UPDATE ... SET deleted = true WHERE id = ? AND deleted = false`, so a delete is never a `DELETE`. An id that is unknown or already deleted answers `404`, and nothing can change the row between a check and the write.
+* Every read is confined to the visible rows: the page, the cursor and the filtered `/count` through a standing criteria on the query executor, `/aggregate` through a predicate joined to the whole filter, the by-id lookups, and the linked page of a many-to-many whose target soft-deletes. The restriction is joined to the caller's filter as a conjunct, so a filter combining its criteria with `OR` cannot widen the result.
+* Every write goes through the compare-and-set writer, whose locking read leaves a deleted row unmatched: a `PUT`, a `PATCH`, a conditional write, or a `POST` that names a deleted id answers `404` and leaves the row hidden.
+
+For a restorable entity two endpoints join the surface, with the same contract as the JPA stack: `POST /\{id}/restore` (`204`; one `UPDATE ... SET deleted = false WHERE id = ? AND deleted = true`; `404` when no deleted row carries the id) and `GET /deleted` (`200`; the trash in identifier order). `writeRoles` and `readRoles` apply to them as to any other write and read, and the generated functional test mixes in `FTSoftDeleteRestoreTest`, the suite the other stacks run. `Parcel` and `Crate` of `example-spring-persistence-jdbc` show the declaration with and without a generated model; `ParcelSoftDeleteFT` proves the hidden-then-restored cycle, the `404` of a repeated delete and of a restore that matches nothing, and that a write to a deleted parcel neither reaches nor resurrects it.
+
+`softDelete` on an `@OwnedBy` entity is a compile-time error: the owned ports take the caller's scope as an argument and have no restore or trash peer, so those two endpoints would be the one path that does not narrow by owner and could expose another subject's rows.
+
+== Row ownership
+
+An entity declaring xref:security.adoc#row-ownership[`@OwnedBy`] is narrowed on this store exactly
+as on JPA: every lookup, page, count and aggregate returns only the caller's rows (plus the shared ones), a
+replacement or delete of a row the caller may not change answers `404` before any statement runs, and a create
+naming the id of such a row is refused rather than overwriting it. The generated adapter composes the owner
+criteria around the caller's filter, never inside it, so a filter combining its criteria with `OR` cannot widen
+the result. The owner must be a scalar property of the entity itself.
+
+== Multi-tenancy
+
+`@TenantScoped` (row-level) confines a Spring Data JDBC entity's rows to the request's tenant. Spring Data JDBC has no tenant support of its own, so the generated entity maps an insert-only `tenant_id` column marked `@JdbcTenantColumn`, the migration creates it (and leads every unique constraint with it), and the generated adapter wraps its `JdbcAggregateTemplate` in `JdbcTenancy.confine(...)` before anything reads it: every lookup by id, page, count, existence check, insert, update and delete of a marked entity carries `tenant_id = <the request's tenant>`, and the runtime helpers that render their own SQL (aggregate executor, conditional writer and its row lock, soft delete, owned rows) are built `.confinedTo(tenancy)`. A row of another tenant answers `404` like a missing one; an upsert never overwrites it; a request naming no tenant is refused with `400` (`tenant_required`), and a helper built without a tenancy refuses a tenant-scoped entity rather than reach every tenant's rows. Under `SCHEMA` the entity maps no tenant column: the framework's routing `DataSource` selects the tenant's own schema for every connection and the adapter refuses a statement with no tenant bound (see xref:multi-tenancy.adoc#_schema_names[Schema names]). See xref:multi-tenancy.adoc#_supported_stores[Supported stores].
+
+== The schema
+
+Like the jOOQ and R2DBC backends, a Spring Data JDBC POJO does not create its own table — no ORM is managing it. The schema comes from a generated migration (xref:migrations.adoc[`@GenerateMigration`]), run at start-up by Flyway or Liquibase. There is no build-time code-generation step, so unlike jOOQ there is no two-phase compile.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence] — the full transport / persistence annotation matrix.
+* xref:r2dbc-persistence.adoc[Reactive R2DBC Persistence] — the non-blocking twin, reading the same relational mapping.
+* xref:jooq-persistence.adoc[jOOQ Persistence] — the blocking, type-safe SQL-DSL peer.

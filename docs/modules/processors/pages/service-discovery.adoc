@@ -1,0 +1,219 @@
+= Service Discovery & API Gateway (`@GenerateGateway`)
+:description: A @CallHttp logical service name is resolved to a live instance at call time through a vendor-neutral ServiceResolverPort — from static configuration by default, or from a Consul/Eureka/Kubernetes registry when one is present. @GenerateGateway turns an application into a reactive API gateway routing to those same logical names.
+:toc:
+:toclevels: 3
+
+`@CallHttp(service = "billing")` names a *logical* service, never an address. Service discovery is what closes that indirection at runtime: the name is handed to a resolver that answers with the instances currently serving it, and one of them receives the call. Nothing in the application source knows where `billing` lives, so the same generated adapter works against a single fixed host, a statically configured fleet, or a live registry.
+
+== When to use it
+
+Reach for discovery when more than one instance serves a logical name, or when instances come and go — the usual shape of a service fleet. An application calling a single fixed host needs nothing beyond the base URL it already configures; discovery costs nothing there and stays out of the way.
+
+== Resolution is per call, not per startup
+
+The resolved address is applied to each individual request rather than baked into a cached client. This matters as soon as discovery is dynamic: an instance that was live at startup may be gone minutes later, and a client that captured its address would keep sending there. Per-call resolution also means load-balancing actually happens — a cached client would pin every call to whichever instance was chosen first.
+
+== Backends
+
+=== Static configuration (the default)
+
+With no registry on the classpath, the resolver answers from `ultima-nexus.http.services.*`. An application that has always configured a base URL keeps working unchanged:
+
+[source,yaml]
+----
+ultima-nexus:
+  http:
+    services:
+      billing:
+        base-url: https://billing.internal
+----
+
+A service may also list several addresses, which the client load-balances across without any registry at all:
+
+[source,yaml]
+----
+ultima-nexus:
+  http:
+    services:
+      billing:
+        base-url: https://billing-1.internal
+        base-urls:
+          - https://billing-2.internal
+----
+
+The singular `base-url` leads, so adding a second address never reorders traffic away from the original one.
+
+=== Registry-backed discovery
+
+Adding a Spring Cloud discovery starter — Consul, Eureka, or Kubernetes-native — swaps the resolver for one backed by that registry. Nothing in the entity or the generated adapter changes; only the classpath and configuration do:
+
+[source,kotlin]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-service-discovery:<version>")
+    implementation("org.springframework.cloud:spring-cloud-starter-kubernetes-discoveryclient")
+}
+----
+
+On Kubernetes the platform is already a registry, so no Eureka or Consul deployment is needed. Elsewhere, point the matching starter at the registry the fleet uses.
+
+A statically configured fleet needs no registry at all: list each service's base URIs under `ultima-nexus.discovery.instances.<service>` and the simple discovery client resolves them (the key translates into `spring.cloud.discovery.client.simple.instances.<service>[n].uri`).
+
+[source,properties]
+----
+ultima-nexus.discovery.instances.billing = http://localhost:9201
+ultima-nexus.discovery.instances.logistics = http://localhost:9202,http://localhost:9203
+----
+
+A discovered service needs no `ultima-nexus.http.services` entry, and is then called with the `ultima-nexus.http.*` timeouts (`spring.http.clients.*`). Listing it with only `connect-timeout` / `read-timeout` gives it timeouts of its own while its addresses still come from the registry — see xref:http-client.adoc#timeouts[HTTP Client — Timeouts].
+
+The registry is queried on every resolution rather than cached, because a registry's answer is the one thing expected to change while the application runs. A backend that considers the round trip costly supplies a caching `DiscoveryClient`, which keeps the caching decision with the component that understands its own staleness.
+
+== Load-balancing across instances
+
+Which instance receives the next call is a separate concern from which instances exist, so it is a separate bean. The default spreads calls evenly:
+
+[source,java]
+----
+public interface InstanceSelector {
+    @Nullable ServiceInstance select(List<ServiceInstance> instances);
+}
+----
+
+Declaring an `InstanceSelector` bean replaces the default — a sticky, zone-preferring, or weighted strategy applies across every discovery backend without touching discovery itself.
+
+== Framework-agnostic design
+
+The core never depends on a registry product. The generated adapter resolves through a vendor-neutral seam:
+
+[source,java]
+----
+public interface ServiceResolverPort {
+    List<ServiceInstance> instances(String service);
+    ServiceInstance resolve(String service);
+}
+----
+
+`ServiceInstance` is a plain carrier — service, instance id, base URL, and registry metadata — with no Spring Cloud types. An application that declares its own `ServiceResolverPort` bean takes over entirely.
+
+Reactive applications get `ReactiveServiceResolverPort`, whose methods return `java.util.concurrent.Flow.Publisher` so the registry lookup composes inside the reactive chain rather than blocking an event loop. That distinction is real: a registry lookup is a network round trip, and only the static in-memory resolver is safe to adapt from the blocking port.
+
+== Externalized configuration
+
+Application code reads settings through one vendor-neutral port, whatever supplies them:
+
+[source,java]
+----
+public interface ConfigSourcePort {
+    Optional<String> get(String key);
+    default String getOrDefault(String key, String fallback) { ... }
+    default String require(String key) { ... }   // fails naming the key
+}
+----
+
+Lookups return `Optional` because "absent" is an ordinary answer for configuration — most keys are unset most of the time. `require` is for a setting the application genuinely cannot run without: failing at the read with the key named beats a silent default that surfaces as wrong behaviour later.
+
+=== On Spring Boot
+
+The port resolves to the application's own `Environment`, so it sees every source Spring resolved — profiles, environment variables, and anything imported through `spring.config.import` — with Spring's documented precedence intact:
+
+[source,properties]
+----
+# A Config Server
+spring.config.import = optional:configserver:http://config.internal:8888
+
+# Kubernetes ConfigMaps
+spring.config.import = kubernetes:
+----
+
+The framework does not reimplement centralized configuration here, because Spring already resolves it correctly and wrapping that would only add a layer to go wrong. The discovery starter deliberately imports nothing on your behalf: it cannot guess a location, and importing one the application never asked for would either fail startup or silently do nothing.
+
+=== On any other JVM stack
+
+The same contract is answered by sources that depend on nothing but the JDK, so an application on Micronaut, Quarkus, or plain Java reads configuration exactly the same way:
+
+[source,java]
+----
+// Environment wins over the mounted ConfigMap, which wins over packaged defaults
+ConfigSourcePort config = new CompositeConfigSource(List.of(
+    new EnvironmentConfigSource(),
+    PropertiesConfigSource.ofFile(Path.of("/etc/config/application.properties")),
+    PropertiesConfigSource.ofStream(defaults)));
+----
+
+`EnvironmentConfigSource` also matches a dotted key against its shouting-snake-case form (`ultima-nexus.http.timeout` → `ULTIMA_NEXUS_HTTP_TIMEOUT`), because environment variables cannot contain dots — which is how Kubernetes injects ConfigMap and Secret entries. `PropertiesConfigSource` reads a mounted ConfigMap volume, which is simply a properties file on a path. Between them, centralized configuration on Kubernetes needs no framework at all.
+
+`CompositeConfigSource` makes precedence explicit and positional: sources are consulted in order and the first hit wins, because the same source belongs at different precedences in different deployments.
+
+Only which implementation sits behind the port differs between stacks; the reading code does not.
+
+== API gateway (`@GenerateGateway`)
+
+`@GenerateGateway` turns an application into a gateway that forwards to the same logical names:
+
+[source,java]
+----
+@SpringBootApplication
+@GenerateGateway({
+    @Route(path = "/api/invoices/**", service = "billing"),
+    @Route(path = "/api/shipments/**", service = "logistics")
+})
+public class GatewayApplication {}
+----
+
+The processor emits a route locator forwarding each path prefix to `lb://<service>`, so the gateway resolves its targets through the same registry and load-balancer as the rest of the fleet and follows instances as they change.
+
+`stripPrefix` controls how much of the matched path the backend sees, defaulting to `1`. A gateway usually namespaces its backends behind a prefix they know nothing about, so `/api/invoices/42` reaches the billing service as `/invoices/42`.
+
+=== The gateway is reactive
+
+A gateway spends its life waiting on downstream I/O while holding many concurrent connections — what a reactive server does well and a thread-per-request server does expensively. The generated gateway therefore runs on the reactive stack regardless of which stack the routed services use.
+
+Because of that, a gateway application takes no CRUD archetype starter: those carry either a servlet container or a persistence layer, and a servlet container on the classpath makes Spring resolve the application as servlet, silently disabling the reactive gateway runtime. Set `ultimaNexusJvm.archetype=entity-only` and depend on `starter-spring-gateway`.
+
+=== A gateway routes; it does not serve
+
+Combining `@GenerateGateway` with `@GenerateApplication` is rejected at compile time. The two generate incompatible applications — one a reactive proxy, the other a service with its own persistence — and emitting both would produce an application that is half of each.
+
+== Service-registry admin page
+
+When a call to a logical service fails, the first question is whether that service resolves at all. The framework ships a read-only page answering it — which services the application knows about, whether each is reachable, and through which instances — rendered on both frontend backends from one neutral `ServiceRegistryView` snapshot.
+
+It is opt-in, and names its own services:
+
+[source,properties]
+----
+ultima-nexus.frontend.service-registry.services = billing,logistics
+----
+
+Two reasons it is not automatic. The page exposes internal addresses, so it should never appear merely because a frontend and a resolver happen to be present. And a resolver only answers about names it is given — neither static configuration nor a registry offers a reliable "every service this application might call" listing, so the set has to be stated.
+
+The snapshot is taken per request rather than cached: a page whose whole purpose is showing what is reachable *right now* would be actively misleading if it answered from a stale copy.
+
+== Testing
+
+The resolver is an ordinary bean, so a test asserts against the one the application actually wired:
+
+[source,java]
+----
+@SpringBootTest
+class ServiceResolutionFT {
+
+    @Autowired
+    private ServiceResolverPort resolver;
+
+    @Test
+    void shouldSpreadConsecutiveCallsAcrossTheConfiguredInstances() {
+
+        assertThat(resolver.resolve("billing").baseUrl())
+            .isNotEqualTo(resolver.resolve("billing").baseUrl());
+    }
+}
+----
+
+For a gateway, assert the published `RouteLocator` rather than the emitted source: generated code that reads correctly still proves nothing until Spring has accepted it and built the routes.
+
+== See also
+
+* xref:http-client.adoc[Outbound HTTP Client (`@CallHttp`)]
+* xref:resilience.adoc[Inbound Resilience (`@Resilience`)]

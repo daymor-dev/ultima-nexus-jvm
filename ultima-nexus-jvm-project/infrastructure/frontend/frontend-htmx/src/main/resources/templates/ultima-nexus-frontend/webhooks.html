@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::webhookContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Webhooks</h1>
+    <a class="un-button" th:href="@{${basePath}}" th:text="#{ultima-nexus.ui.back}">Back</a>
+</th:block>
+<th:block th:fragment="webhookContent">
+    <table class="un-table" th:fragment="subscriptions">
+        <thead>
+        <tr>
+            <th th:text="#{ultima-nexus.ui.endpoint}">Endpoint</th>
+            <th th:text="#{ultima-nexus.ui.events}">Events</th>
+            <th th:text="#{ultima-nexus.ui.active}">Active</th>
+            <th th:text="#{ultima-nexus.ui.description}">Description</th>
+            <th th:text="#{ultima-nexus.ui.deliveries}">Deliveries</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="subscription : ${subscriptions}">
+            <td th:text="${subscription.endpoint}">https://consumer.example.com/hooks</td>
+            <td th:text="${subscription.eventTypes}">Order.CREATED</td>
+            <td th:text="${subscription.active}">true</td>
+            <td th:text="${subscription.description}">Order feed</td>
+            <td>
+                <a class="un-button"
+                   th:href="@{${basePath} + '/webhooks(subscriptionId=${subscription.id})'}" th:text="#{ultima-nexus.ui.view}">View</a>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+    <table class="un-table" th:fragment="deliveries" th:if="${not #lists.isEmpty(deliveries)}">
+        <thead>
+        <tr>
+            <th th:text="#{ultima-nexus.ui.event}">Event</th>
+            <th th:text="#{ultima-nexus.ui.status}">Status</th>
+            <th th:text="#{ultima-nexus.ui.attempts}">Attempts</th>
+            <th th:text="#{ultima-nexus.ui.detail}">Detail</th>
+            <th th:text="#{ultima-nexus.ui.replay}">Replay</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="delivery : ${deliveries}">
+            <td th:text="${delivery.eventType}">Order.CREATED</td>
+            <td th:text="${delivery.status}">DEAD_LETTERED</td>
+            <td th:text="${delivery.attempts}">6</td>
+            <td th:text="${delivery.detail}">endpoint answered 503</td>
+            <td>
+                <!-- Offered only on an abandoned delivery: the pipeline still retries the others on its own, so
+                     replaying one would duplicate a send that was already going to happen. -->
+                <form th:if="${delivery.replayable}" method="post"
+                      th:action="@{${basePath} + '/webhooks/' + ${delivery.id} + '/replay'}">
+                    <button class="un-button" type="submit" th:text="#{ultima-nexus.ui.replay}">Replay</button>
+                </form>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+</th:block>
+</body>
+</html>

@@ -1,0 +1,133 @@
+= Inbound Resilience (`@Resilience`)
+:description: Bound how many calls a generated capability runs at once, and how long any one of them may take, without touching the use case. One annotation names the policy; configuration decides what the limits currently are.
+:toc:
+:toclevels: 3
+
+An application that accepts every call it is offered fails badly under load: work piles up behind a saturated database, latency climbs for everyone, and the caller that would have been served quickly waits behind a queue it cannot see. `@Resilience` puts a ceiling on that. The capability declares that it is bounded; configuration decides how tightly, and a call that cannot be admitted is refused quickly instead of queued indefinitely.
+
+== Adding it
+
+The bound ships with the base starter, so an application built on an archetype needs nothing added. To wire it explicitly:
+
+[source,kotlin]
+----
+runtimeOnly("dev.daymor.ultimanexus.jvm:configuration-spring-resilience:$version")
+----
+
+Nothing in the application is compiled against the runtime, so a build tool that prunes unused dependencies may offer to remove it. Doing so leaves the guard silently absent and an unbounded capability accepting everything.
+
+== One annotation
+
+`@Resilience` names the policy governing an entity's generated surface:
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+@Resilience(policy = "checkout")
+public record Reservation(@Nullable UUID id, String code, String guest) {}
+----
+
+The annotation never carries the numbers. A developer decides *which* capability is bounded and commits that in source; an operator decides *how tightly* in each environment and changes it without a recompile. Omitting `policy` selects the `default` policy.
+
+== The limits live in configuration
+
+[source,properties]
+----
+ultima-nexus.resilience.enabled = true
+
+# At most two concurrent calls; a third waits 200ms for a slot, then is shed
+ultima-nexus.resilience.policy.checkout.max-concurrent = 2
+ultima-nexus.resilience.policy.checkout.acquire-timeout = 200ms
+
+# No admitted call may run longer than five seconds
+ultima-nexus.resilience.policy.checkout.call-timeout = 5s
+----
+
+The three values answer three separate questions: how many calls may run at once, how long a caller waits for a slot before giving up, and how long an admitted call may run before it is reported as timed out.
+
+Each defaults to *no limit*, so a policy an operator has not configured does not throttle anything. A capability annotated in an environment nobody has tuned behaves exactly as it did before the annotation was added — the opt-in never silently degrades an application.
+
+== The bound sits at the service, not the transport
+
+The guard wraps the generated service, which every input transport funnels through. A REST call, a consumed message, a CLI invocation, and a scheduled job therefore draw on *one shared allowance* rather than each enforcing a private limit of its own.
+
+This is the property that makes the number meaningful. Three transports each bounded at two would admit six concurrent calls to a database sized for two; bounding the service admits two, whichever transports they arrived on.
+
+== A shed call answers 503 with `Retry-After`
+
+When a caller cannot get a slot within the acquire timeout, the request is refused with `503 Service Unavailable` and a `Retry-After` header.
+
+The header is what makes the refusal actionable: a caller told only that the service is unavailable has no basis for choosing when to try again, and a fleet of clients retrying immediately turns a brief saturation into a sustained one. A call that exceeds its `call-timeout` answers `504 Gateway Timeout` instead — a distinct status, because "we never started your work" and "we started it and it ran too long" call for different responses.
+
+Both are reported as RFC 9457 problem details, like every other error the framework returns, and both statuses are identical on the blocking and reactive stacks — a shed call answers `503` with `Retry-After` whether it arrived on Spring MVC or WebFlux.
+
+== Shedding is not failing
+
+A shed call is a deliberate, healthy outcome — the application protecting the calls it *can* serve. Treating it as an error in dashboards makes a working bulkhead look like an outage.
+
+The gate records three separate counters, each tagged with the policy name, so the three outcomes stay distinguishable:
+
+[cols="1,3"]
+|===
+| Metric | Meaning
+
+| `ultimanexus.resilience.admitted`
+| The call got a slot and ran.
+
+| `ultimanexus.resilience.shed`
+| The call could not get a slot within the acquire timeout and was refused.
+
+| `ultimanexus.resilience.timed.out`
+| The call was admitted but exceeded its call budget.
+|===
+
+A rising `shed` count with steady `admitted` means the bound is working and is too tight for current demand. Rising `timed.out` means calls are being admitted into work that is too slow — a different problem, with a different fix.
+
+Metrics require a `MetricsRecorder` on the classpath; without one the gate records nothing and still enforces every limit.
+
+== Reactive applications
+
+The reactive stack is guarded by its own peer rather than the blocking one, so a WebFlux application never blocks an event-loop thread waiting for a permit. Permit acquisition is deferred to a bounded elastic scheduler, and the permit is released when the pipeline completes, errors, *or is cancelled*.
+
+Cancellation is the case that matters: a client that disconnects mid-request cancels the pipeline without completing or failing it, and a guard that released permits only on the first two outcomes would leak one per abandoned request until the bound was permanently exhausted.
+
+The permit is held for the *subscription's* lifetime, not for the method call. A method returning a `Mono` or `Flux` returns as soon as the pipeline is assembled — the work happens when a subscriber arrives — so bounding the call itself would hold a permit around an assembly that does nothing and leave the real work unbounded. Because both paths key their permits on the policy name, a blocking caller and a reactive caller of the same policy draw on one shared allowance rather than two independent ones.
+
+== Calling the gate directly
+
+Hand-written code enforces the same policy through the same neutral port the generated code uses:
+
+[source,java]
+----
+@Service
+@RequiredArgsConstructor
+public class CheckoutService {
+
+    private final ResilienceGate gate;
+    private final ResiliencePolicyResolver policies;
+
+    public Receipt checkout(final Cart cart) {
+
+        return gate.call(policies.resolve("checkout"), () -> settle(cart));
+    }
+}
+----
+
+`ResilienceGate` raises `OperationOverloadedException` when the call is shed — carrying the policy name and the retry hint — and `OperationTimedOutException` when an admitted call exceeds its budget, carrying the budget it exceeded.
+
+== Replacing the bulkhead
+
+The default gate is a fair semaphore from the JDK, chosen because it needs no dependency and imposes no thread pool of its own — the right default under virtual threads, where the classic reason to prefer a pooled bulkhead no longer applies.
+
+An application that needs different behaviour supplies its own `ResilienceGate` bean; the default steps aside automatically, and the registrar, the metrics, and the generated bindings keep working unchanged. The core is plain Java with no vendor dependency, so a non-Spring application can implement the same port.
+
+== Turning it off
+
+Setting `ultima-nexus.resilience.enabled = false` disables the whole runtime: no service is wrapped and no limit is enforced, whatever the annotations say.
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence]
+* xref:feature-flags.adoc[Feature Flags]
+* xref:observability.adoc[Observability]

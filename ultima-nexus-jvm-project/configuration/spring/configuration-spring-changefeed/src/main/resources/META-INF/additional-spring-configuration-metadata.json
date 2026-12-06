@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.changefeed.replay-size",
+      "type": "java.lang.Integer",
+      "description": "How many of the latest committed changes the in-process change feed keeps in memory so a reconnecting stream client can resume from its Last-Event-ID. A client resuming from an older position is told to resynchronise instead. Must be at least 1.",
+      "defaultValue": 1000
+    }
+  ]
+}

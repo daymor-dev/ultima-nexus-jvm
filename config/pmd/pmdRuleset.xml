@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<ruleset name="Ultima Nexus JVM PMD Rules (Project Override)"
+         xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://pmd.sourceforge.net/ruleset/2.0.0 https://pmd.sourceforge.io/ruleset_2_0_0.xsd">
+
+    <description>
+        Project-level PMD ruleset that extends the base ruleset from
+        ultima-nexus-jvm-check and excludes rules that produce false
+        positives in this hexagonal architecture framework.
+    </description>
+
+    <!-- Import the base ruleset from the check JAR (on PMD classpath) -->
+    <rule ref="pmdRuleset.xml">
+        <exclude name="ImplicitFunctionalInterface"/>
+        <exclude name="LawOfDemeter"/>
+    </rule>
+
+</ruleset>

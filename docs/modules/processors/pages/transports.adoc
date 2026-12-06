@@ -1,0 +1,328 @@
+= Transports & Persistence as Peer Adapters
+:description: @GenerateStack generates a transport- and storage-neutral use-case core; REST, messaging, and JPA are peer adapters layered over it. REST and JPA are the defaults applied when no adapter is named, so the conventional stack is unchanged, while a message-driven or database-less composition is equally first-class.
+:toc:
+:toclevels: 3
+
+The framework does not generate "a CRUD REST API." It generates a transport- and storage-neutral **use-case core** — the entity, the service, and the input and output ports the use cases speak through — over which you snap **adapters** like puzzle pieces. A REST controller, a message listener, a JPA repository, and a message producer are all adapters; none is privileged.
+
+This is what makes the same `@GenerateStack` serve a classic REST CRUD service, a fully message-driven application, and any hybrid — each as a direct, first-class composition rather than one being a variant of another.
+
+== The model
+
+[cols="1,2,3",options="header"]
+|===
+| Side | Role | Adapters
+
+| Input (driving)
+| Carries a use case into the core
+| `@ExposeRest` (HTTP controller), `@ExposeMessaging` (broker listener), `@ExposeCli` (command-line command group), `@ExposeGraphQl` (GraphQL resolver), `@ExposeGrpc` (gRPC service)
+
+| Output (driven)
+| Fulfils a port the core depends on
+| `@PersistJpa` (JPA repository), `@PersistJooq` (jOOQ DSL adapter), `@PersistJdbc` (Spring Data JDBC adapter), `@ExposeMessaging` (broker producer), `@CallHttp` (downstream HTTP service)
+|===
+
+The core's service depends on `OutputPortSave` / `OutputPortFindById` / … — abstract ports, never a repository directly — so persistence is just one output adapter among peers. The same ports are fulfilled by a JPA repository, a jOOQ DSL adapter (xref:jooq-persistence.adoc[`@PersistJooq`]), a Spring Data JDBC adapter (xref:jdbc-persistence.adoc[`@PersistJdbc`]), a messaging output adapter, or an HTTP output adapter that forwards each write to a downstream service (xref:http-client.adoc[`@CallHttp`]) — and a non-persistent adapter yields a core with no database at all.
+
+Each adapter also has a non-blocking peer: `@ExposeReactiveRest` (WebFlux controller), `@PersistR2dbc` (R2DBC adapter), `@CallHttpReactive` (reactive `WebClient` output), and `@ExposeReactiveMessaging` (reactive Spring Cloud Stream `Function<Flux<Message>, Mono<Void>>` consumers) fulfil the *reactive* ports, returning a `java.util.concurrent.Flow.Publisher` rather than a value. They compose onto `@GenerateStack` the same way as the blocking adapters — see xref:reactive.adoc[Reactive Stack] for the full WebFlux + R2DBC vertical.
+
+The persistence output adapter can further be *decorated* without touching the core: xref:persistence-policy.adoc[`@PersistencePolicy`] wraps the generated output port with framework-managed retry, read-replica routing, and port-boundary metrics — how persistence behaves, changed independently of which store fulfils the port and which transport drives it.
+
+== Defaults: the conventional stack is unchanged
+
+REST and JPA are the **applied defaults**, used only when no adapter is named:
+
+[source,java]
+----
+// Conventional CRUD — REST over JPA, exactly as before
+@GenerateStack
+public record Company(@Nullable UUID id, String name) {}
+----
+
+A bare `@GenerateStack` generates the full REST-over-JPA stack — entity, repository, output port, service, input adapter, and controller — byte-for-byte as it always has. The resolution rule:
+
+* no input adapter named → REST input is applied;
+* no output adapter named → JPA output is applied;
+* naming one side does **not** suppress the other side's default;
+* naming a non-JPA output adapter replaces the JPA default — this is how you opt out of persistence.
+
+== Naming adapters explicitly
+
+Declare adapters to compose deliberately. The following is identical to the bare default, made explicit:
+
+[source,java]
+----
+@GenerateStack
+@ExposeRest("/companies")
+@PersistJpa
+public record Company(@Nullable UUID id, String name) {}
+----
+
+The composition matrix:
+
+[cols="3,2",options="header"]
+|===
+| Source | Resulting stack
+
+| `@GenerateStack`
+| REST input, service, JPA output (the default)
+
+| `@GenerateStack @ExposeRest @PersistJpa`
+| REST input, service, JPA output (explicit — identical)
+
+| `@GenerateStack @ExposeRest @ExposeMessaging`
+| REST **and** messaging input, JPA output
+
+| `@GenerateStack @ExposeMessaging`
+| Messaging input, service, JPA output (JPA default still applies)
+
+| `@GenerateStack @ExposeMessaging(direction = "OUTBOUND")`
+| REST input (default), service, messaging output — writes are published, not persisted
+
+| `@GenerateStack @ExposeMessaging(direction = "BOTH")`
+| Messaging in → service → messaging out, **no database**
+
+| `@GenerateStack @ExposeCli`
+| Command-line input, service, JPA output — **no REST controller** (naming a transport replaces the REST default)
+
+| `@GenerateStack @StateMachine`
+| Adds the guarded-transition surface — the transition table, `POST /\{id}/\{event}` drive endpoints (`409` on illegal / guard-rejected events), `GET /\{id}/transitions`, and state-conditional HATEOAS links. The guard rides the transport-neutral use case, so it applies over REST and messaging alike. See xref:statemachine.adoc[Lifecycle State Machine].
+|===
+
+`@ExposeMessaging` carries a `direction`: `INBOUND` (the default) drives the use cases from incoming messages while JPA persistence stays the default output; `OUTBOUND` fulfils the output ports by publishing instead of persisting, replacing the JPA default; `BOTH` does both, yielding a database-free processor. Pair `OUTBOUND` (or `BOTH`) with `@PersistJpa` to keep the store *and* publish a domain event on each persisted write — see xref:store-keeping-output.adoc[Store-Keeping Side-Effects].
+
+== Message-driven input
+
+A messaging input adapter is the peer of the REST controller: a broker message drives a write, with no HTTP request. The generator emits a `\{Entity}MessageConsumers` configuration holding one consumer bean per enabled write operation, each rebuilding the model from the inbound message and calling the same use case a controller would. The save / update / delete commands are carried whenever their operation is enabled; a `PATCH_BY_ID` entity with a JPA output also gets a `\{entity}Patch` consumer, a `@Bulk` entity with a JPA output gets the body-driven bulk consumers, and an entity that is `@Persistence(restorable = true)` additionally gets a `\{entity}Restore` consumer — the message-driven peer of `POST /\{id}/restore`. A restore command is fire-and-forget: it carries only the target id and reinstates a soft-deleted row unconditionally (no `If-Match` precondition, which only a request/response transport can evaluate).
+
+The consumers are bound to a broker through https://spring.io/projects/spring-cloud-stream[Spring Cloud Stream]'s functional model, so the broker — Kafka or RabbitMQ — is a runtime *binder* choice rather than anything named in the generated code. One generated shape serves both. Add the opt-in starter for the binder you want and name the bound functions:
+
+[source,kotlin]
+----
+// Kafka binder
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-messaging-kafka:<version>")
+// or the RabbitMQ binder
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-messaging-rabbitmq:<version>")
+----
+
+[source,properties]
+----
+ultima-nexus.messaging.functions=orderSave,orderUpdate,orderDelete
+spring.cloud.stream.bindings.orderSave-in-0.destination=order.save
+----
+
+=== Scoping the messaging surface
+
+By default the messaging input adapter carries every write operation the core enables. Narrow it with `@ExposeMessaging`'s `operations` member to accept only a subset over messaging. Naming `@ExposeRest` alongside keeps the full REST surface while the message surface is scoped down:
+
+[source,java]
+----
+@GenerateStack
+@ExposeRest                                     // full CRUD over REST
+@ExposeMessaging(operations = {"SAVE"})         // but only the save command over messaging
+public record Order(@Nullable UUID id, String sku) {}
+----
+
+The names are `CrudOperation` constants (`SAVE`, `UPDATE_BY_ID`, `DELETE_BY_ID`, …). An empty `operations` (the default) carries all of them. The scope applies only to the messaging adapter — the REST surface and the use-case core are unaffected — so switching a transport never silently changes what the core can do.
+
+=== Patch commands
+
+When an entity enables `PATCH_BY_ID` and keeps the default JPA persistence, the framework generates a `\{entity}Patch` consumer — the message-driven peer of `PATCH /\{id}`. The payload carries the partially-populated model (the same wire shape an update carries), and the consumer wraps it in a merge-DTO patch: the per-entity applier loads the current row, merges the partial under the entity's `MergeNullSemantic` policy, and saves the result, all in one transaction. Like every messaging write it is fire-and-forget — it applies unconditionally, with no `If-Match` precondition (only a request/response transport can evaluate one).
+
+The patch command is generated only when a JPA output is present: a merge-patch must load the entity's current state, which a store-free messaging-output entity cannot provide. An entity that patches over messaging therefore keeps the default persistence and simply omits its REST surface.
+
+=== Bulk commands
+
+A body-driven bulk operation (`@Bulk(operations = { SAVE_ALL, UPDATE_ALL, DELETE_ALL_BY_ID })`) is exposed over messaging too — the peer of `POST /entities/bulk`. For each enabled bulk operation the framework generates a `\{entity}SaveAll` / `\{entity}UpdateAll` / `\{entity}DeleteAll` consumer whose payload is a JSON array (the item models for save/update, the id values for delete). The entity's `BulkLimits` are resolved from the same `@Bulk` configuration the REST controller uses, so one safety cap governs both transports.
+
+A bulk operation returns a per-item result that an HTTP response carries as `207 Multi-Status`; a fire-and-forget message has no response, so the entity declares how a partial failure is handled with `@ExposeMessaging(bulkDelivery = ...)`:
+
+[cols="1,3"]
+|===
+| `ATOMIC` (default) | The batch runs all-or-nothing. Any item failing rolls back the whole batch and the consumer rethrows, so the broker routes the message to its dead-letter queue. A partial commit cannot happen and a failure is never lost.
+| `BEST_EFFORT` | The successful items commit and the failed items are logged at `WARN`; the consumer never rethrows. For idempotent or failure-tolerant pipelines where redelivering the whole batch would duplicate the already-applied items.
+| `NONE` | The bulk variants are withheld over messaging; the per-item commands remain.
+|===
+
+[source,java]
+----
+@GenerateStack
+@Bulk(operations = { SAVE_ALL, DELETE_ALL_BY_ID })
+@ExposeMessaging(destination = "manifest", bulkDelivery = ATOMIC)
+public record Manifest(@Nullable UUID id, String code) {
+}
+// generates manifestSaveAll + manifestDeleteAll consumers; an all-or-nothing batch dead-letters on any failure
+----
+
+A bulk command is generated only when a JPA output is present — a bulk write must persist. Like the per-item commands, a bulk command runs under the tenant its message carries and checks every item's restricted fields before writing; see <<_fields_only_some_roles_may_write>>.
+
+=== Business-action commands
+
+A business action you write on the record — a self-mutation, a void side-effect, or a static factory — is exposed as a messaging command alongside its REST endpoint. For each such action the generator emits a `\{entity}\{Verb}` consumer that deserializes the inbound payload into the action's command record (the same `\{Entity}\{Verb}Command` the controller binds) and drives the same generated use case, with no controller. The action use case is transport-neutral, so it is generated whenever the entity carries any input adapter — a message-driven entity with no REST surface still gets its actions.
+
+[source,java]
+----
+@GenerateStack
+@ExposeMessaging(destination = "shipment")
+public record Shipment(@Nullable UUID id, String tracking) {
+
+    @Action                                   // POST /shipments/{id}/retrack over REST,
+    public Shipment retrack(String newTracking) {  // and a shipmentRetrack command over messaging
+        return new Shipment(id, newTracking);
+    }
+}
+----
+
+Only mutating, fire-and-forget actions are carried: self-mutation, void, and static-factory. A read-only action (one returning a value other than the entity) is a request/response query, not a command, and is not exposed over the command channel.
+
+=== Link / unlink commands
+
+A `@Relationship(type = MANY_TO_MANY, generate = LINK)` association exposes its link and unlink operations over messaging too — the peer of `PUT /\{id}/\{relationship}/\{targetId}` and `DELETE /\{id}/\{relationship}/\{targetId}`. For each link relationship the generator emits a `\{entity}\{Relationship}Link` and a `\{entity}\{Relationship}Unlink` consumer that drive the same idempotent link service the REST endpoints do. The owner id travels in the message id (the routing / ordering key) and the target id in the payload; the consumer materialises both by id and links or unlinks the pair. Both operations are idempotent, so a duplicate link or an absent-link unlink is a no-op — fitting fire-and-forget delivery.
+
+[source,java]
+----
+@GenerateStack
+@ExposeMessaging(destination = "crew")
+public record Crew(
+    @Nullable UUID id, String name,
+    @Relationship(type = MANY_TO_MANY, generate = { LINK }) @Nullable Set<Squad> squads) {
+}
+// generates crewSquadsLink + crewSquadsUnlink consumers: owner id in the message id, target id in the payload
+----
+
+=== The inbound wire shape
+
+Inbound messages carry the same vendor-neutral envelope the event *output* backends emit (entity type, entity id, the serialized payload, an instant, and an optional tenant), so a publisher on one side can feed a consumer on the other directly. The payload is deserialized back into the model through *your application's chosen serializer* — the inverse of the publishing seam — so neither side names the serializer. For a *save* command the entity id is unused (a create has no id yet) and is conventionally empty; *update* and *delete* carry the target id. An update's payload is the full replacement model, exactly as an `Updated` event publishes it, and the envelope's entity id is authoritative — the same rule as a REST `PUT`: a payload with no id replaces the entity the envelope names, and a payload with an id other than the envelope's is refused (`…different ID…`): the binder retries it, then hands it to the application's `errorChannel` and on to the binding's dead-letter destination when one is configured. When the tenancy runtime is active the envelope's tenant field is stamped on publish and re-established on the consumer for the command's duration, so a write driven by a message from another process runs under the tenant that produced it; see xref:multi-tenancy.adoc#_tenant_aware_events[Tenant-aware events].
+
+=== Validation
+
+A save or update message is validated like the REST body it stands for: a create missing a field every new record needs, or a model violating a constraint, fails the message with an `InvalidInputException` naming each field, and nothing is written. The same holds for every item of a bulk message and on the reactive consumers. A patch message, blocking or reactive, is checked for the restricted fields it carries and for nothing else, because a patch names only the fields it changes and the constraints of a whole model would refuse a required field it leaves out. See xref:validation.adoc#command-transports[Messages, command-line commands and GraphQL mutations].
+
+=== Fields only some roles may write
+
+A broker message carries no principal the consumer could trust: a header naming a user is only as honest as whatever put it on the broker, and the framework does not propagate one. The generated consumers therefore write as one service principal the deployment names explicitly:
+
+[source,properties]
+----
+ultima-nexus.messaging.consumer.principal.name = payroll-importer
+ultima-nexus.messaging.consumer.principal.roles = PAYROLL
+----
+
+On an entity with `@Secured(fieldAccess = true)`, a `@RestrictedField` that applies on write is accepted from a save, update or patch message only when this principal holds one of the field's roles; otherwise the command fails with a `RestrictedFieldWriteException` and nothing is written. A save that leaves out a restricted field every new record needs fails with an `InvalidInputException` naming the field. A failed command is handled like any other failure — the binder's retry and dead-letter configuration applies. The same check runs on the reactive consumers, which log the refusal and skip that message.
+
+Unconfigured, the principal holds no role, so a message writes no restricted field until the deployment grants the role. Declare a `MessagingPrincipal` bean instead of the properties to decide it in code.
+
+On an `@OwnedBy` entity the principal is also the subject a message acts for, so a save stamps it as the owner of a row that names none, a row naming another owner is refused, and an update, patch or delete reaches only the rows it owns. The blocking consumers (single, bulk, link and action commands) bind it as the acting principal while the message is handled. Nothing ambient survives Reactor, so the reactive consumers instead resolve the principal into an ownership scope once, when the dispatcher is built, and hand that scope to the scope-taking reactive ports on every write; a reactive service needs no security context to do so. Every reactive consumer - save, update, delete, patch, bulk and action - also carries the principal in the Reactor context of the command's own subscription, so whatever reads the acting user while the command runs sees the principal and never nobody: the `createdBy` and `modifiedBy` audit stamps, the author of each `@History` revision, and an action use case that resolves the scope of the row it loads itself. A message the principal may not write is logged and skipped, and the reactive consumer goes on with the next one. A principal that is unconfigured acts as nobody and reaches only what the ownership policy shares.
+
+The body-driven bulk commands run the same check on every item before anything is written: a `saveAll` item is checked as a create, an `updateAll` item as a replacement. One refused item refuses the whole batch — whatever the `bulkDelivery` semantic, since a refusal is a statement about the message rather than a per-item write failure — so no item of a refused message is stored.
+
+=== What the command channel does not carry
+
+The message-driven input adapter carries *commands* — fire-and-forget writes a caller does not need a reply from. Two REST surfaces are deliberately not exposed over it, because they are request/response shaped by nature:
+
+* **Reads.** `findById`, `findAll`, `count`, `exists`, projections, search — every read returns data to the caller, which a fire-and-forget message cannot deliver, and the framework generates none of them over messaging, with one exception: the lookup by business key, which is a request/reply exchange (see <<_lookup_by_business_key>>). Drive every other read through the REST controller, or query the projected store directly.
+* **Predicate-driven filtered mass-writes.** `PATCH /entities?filter=…` and the filtered delete apply a write to *every row matching a server-evaluated filter* — the affected set is computed from a query, not carried in the request. That is a query-shaped operation whose safety depends on the request-bound `Prefer:` controls (dry-run, affected-row cap, confirm-empty) a fire-and-forget message has no place to carry. Send a *body-driven* bulk command instead (the item or id list travels in the payload — see <<_bulk_commands>>), or run the filtered write through the REST/HTTP-client transport.
+
+== Lookup by business key
+
+An entity that declares `@BusinessKey` and keeps a relational store carries one request/reply read over messaging: a
+function bean `\{entity}FindByBusinessKey` (for example `courierFindByBusinessKey`) that takes a `LookupRequest` on its
+`-in-0` binding and answers a `LookupReply` on its `-out-0` binding. It exists on the blocking and on the reactive
+(`@ExposeReactiveMessaging`) consumers alike, on every binder (Kafka, RabbitMQ), because nothing in it names a broker.
+
+[source,json]
+----
+{"entityType":"CourierEntity","payload":"{\"reference\":\"CR-1\"}","tenant":null}
+----
+
+`payload` is a JSON object naming the key properties in the shape of a save payload (every other property is ignored; a
+compound key names every property); `tenant` is the tenant the read runs under, as on a command. The reply is
+`{"outcome":"FOUND","entityType":"CourierEntity","payload":"{...}"}` carrying the row in the shape a save message accepts,
+or `{"outcome":"NOT_FOUND","entityType":"CourierEntity","payload":""}`. The read goes through the same find-by-business-key
+use case as every other transport, as the configured `MessagingPrincipal` under the request's tenant, so a row of another
+owner, another tenant or a soft-deleted one is `NOT_FOUND` exactly as an absent key is. A request naming no key property is
+refused like any refused command: the binder retries it and dead-letters it (the reactive consumer logs and skips it).
+
+Three decisions keep the read from becoming a hole:
+
+* The *reply destination is the deployment's*: the reply goes to the function's output binding
+  (`spring.cloud.stream.bindings.courierFindByBusinessKey-out-0.destination`). No header of the request chooses where the
+  answer goes, since a message naming its own reply destination could have rows delivered anywhere. Give the reply
+  destination its own access rules, as everyone who can read it reads the rows it carries.
+* The request's `correlationId` header, and only it, is copied onto the reply, so a requester sharing a reply destination
+  can match its answer.
+* The read acts as the one configured principal, not as whoever produced the message: a broker message carries no principal
+  the consumer could trust.
+
+Bind it like any other consumer, `ultima-nexus.messaging.functions=courierSave,courierFindByBusinessKey`. It is carried
+unless `@ExposeMessaging(operations = ...)` narrows the surface to a set that leaves out `FIND_BY_ID`, the read of one row.
+The generated messaging functional test sends a save, asks for the saved key and expects `FOUND` with the row and the
+correlation id, then asks for an absent key and expects `NOT_FOUND` without the key.
+
+== Message-driven output (no database)
+
+A messaging output adapter fulfils the service's write output ports by publishing a domain event instead of persisting, so the core runs with no store. Select it with `@ExposeMessaging(direction = "OUTBOUND")` (publish-only output, REST still drives the input) or `direction = "BOTH"` (a full `messaging-in -> service -> messaging-out` processor).
+
+The generated output port turns each write into an event sent through the configured `EventPublisherPort` — the very same publication seam the xref:events.adoc[event output backends] fulfil — so a database-free entity reuses the in-process, outbox, Kafka, and RabbitMQ delivery paths unchanged. The write surface is restricted to the store-free operations: `save`, `updateById`, and `deleteById`; read operations and `PATCH` (which need a store) are not generated.
+
+=== Identity without a database
+
+Identity is a domain concern, not a persistence concern. On `save`, the output adapter assigns the entity a fresh identifier and returns the id-stamped model — exactly as a repository returns the persisted entity with its generated key. This follows the distributed-systems practice of application-assigned identifiers (a generated `UUID`), so the surface is restricted to UUID-keyed entities; an `existsById` check passes unconditionally because the downstream consumer of the published command is the source of truth.
+
+[source,java]
+----
+// A pure message processor: driven by messages, emitting events, no database
+@GenerateStack
+@ExposeMessaging(direction = "BOTH")
+public record Signal(@Nullable UUID id, String kind) {}
+----
+
+=== Events carry the domain type, in every DTO topology
+
+The output adapter and the per-entity `\{Entity}*Event` records it publishes are expressed in terms of the application *domain* type — the entity itself under `NONE`, the generated `+{Entity}Model+` under `SINGLE` / `SPLIT`. This is the same type the xref:events.adoc[JPA-backed event path] publishes, so the event contract is identical regardless of how the wire DTOs are shaped, and a domain event never leaks a transport `+{Entity}Response+` DTO (domain events are domain facts, not API payloads). All DTO topologies are therefore supported with no extra ceremony: a plain `SPLIT` spec record exposes distinct request / response records on its REST input, and the framework generates the `+{Entity}Model+` domain type (exactly as `SINGLE` mode does) for its messaging output to publish.
+
+[source,java]
+----
+// REST input with split request/response DTOs, messaging output, no database.
+// A plain record — the framework generates BeaconModel (implements Identifiable) as the domain type.
+@GenerateDto(mode = GenerateDtoMode.SPLIT)
+@GenerateStack
+@ExposeMessaging(direction = "OUTBOUND")
+public record Beacon(@Nullable UUID id, @NotBlank String label) {}
+----
+
+=== Combined with `@Events`
+
+The output adapter already publishes a `+{Entity}CreatedEvent+` / `UpdatedEvent` / `DeletedEvent` for every write — publishing is what the write *is*. An entity that also declares `@Events` therefore gets no second publication from its service: each consumer receives every change exactly once. The generated messaging functional test asserts exactly that, for each carried command (see xref:test-generation.adoc#mirroring-contract[Test Generation]).
+
+=== Constraint
+
+A database-free messaging output adapter places one requirement on the entity — an intentional, permanent design boundary, not an incidental gap. Declaring an entity that violates it raises a clear compile error pointing at the entity:
+
+* *The id must be a `UUID`.* With no store there is no sequence or generated key, so the adapter mints identity in the application on `save`. This mirrors the established distributed-systems practice — each service generates its own identifiers with no central coordinator — and a database-generated id such as a `Long` auto-increment has no meaning without the store that would produce it. To use a non-UUID key, add a JPA output adapter so the database generates it.
+
+== Command-line input
+
+A command-line input adapter is the third peer of the REST controller and the message-driven listener: `@ExposeCli` generates a picocli command group whose subcommands drive the same write use cases from arguments passed on the command line, with no HTTP request or running broker. It composes onto `@GenerateStack` the same way — an entity can carry `@ExposeRest`, `@ExposeMessaging`, and `@ExposeCli` together, each reaching the same core through the same write ports. See xref:cli.adoc[Command-Line Input (`@ExposeCli`)] for the generated command surface, operation scoping, and how commands run.
+
+== GraphQL input
+
+A GraphQL surface is the fourth peer: `@ExposeGraphQl` generates a `.graphqls` schema fragment and an annotated resolver whose queries and mutations call the same input ports the REST controller calls. Unlike the others it *replaces* the conventional REST surface rather than adding to it, so an entity carrying only `@ExposeGraphQl` is reachable at `/graphql` alone; list both annotations to serve both. See xref:graphql.adoc[GraphQL Transport (`@ExposeGraphQl`)] for the generated schema, cursor pagination, error classification, subscriptions, and security — the same bearer tokens and `@Secured` role matrix as REST, enforced per query, mutation and subscription.
+
+== gRPC input
+
+A gRPC surface is the fifth peer: `@ExposeGrpc` generates a `.proto` contract and a service implementation whose procedures call the same input ports the REST controller calls. Like GraphQL it *replaces* the conventional REST surface rather than adding to it, so an entity carrying only `@ExposeGrpc` is reachable on the gRPC port alone; list both annotations to serve both. See xref:grpc.adoc[gRPC Transport (`@ExposeGrpc`)] for the generated contract, the two-phase build, server-streaming reads, status-code mapping, and security — the same bearer tokens and `@Secured` role matrix as REST, enforced per procedure.
+
+== The input-adapter result is transport-generic
+
+A generated input adapter is parameterised by its result type (`OUT`): the REST adapter binds `OUT` to `ResponseEntity<?>`, while a messaging adapter binds it to its reply shape (`Void`, an ack, or a reply message). `ResponseEntity` never appears in the service or the application ports — those layers are transport-neutral — so any input adapter can drive the same core.
+
+== See also
+
+* xref:annotations.adoc[Annotations] — the full annotation catalogue.
+* xref:cli.adoc[Command-Line Input (`@ExposeCli`)] — the command-line input adapter, a driving peer of REST and messaging.
+* xref:graphql.adoc[GraphQL Transport (`@ExposeGraphQl`)] — the GraphQL input adapter, with cursor pagination and classified errors.
+* xref:grpc.adoc[gRPC Transport (`@ExposeGrpc`)] — the gRPC input adapter, with a generated `.proto` contract and server-streaming reads.
+* xref:events.adoc[Domain Events (`@Events`)] — event *output* publishing, a driven adapter peer.
+* xref:batch.adoc[Batch Jobs] — background jobs (`@BatchImport` / `@BatchExport` / `@BatchLoad` / `@BatchDrain` / `@BatchJob`) that read from a file, a database, a broker, or a custom reader and save through the same stack.
+* xref:generated-code.adoc[Generated Code] — the files emitted for each adapter.

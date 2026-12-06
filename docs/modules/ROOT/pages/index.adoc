@@ -1,33 +1,85 @@
-= Sakura Boot
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot main page documentation
+= Ultima Nexus JVM
+:description: Architecture governance framework for the JVM — enforce consistent hexagonal patterns through compile-time code generation and convention-based Gradle plugins.
+:keywords: java, spring boot, hexagonal architecture, jvm, graalvm, framework, code generation, annotation processor
 
-[discrete]
-=== Fast, modular, extensible, and simple development
+Ultima Nexus JVM is an architecture governance framework for the JVM ecosystem. It enforces consistent hexagonal architecture patterns through compile-time code generation and convention-based Gradle plugins.
 
-Sakura Boot is an open-source framework. +
-This framework, built on top of Spring Boot, is designed to speed up the development of robust backends. +
-It ensures adherence to best practices while allowing a high degree of customization. +
-The framework is structured using a modular architecture, making it easy to add or remove features based on the project’s specific needs.
+== Why Ultima Nexus?
 
-== Convention over code
+In the AI era, writing code is easy. Maintaining *consistent architecture* across teams, projects, and years is the real challenge.
 
-Spring Boot is known for its https://en.wikipedia.org/wiki/Convention_over_configuration[convention over configuration] principle. +
-While the framework follows the same principle, it extends it with https://en.wikipedia.org/wiki/Convention_over_code[Convention over code] principle. +
-It is possible to create a simple application without writing any methods (except for getters and constructors). +
-Then, gradually add custom logic or modify the default behavior if necessary. +
+**Architecture at compile time** — Define your domain entity with a single annotation, and the framework generates the full hexagonal CRUD stack: entity, repository, output port, service, input adapter, and controller.
+No reflection. No runtime magic. Just clean, inspectable code that follows the same patterns everywhere.
 
-The framework can help developers who’re already familiar with Spring Boot or not to speed up the development for proof-of-concept, prototype, and single or multiple applications while ensuring that the code adheres to best practices.
+[cols="1,3"]
+|===
+| Feature | What it means for you
 
-For more information, see the https://sakura-boot.daymor.dev[Sakura Boot] main page. +
-For more information on Spring Boot, see https://spring.io/projects/spring-boot[window=_blank].
+| **Hexagonal Architecture**
+| Business logic stays independent from frameworks, databases, and HTTP. Your code is testable, maintainable, and future-proof.
 
-== Getting started
+| **Annotation Processors**
+| Compile-time code generation eliminates boilerplate without the performance cost of reflection. What you see in the source is what runs in production.
 
-For new users of the framework the xref:quickstart.adoc[] page will help create a simple application.
+| **JVM Ecosystem**
+| Built on the JVM with a language-agnostic hexagonal core. Currently targeting Java; the architecture is designed for future Kotlin, Scala, and Groovy support.
 
-For more details on the installation instructions, see xref:installation.adoc[].
+| **GraalVM Native**
+| First-class native-image support. Instant startup, minimal memory footprint — ideal for containers, serverless, and edge computing.
 
-The documentation follows the same structure as the framework and is organized using modules, see xref:modules.adoc[].
+| **Zero-Tolerance Quality**
+| Checkstyle, PMD, SpotBugs, and auto-formatting are built into the build pipeline. Every commit meets the same standard.
 
-For example on different use cases, see xref:examples.adoc[].
+| **AI-Era Architecture Governance**
+| AI generates code _through_ the framework, not around it. Processors guarantee correctness that AI alone cannot maintain consistently across an organization.
+|===
+
+== Who Is This For?
+
+Ultima Nexus is designed for **every skill level**:
+
+* **Beginners** — One annotation, working REST API. Learn hexagonal architecture by seeing what the framework generates.
+* **Teams** — Consistent patterns enforced at compile time across all developers. No architecture drift.
+* **Architects** — Define entity annotations, configure generation options, govern patterns across the organization.
+* **AI-assisted developers** — AI generates through the framework. The processors guarantee correctness that AI alone cannot.
+
+== Quick Example
+
+A complete REST API entity in Ultima Nexus:
+
+[source,java]
+----
+@GenerateStack // <1>
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+<1> This single annotation generates 6 classes: `CompanyEntity`, `CompanyRepository`, `CompanyOutputPort`, `CompanyService`, `CompanyInputAdapter`, and `CompanyController` — a full hexagonal CRUD stack at compile time.
+
+That's it. One record, one annotation. The processor generates the complete REST API with save, find, update, patch, and delete endpoints — at compile time, with zero reflection.
+
+== Next Steps
+
+* xref:quickstart.adoc[**Quick Start**] — Build your first REST API in 5 minutes
+* xref:installation.adoc[**Installation**] — Detailed setup for Gradle and Maven
+* xref:architecture.adoc[**Architecture**] — Understand the hexagonal design
+* xref:modules-overview.adoc[**Modules**] — Explore the framework modules
+
+== Ecosystem
+
+Ultima Nexus JVM is part of a three-project ecosystem:
+
+[cols="1,2,1"]
+|===
+| Project | Purpose | Docs
+
+| **Ultima Nexus JVM**
+| Hexagonal framework (this project)
+| You are here
+
+| **xref:ultima-nexus-jvm-gradle-plugins::index.adoc[Gradle Plugins]**
+| Convention plugins for build automation
+| xref:ultima-nexus-jvm-gradle-plugins::index.adoc[View]
+
+| **xref:ultima-nexus-jvm-check::index.adoc[Quality Configuration]**
+| Checkstyle, PMD, SpotBugs, formatter rules
+| xref:ultima-nexus-jvm-check::index.adoc[View]
+|===

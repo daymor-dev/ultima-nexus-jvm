@@ -1,0 +1,334 @@
+[
+    {
+        "jmhVersion" : "1.37",
+        "benchmark" : "dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.BlogPostPT.benchmarkAggregate",
+        "mode" : "thrpt",
+        "threads" : 1,
+        "forks" : 1,
+        "jvm" : "/usr/lib/jvm/graalvm-ce-25/bin/java",
+        "jvmArgs" : [
+            "-XX:ThreadPriorityPolicy=1",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+EnableJVMCIProduct",
+            "-XX:+EnableJVMCI",
+            "-XX:-UnlockExperimentalVMOptions",
+            "-Djmh.ignoreLock=true",
+            "-Dorg.gradle.internal.worker.tmpdir=build/tmp/performanceTest/work",
+            "-Xmx1g",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.country",
+            "-Duser.language=en",
+            "-Duser.variant",
+            "-ea",
+            "-Djmh.shutdownTimeout=5",
+            "-Djmh.shutdownTimeout.step=5"
+        ],
+        "jdkVersion" : "25",
+        "vmName" : "OpenJDK 64-Bit Server VM",
+        "vmVersion" : "25+37-jvmci-b01",
+        "warmupIterations" : 3,
+        "warmupTime" : "2 s",
+        "warmupBatchSize" : 1,
+        "measurementIterations" : 5,
+        "measurementTime" : "2 s",
+        "measurementBatchSize" : 1,
+        "primaryMetric" : {
+            "score" : 3.650973772412341E9,
+            "scoreError" : 5.12486093060356E8,
+            "scoreConfidence" : [
+                3.138487679351985E9,
+                4.1634598654726973E9
+            ],
+            "scorePercentiles" : {
+                "0.0" : 3.496623211915875E9,
+                "50.0" : 3.674517070780024E9,
+                "90.0" : 3.8274800361794224E9,
+                "95.0" : 3.8274800361794224E9,
+                "99.0" : 3.8274800361794224E9,
+                "99.9" : 3.8274800361794224E9,
+                "99.99" : 3.8274800361794224E9,
+                "99.999" : 3.8274800361794224E9,
+                "99.9999" : 3.8274800361794224E9,
+                "100.0" : 3.8274800361794224E9
+            },
+            "scoreUnit" : "ops/s",
+            "rawData" : [
+                [
+                    3.71261044140782E9,
+                    3.496623211915875E9,
+                    3.8274800361794224E9,
+                    3.674517070780024E9,
+                    3.543638101778568E9
+                ]
+            ]
+        },
+        "secondaryMetrics" : {
+        }
+    },
+    {
+        "jmhVersion" : "1.37",
+        "benchmark" : "dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.BlogPostPT.benchmarkExistsById",
+        "mode" : "thrpt",
+        "threads" : 1,
+        "forks" : 1,
+        "jvm" : "/usr/lib/jvm/graalvm-ce-25/bin/java",
+        "jvmArgs" : [
+            "-XX:ThreadPriorityPolicy=1",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+EnableJVMCIProduct",
+            "-XX:+EnableJVMCI",
+            "-XX:-UnlockExperimentalVMOptions",
+            "-Djmh.ignoreLock=true",
+            "-Dorg.gradle.internal.worker.tmpdir=build/tmp/performanceTest/work",
+            "-Xmx1g",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.country",
+            "-Duser.language=en",
+            "-Duser.variant",
+            "-ea",
+            "-Djmh.shutdownTimeout=5",
+            "-Djmh.shutdownTimeout.step=5"
+        ],
+        "jdkVersion" : "25",
+        "vmName" : "OpenJDK 64-Bit Server VM",
+        "vmVersion" : "25+37-jvmci-b01",
+        "warmupIterations" : 3,
+        "warmupTime" : "2 s",
+        "warmupBatchSize" : 1,
+        "measurementIterations" : 5,
+        "measurementTime" : "2 s",
+        "measurementBatchSize" : 1,
+        "primaryMetric" : {
+            "score" : 237.83246824985903,
+            "scoreError" : 60.15648671659951,
+            "scoreConfidence" : [
+                177.67598153325952,
+                297.98895496645855
+            ],
+            "scorePercentiles" : {
+                "0.0" : 214.82884011603426,
+                "50.0" : 242.8010819358095,
+                "90.0" : 251.32382262864687,
+                "95.0" : 251.32382262864687,
+                "99.0" : 251.32382262864687,
+                "99.9" : 251.32382262864687,
+                "99.99" : 251.32382262864687,
+                "99.999" : 251.32382262864687,
+                "99.9999" : 251.32382262864687,
+                "100.0" : 251.32382262864687
+            },
+            "scoreUnit" : "ops/s",
+            "rawData" : [
+                [
+                    214.82884011603426,
+                    229.3793157430908,
+                    251.32382262864687,
+                    250.82928082571368,
+                    242.8010819358095
+                ]
+            ]
+        },
+        "secondaryMetrics" : {
+        }
+    },
+    {
+        "jmhVersion" : "1.37",
+        "benchmark" : "dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.BlogPostPT.benchmarkFilteredCount",
+        "mode" : "thrpt",
+        "threads" : 1,
+        "forks" : 1,
+        "jvm" : "/usr/lib/jvm/graalvm-ce-25/bin/java",
+        "jvmArgs" : [
+            "-XX:ThreadPriorityPolicy=1",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+EnableJVMCIProduct",
+            "-XX:+EnableJVMCI",
+            "-XX:-UnlockExperimentalVMOptions",
+            "-Djmh.ignoreLock=true",
+            "-Dorg.gradle.internal.worker.tmpdir=build/tmp/performanceTest/work",
+            "-Xmx1g",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.country",
+            "-Duser.language=en",
+            "-Duser.variant",
+            "-ea",
+            "-Djmh.shutdownTimeout=5",
+            "-Djmh.shutdownTimeout.step=5"
+        ],
+        "jdkVersion" : "25",
+        "vmName" : "OpenJDK 64-Bit Server VM",
+        "vmVersion" : "25+37-jvmci-b01",
+        "warmupIterations" : 3,
+        "warmupTime" : "2 s",
+        "warmupBatchSize" : 1,
+        "measurementIterations" : 5,
+        "measurementTime" : "2 s",
+        "measurementBatchSize" : 1,
+        "primaryMetric" : {
+            "score" : 4.073247843097192E9,
+            "scoreError" : 5.987911658753475E7,
+            "scoreConfidence" : [
+                4.013368726509657E9,
+                4.1331269596847267E9
+            ],
+            "scorePercentiles" : {
+                "0.0" : 4.0583009106958046E9,
+                "50.0" : 4.069247950040655E9,
+                "90.0" : 4.093335291149767E9,
+                "95.0" : 4.093335291149767E9,
+                "99.0" : 4.093335291149767E9,
+                "99.9" : 4.093335291149767E9,
+                "99.99" : 4.093335291149767E9,
+                "99.999" : 4.093335291149767E9,
+                "99.9999" : 4.093335291149767E9,
+                "100.0" : 4.093335291149767E9
+            },
+            "scoreUnit" : "ops/s",
+            "rawData" : [
+                [
+                    4.069247950040655E9,
+                    4.0583009106958046E9,
+                    4.0853994772463164E9,
+                    4.0599555863534145E9,
+                    4.093335291149767E9
+                ]
+            ]
+        },
+        "secondaryMetrics" : {
+        }
+    },
+    {
+        "jmhVersion" : "1.37",
+        "benchmark" : "dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.BlogPostPT.benchmarkFilteredFindAll",
+        "mode" : "thrpt",
+        "threads" : 1,
+        "forks" : 1,
+        "jvm" : "/usr/lib/jvm/graalvm-ce-25/bin/java",
+        "jvmArgs" : [
+            "-XX:ThreadPriorityPolicy=1",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+EnableJVMCIProduct",
+            "-XX:+EnableJVMCI",
+            "-XX:-UnlockExperimentalVMOptions",
+            "-Djmh.ignoreLock=true",
+            "-Dorg.gradle.internal.worker.tmpdir=build/tmp/performanceTest/work",
+            "-Xmx1g",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.country",
+            "-Duser.language=en",
+            "-Duser.variant",
+            "-ea",
+            "-Djmh.shutdownTimeout=5",
+            "-Djmh.shutdownTimeout.step=5"
+        ],
+        "jdkVersion" : "25",
+        "vmName" : "OpenJDK 64-Bit Server VM",
+        "vmVersion" : "25+37-jvmci-b01",
+        "warmupIterations" : 3,
+        "warmupTime" : "2 s",
+        "warmupBatchSize" : 1,
+        "measurementIterations" : 5,
+        "measurementTime" : "2 s",
+        "measurementBatchSize" : 1,
+        "primaryMetric" : {
+            "score" : 1.7839476372663047E9,
+            "scoreError" : 1.7280184691123352E9,
+            "scoreConfidence" : [
+                5.592916815396953E7,
+                3.51196610637864E9
+            ],
+            "scorePercentiles" : {
+                "0.0" : 1.2468223595975583E9,
+                "50.0" : 1.7390157591064725E9,
+                "90.0" : 2.4236628486313004E9,
+                "95.0" : 2.4236628486313004E9,
+                "99.0" : 2.4236628486313004E9,
+                "99.9" : 2.4236628486313004E9,
+                "99.99" : 2.4236628486313004E9,
+                "99.999" : 2.4236628486313004E9,
+                "99.9999" : 2.4236628486313004E9,
+                "100.0" : 2.4236628486313004E9
+            },
+            "scoreUnit" : "ops/s",
+            "rawData" : [
+                [
+                    2.4236628486313004E9,
+                    1.9832909110599988E9,
+                    1.7390157591064725E9,
+                    1.2468223595975583E9,
+                    1.5269463079361937E9
+                ]
+            ]
+        },
+        "secondaryMetrics" : {
+        }
+    },
+    {
+        "jmhVersion" : "1.37",
+        "benchmark" : "dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.BlogPostPT.benchmarkFindById",
+        "mode" : "thrpt",
+        "threads" : 1,
+        "forks" : 1,
+        "jvm" : "/usr/lib/jvm/graalvm-ce-25/bin/java",
+        "jvmArgs" : [
+            "-XX:ThreadPriorityPolicy=1",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:+EnableJVMCIProduct",
+            "-XX:+EnableJVMCI",
+            "-XX:-UnlockExperimentalVMOptions",
+            "-Djmh.ignoreLock=true",
+            "-Dorg.gradle.internal.worker.tmpdir=build/tmp/performanceTest/work",
+            "-Xmx1g",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.country",
+            "-Duser.language=en",
+            "-Duser.variant",
+            "-ea",
+            "-Djmh.shutdownTimeout=5",
+            "-Djmh.shutdownTimeout.step=5"
+        ],
+        "jdkVersion" : "25",
+        "vmName" : "OpenJDK 64-Bit Server VM",
+        "vmVersion" : "25+37-jvmci-b01",
+        "warmupIterations" : 3,
+        "warmupTime" : "2 s",
+        "warmupBatchSize" : 1,
+        "measurementIterations" : 5,
+        "measurementTime" : "2 s",
+        "measurementBatchSize" : 1,
+        "primaryMetric" : {
+            "score" : 57.86886064366591,
+            "scoreError" : 38.864374219579574,
+            "scoreConfidence" : [
+                19.004486424086338,
+                96.73323486324549
+            ],
+            "scorePercentiles" : {
+                "0.0" : 43.210804735585356,
+                "50.0" : 57.160563511440856,
+                "90.0" : 69.32011585904837,
+                "95.0" : 69.32011585904837,
+                "99.0" : 69.32011585904837,
+                "99.9" : 69.32011585904837,
+                "99.99" : 69.32011585904837,
+                "99.999" : 69.32011585904837,
+                "99.9999" : 69.32011585904837,
+                "100.0" : 69.32011585904837
+            },
+            "scoreUnit" : "ops/s",
+            "rawData" : [
+                [
+                    57.160563511440856,
+                    69.32011585904837,
+                    64.98951899392141,
+                    54.663300118333574,
+                    43.210804735585356
+                ]
+            ]
+        },
+        "secondaryMetrics" : {
+        }
+    }
+]
+
+

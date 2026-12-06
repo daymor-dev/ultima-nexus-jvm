@@ -1,4 +1,291 @@
 = Testing
-:description: Sakura boot testing
+:description: Testing strategies and patterns for Ultima Nexus JVM applications.
 
-The testing documentation will be updated soon.
+Ultima Nexus supports a full test pyramid with dedicated source sets for each level.
+
+== Test Pyramid
+
+[source]
+----
+         ┌──────────┐
+         │    FT    │  Functional Tests (end-to-end, real HTTP)
+        ┌┴──────────┴┐
+        │     IT     │  Integration Tests (Spring context, database)
+       ┌┴────────────┴┐
+       │    Unit      │  Unit Tests (isolated, mocked dependencies)
+       └──────────────┘
+----
+
+== Source Sets
+
+[%autowidth.stretch,cols="1,2,1,1"]
+|===
+| Type | Source Directory | Naming | Requires
+
+| **Unit**
+| `src/test/java`
+| `*Test.java`
+| Nothing
+
+| **Integration**
+| `src/integrationTest/java`
+| `*IT.java`
+| Nothing (H2 in-memory)
+
+| **Functional**
+| `src/functionalTest/java`
+| `*FT.java`
+| Docker (full app)
+
+| **Performance**
+| `src/performanceTest/java`
+| `*PT.java`
+| Docker
+|===
+
+== Running Tests
+
+[source,bash]
+----
+./gradlew test               # Unit tests only
+./gradlew integrationTest    # Integration tests (H2, no Docker needed)
+./gradlew functionalTest     # Functional tests (requires Docker)
+./gradlew performanceTest    # Performance benchmarks
+./gradlew allTest            # All of the above
+----
+
+== Running the Suite at Scale
+
+The functional and performance tiers boot a full application context around a real database container, so
+they are the memory- and time-heavy tiers. Three complementary techniques keep the suite fast and fit it on a
+constrained machine.
+
+=== Scope by change (the inner loop)
+
+Run the cheap tiers constantly and the heavy tiers scoped to what changed; reserve the full `allTest` for a
+boundary (a completed step) or CI, which has more headroom:
+
+[source,bash]
+----
+./gradlew :some-module:test                              # one module's unit tests
+./gradlew :some-module:build :consumer:test              # a module plus its direct consumer
+./gradlew :example-spring-customized:functionalTest --tests "*.CompanyFT"   # one functional class
+----
+
+The build cache (enabled by default) then serves any unchanged module's tests from cache instead of re-running
+them.
+
+To find what a change touches and run just that, failing fast:
+
+[source,bash]
+----
+python3 scripts/affected.py --task test --direct   # the projects the uncommitted/unverified change touched
+scripts/gradle-run.sh :some-module:test             # stops at the first failing test, prints only what matters
+scripts/gradle-run.sh --keep-going :a:test :b:test  # the complete failure list instead
+python3 scripts/test-report.py some-module          # failures grouped by root cause
+----
+
+`gradle-run.sh` refuses to start while another build runs (two builds on a memory-bounded machine starve each
+other; inside the build queue, which already decides what may run together, the check is skipped), adds
+`--fail-fast` to every test task, and prints failed tests, failed tasks, compile and lint errors the moment they
+happen, followed by grouped test and PMD/SpotBugs summaries when the build fails.
+
+=== One JVM per functional suite, a bounded context cache
+
+The functional-test support caps Spring's context cache at four contexts (`spring.properties` in
+`spring-functional-test`), so a test JVM can run a whole suite without its memory growing: the least recently
+used context is closed instead of kept. A JVM is recycled only every 64 classes, which keeps the warm contexts
+and the shared container for the rest.
+
+The generated-tests bundle also orders the classes of the integration and functional tiers by their Spring
+context configuration (`ContextConfigurationClassOrderer`, selected through
+`junit.jupiter.testclass.order.default`). Classes that share a configuration run back to back, so each context
+is built once rather than again after every eviction. Classes that boot no context run together, as one more
+group. To choose another order, set that system property on the test task after applying the bundle.
+
+=== Reuse the database container (local only)
+
+By default each functional run starts a fresh database container and stops it at the end. When iterating locally
+you can keep one container alive across runs — the next run binds to it instead of booting a new one, cutting
+both startup time and peak memory:
+
+[source,bash]
+----
+# once, per machine
+echo "testcontainers.reuse.enable=true" >> ~/.testcontainers.properties
+
+# per run
+./gradlew functionalTest -Ptest.containerReuse=true
+----
+
+`-Ptest.containerReuse=true` passes a neutral flag to the context-booting suites so the shared container is
+marked reusable and survives the JVM. Reuse is **off by default and intended for local iteration** — CI always
+wants a fresh container, and never passes the flag, so nothing leaks into it.
+
+A reused container is shared, so the test support isolates each suite inside it rather than letting them collide.
+Every application gets its own database, named after `spring.application.name`, and each parallel test worker gets
+its own database within that, so neither two applications nor two workers ever share a schema. Each database is
+recreated empty the first time a test JVM reaches it, so every run builds its schema exactly as a fresh container
+would — through the application's generated migrations, or its own `ultima-nexus.persistence.schema-mode` setting, which
+the test support never overrides. A schema left by an earlier run therefore never masks a migration that no longer
+matches the entities. The set of databases stays as small as the machine's parallelism and is reused from run to
+run. Migration tests, which need a pristine empty schema, always use their own isolated
+container regardless of the flag.
+
+=== The backend / transport matrix
+
+The framework is backend- and transport-neutral, so a capability proven on one configuration is not proven on the
+others. The matrix tasks run the functional suites once per configuration leg, so an accidental one-backend
+assumption fails on the leg that does not match instead of hiding. Each leg resolves the examples that exercise
+it from their declared feature coverage, so the tasks track the example set automatically:
+
+[source,bash]
+----
+./gradlew matrixTest                    # every leg of every axis
+./gradlew matrixTestPersistence         # jpa, jooq and r2dbc legs
+./gradlew matrixTestPersistenceJooq     # just the jOOQ leg
+./gradlew matrixTestTransport           # rest, messaging, reactive and cli legs
+./gradlew matrixTestFrontend            # service- and client-bound frontend legs
+----
+
+A leg with no example yet reports the gap rather than passing silently, so a newly added backend surfaces as an
+empty leg to fill.
+
+== Unit Tests
+
+Unit tests are fast, isolated, and use BDDMockito.
+
+[source,java]
+----
+@ExtendWith(MockitoExtension.class)
+class CompanyServiceTest {
+
+    @Mock
+    private CompanyRepository repository;
+
+    @InjectMocks
+    private CompanyService service;
+
+    @Test
+    void shouldSaveCompanyWhenValidInput() {
+        // Arrange
+        Company company = Company.builder().name("Acme").build();
+        given(repository.save(company)).willReturn(company);
+
+        // Act
+        Company saved = service.save(company);
+
+        // Assert
+        then(repository).should().save(company);
+        assertThat(saved).isEqualTo(company);
+    }
+}
+----
+
+IMPORTANT: Always use `BDDMockito` (`given`/`willReturn`/`then`) — not plain Mockito (`when`/`thenReturn`/`verify`). Never use `lenient()`.
+
+== Integration Tests
+
+Integration tests use a Spring context slice with an H2 in-memory database. No Docker is required.
+
+[source,java]
+----
+@DataJpaTest
+@Transactional
+class CompanyRepositoryIT {
+
+    @Autowired
+    private CompanyRepository repository;
+
+    @Autowired
+    private TestEntityManager entityManager;
+
+    @Test
+    void shouldPersistCompanyWhenSaving() {
+        Company company = Company.builder().name("Test Corp").build();
+        Company saved = repository.save(company);
+        assertThat(saved.getId()).isNotNull();
+    }
+
+    @Test
+    void shouldReturnEntityWhenIdExists() {
+        Company persisted = entityManager.persistFlushFind(
+            Company.builder().name("Acme").build());
+
+        Optional<Company> found = repository.findById(persisted.getId());
+        assertThat(found).isPresent();
+    }
+}
+----
+
+NOTE: `@Transactional` must be on the test class explicitly -- `@DataJpaTest` in Spring Boot 4.0 does not propagate its `@Transactional` meta-annotation to test methods.
+
+== Functional Tests
+
+Functional tests start the full application and make real HTTP requests.
+
+[source,java]
+----
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class CompanyFT {
+
+    @Autowired
+    private RestTestClient restClient;
+
+    @Test
+    void shouldCreateAndRetrieveCompany() {
+        // Create
+        restClient.post()
+            .uri("/companies")
+            .bodyValue(Map.of("name", "Acme Corp"))
+            .exchange()
+            .expectStatus().isCreated();
+
+        // Retrieve
+        restClient.get()
+            .uri("/companies")
+            .exchange()
+            .expectStatus().isOk()
+            .expectBody()
+            .jsonPath("$.length()").isEqualTo(1);
+    }
+}
+----
+
+== Test Naming Convention
+
+Follow the pattern: `shouldExpectedBehaviorWhenStateUnderTest()`
+
+[source,java]
+----
+// Good
+void shouldReturnCompanyWhenIdExists()
+void shouldThrowExceptionWhenIdDoesNotExist()
+void shouldUpdateCompanyWhenValidDataProvided()
+
+// Bad
+void testGetCompany()
+void test1()
+----
+
+== Test Fixtures
+
+Ultima Nexus provides test fixture interfaces for common patterns:
+
+* **IT Fixtures** (by layer):
+** Repository: `RepositoryFindByIdTest`, `RepositorySaveTest`, `RepositoryDeleteByIdTest`
+** Service: `ServiceFindByIdTest`, `ServiceSaveTest`, `ServiceDeleteByIdTest`
+** Controller: `MvcControllerFindByIdTest`, `MvcControllerSaveTest`, `MvcControllerDeleteByIdTest`
+* **FT Fixtures**: `FTFindByIdTest`, `FTSaveTest`, `FTUpdateByIdTest`, `FTPatchByIdTest`, `FTDeleteByIdTest`, `FTExceptionHandlerTest`
+
+Implement these interfaces to get standardized test coverage with minimal code. See xref:test:index.adoc[Test Module Documentation] for full details.
+
+== Coverage
+
+Target **80%+ line coverage** for business logic. Run coverage reports:
+
+[source,bash]
+----
+./gradlew test jacocoTestReport
+# Report: build/reports/jacoco/test/html/index.html
+----

@@ -1,0 +1,268 @@
+= Tabular Export (`ExportPort`)
+:description: A format-neutral contract for streaming a query's rows as a downloadable document. One port carries CSV, spreadsheet, and print formats; each format is a pluggable renderer, and field-level read restrictions are resolved once so a masked column can never leak into a file.
+:toc:
+:toclevels: 3
+
+An export turns the rows a query already returns into a downloadable document — a spreadsheet a finance team opens, a CSV another system ingests. It runs over a *format-neutral* contract: one port describes what to write, and each concrete document format is a pluggable renderer.
+
+== The neutral contract
+
+Rendering goes through `ExportPort`. An implementation renders exactly one format and writes it straight to a stream the caller owns:
+
+[source,java]
+----
+public interface ExportPort {
+
+    ExportFormat format();
+
+    String contentType();
+
+    String fileExtension();
+
+    void write(List<ExportColumn> columns, Iterator<ExportRow> rows, OutputStream output) throws IOException;
+}
+----
+
+No CSV, spreadsheet, or PDF library type appears anywhere in the contract. Every document library lives only in the infrastructure module that implements its renderer, so swapping or adding a format never changes calling code.
+
+Two details of that signature carry the design:
+
+* Rows arrive as an `Iterator`, never a materialised collection. A renderer writes each row as it is pulled, so memory stays bounded by a single row no matter how many rows the export covers.
+* The stream is written but *never closed*. Ownership stays with the caller, which usually needs to keep writing to the same HTTP response.
+
+== Rows are read one property at a time
+
+`ExportRow` is a functional interface that answers a single property:
+
+[source,java]
+----
+ExportRow row = property -> switch (property) {
+    case "name" -> company.getName();
+    case "email" -> company.getEmail();
+    default -> null;
+};
+----
+
+This is what lets the same renderer write a DTO, a map, or a projection without knowing which. Returning `null` yields an empty cell rather than the literal text `null`.
+
+== Field restrictions are resolved once, before the header
+
+This is the part of export that differs most from a JSON response, and it is a security property rather than a convenience.
+
+When a response is serialized to JSON, omitting one restricted property from an object costs nothing — the remaining properties are still named. *A tabular document cannot work that way.* Every row lines up positionally against a single header, so if a column were dropped for some rows and not others, every later value in those rows would land under the wrong header.
+
+`ExportColumns` therefore resolves the column list *once, before the header row is written*, against the current caller's field-level read permissions:
+
+[source,java]
+----
+List<ExportColumn> columns = exportColumns.resolve(
+    CompanyDto.class, List.of("name", "email", "taxId"));
+----
+
+Each candidate property resolves to exactly one of three outcomes:
+
+* *Disclosed* — the raw value is written unchanged.
+* *Masked* — the column is present, and every value in it is redacted with the field's masking strategy.
+* *Excluded* — the column is absent from the header and from every row, for the whole document.
+
+Renderers write the resulting list verbatim, in order, and never repeat the decision. A renderer that re-derived the column set per row, or that read a property absent from the list, would defeat this.
+
+[IMPORTANT]
+====
+Field-level read restrictions are normally enforced in the JSON serializer. A document renderer does not go through that path, so a renderer that reads entity properties directly instead of writing the resolved `ExportColumn` list would write restricted values into the exported file. Always resolve columns through `ExportColumns` and render cells through `ExportValues`.
+====
+
+`ExportValues.render` is the single place a cell value becomes text, so a masked column is redacted identically in every format:
+
+[source,java]
+----
+String cell = ExportValues.render(column, row.value(column.property()));
+----
+
+Because masking is defined over text, the value is rendered to its string form *before* the mask is applied. A renderer must never write a raw value and mask it afterwards.
+
+== Column order is deterministic
+
+`resolve` preserves the order of the properties it is given, and returns an immutable list. The header row and every data row are therefore stable across runs and across processes — which matters when an exported file is diffed, checksummed, or ingested by a downstream system expecting a fixed column layout.
+
+== Streaming a whole result set
+
+`PagedExportRows` walks a query's pages so a document can cover an entire result set without loading it first:
+
+[source,java]
+----
+PagedExportRows<UUID, Company> rows = new PagedExportRows<>(
+    companyRepository, query, company -> property -> switch (property) {
+        case "name" -> company.getName();
+        default -> null;
+    });
+
+exportPort.write(columns, rows.iterator(), outputStream);
+----
+
+It fetches the first page, hands out its rows, then fetches the next, and stops when the source reports no further page. Pages are fetched lazily — constructing the iterator issues no query at all.
+
+*Memory is bounded by one page, not by the size of the result set.* The trade-off is explicit and worth understanding before choosing a query:
+
+* The export issues *one query per page* rather than one query overall.
+* When the query pages by *offset*, rows inserted or deleted between two page fetches shift the offsets underneath the walk, so a row may be repeated or skipped. A *keyset*-paged query anchors each page to the previous page's last row and does not drift that way.
+
+Prefer a keyset-paged query for an export that must be internally consistent.
+
+== Formats
+
+`ExportFormat` names the document format; each value is fulfilled by its own renderer module, so an application ships only the libraries for the formats it actually offers.
+
+=== CSV
+
+The CSV renderer is the always-on default and carries *no third-party dependency* — it writes RFC 4180 text directly to the stream:
+
+[source,java]
+----
+ExportPort port = new CsvExportPort();
+
+try (OutputStream out = response.getOutputStream()) {
+    port.write(columns, rows.iterator(), out);
+}
+----
+
+It follows RFC 4180 exactly: fields are quoted only when they contain the delimiter, a quote, a carriage return, or a line feed; an embedded quote is doubled; and records are separated by CRLF.
+
+Two options are configurable:
+
+[source,java]
+----
+ExportPort semicolonSeparated = new CsvExportPort(';', true);
+----
+
+* The *field delimiter*, for locales where a semicolon is conventional.
+* A leading *byte-order mark*, written by default. Spreadsheet applications otherwise misread UTF-8 accented text as the platform's legacy encoding — leaving it on is almost always what you want when a human opens the file.
+
+=== Excel
+
+The Excel renderer writes an Office Open XML workbook (`.xlsx`). It streams through a windowed writer: only a bounded number of rows is held in memory and everything above the window is flushed to a temporary file, so a large export stays within a fixed memory budget and the temporary files are cleaned up before the write returns.
+
+[source,java]
+----
+ExportPort port = new ExcelExportPort();       // portrait, 100-row window
+ExportPort wider = new ExcelExportPort(500);   // larger window trades memory for fewer flushes
+----
+
+A value is written as a *typed cell* — a number as a number, a boolean as a boolean, a date as a date-formatted cell — so the spreadsheet sorts and aggregates it correctly rather than treating everything as text. A masked column is the deliberate exception: masking is defined over text, so a masked value is rendered through `ExportValues` and written as a string. Writing it as a typed cell would leak the value the mask exists to hide.
+
+=== PDF
+
+The PDF renderer writes a paginated table. The header row repeats at the top of every page, so a printed export stays readable past the first page.
+
+[source,java]
+----
+ExportPort port = new PdfExportPort();       // portrait A4
+ExportPort wide = new PdfExportPort(true);   // landscape fits more columns per page
+----
+
+Unlike the delimited and spreadsheet renderers, the PDF renderer is *not* incremental: laying out a table across page breaks requires the row set to be measurable, so the table is assembled before the document is written and memory grows with the row count. It suits a report a person reads; for an export of unbounded size prefer a streaming format. A PDF is a presentation format with no cell types, so every value — masked or not — reaches the page as the string a reader sees, always through `ExportValues`.
+
+== Generating the download endpoints
+
+`@Export` on a `@GenerateStack` entity generates the download endpoints, so an export is a declaration rather than hand-written plumbing:
+
+[source,java]
+----
+@GenerateStack
+@Export(formats = {ExportFormat.CSV, ExportFormat.EXCEL}, fields = {"name", "email"})
+public record Company(UUID id, String name, String email, String taxId) {}
+----
+
+The generated controller gains one `GET /export.<format>` mapping per declared format — `/export.csv`, `/export.xlsx`, `/export.pdf` — each binding the same query the list endpoint binds, so a download reproduces exactly the filter, sort, and paging the caller is looking at.
+
+Naming no `fields` exports every field the caller may read; naming them narrows and orders the document. Either way the column list is resolved once, before a byte is written, against the caller's field-level read permissions.
+
+Under the hood the controller implements `MvcControllerExport` and streams through a `StreamingResponseBody`, so the response never materialises whole in memory. The response carries the format's content type and an `attachment` disposition so a browser offers a download.
+
+=== Registering the renderers
+
+The controller injects every `ExportPort` bean and selects one by its `format()`, so it never needs to know which formats an application offers. Each renderer registers itself when its module is on the classpath:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:export-csv")
+implementation("dev.daymor.ultimanexus.jvm:export-excel")
+----
+
+Adding a module adds its format; omitting one means requesting that format returns an error rather than an empty file. Declaring your own renderer bean of a given type replaces that default without disabling the others — a semicolon-delimited CSV, a landscape PDF.
+
+=== Implementing the seam by hand
+
+The seam is also usable directly when an entity is not annotation-driven:
+
+[source,java]
+----
+@RestController
+@RequestMapping("/api/invoices")
+public class InvoiceExportController implements MvcControllerExport<UUID, Invoice> {
+
+    @GetMapping("/export.csv")
+    public ResponseEntity<StreamingResponseBody> exportCsv(FindAllQuery<Invoice> query) {
+
+        return export(ExportFormat.CSV, query);
+    }
+}
+----
+
+== Bounding a download
+
+`maxRows` caps a single download.
+The generated endpoint stops the page walk once it has written that many rows, leaving the remaining pages unfetched — so the ceiling bounds the work the export asks of the database, not merely the size of the file:
+
+[source,java]
+----
+@Export(formats = ExportFormat.CSV, maxRows = 10_000)
+----
+
+Leave it unset for an export that runs to the end of the result set.
+
+== One declaration, every surface
+
+`@Export` is not only an HTTP endpoint. The same declaration reaches every surface the entity already has:
+
+* *REST* — `GET /orders/export.csv`, streaming through the generated controller.
+* *Frontend* — a download control per format on the generated list view, on both Vaadin and htmx. It resolves through the neutral `UiActionKind.EXPORT` dispatch, so a download looks and behaves like every other action in the generated UI. The control links to the export endpoint under the API prefix (`ultima-nexus.web.api-prefix`, `/api` by default), where the endpoint is mounted.
+* *Typed client* — one method per format, such as `exportCsv()`, returning the neutral `ClientFile` the store-file download already returns. A method per format rather than one taking a format argument means a caller cannot ask for a format the entity does not serve — the compiler enforces the set.
+
+[source,java]
+----
+@Export(formats = ExportFormat.CSV)
+@GenerateClient(service = "order")
+@GenerateFrontend(dataAccess = FrontendDataAccess.CLIENT, backends = "vaadin")
+public record Order(@Nullable UUID id, String reference) { }
+----
+
+That declaration emits the endpoint, the list-view download control, and `OrderClient.exportCsv()` together.
+
+== Streaming reactively
+
+`ReactiveExportPort` is the reactive peer of `ExportPort`. Where the blocking port writes into a caller-supplied `OutputStream` and returns when the document is complete, the reactive port returns immediately with a `Flow.Publisher<byte[]>` of the document's bytes:
+
+[source,java]
+----
+Flow.Publisher<byte[]> document = reactiveExportPort.write(columns, rows);
+----
+
+Rows arrive as a publisher too, so a slow consumer applies backpressure all the way back to the read side and neither the result set nor the rendered document is ever held whole. `ReactiveCsvExportPort` shares its line renderer with the blocking `CsvExportPort`, so both produce byte-identical output for identical rows.
+
+The port speaks only `java.util.concurrent.Flow`, so a reactive backend chooses its own library without that choice reaching the application.
+
+All three formats have a reactive renderer, reached two different ways:
+
+* *CSV emits chunks natively.* `ReactiveCsvExportPort` renders the header, concatenates it ahead of the rows, and maps each row to one chunk. It needs no extra thread.
+* *Excel and PDF are streamed through a pipe.* Both libraries write into an `OutputStream` and cannot emit chunks themselves, so `BlockingReactiveExportPort` runs the blocking renderer on a virtual thread and drains the pipe into the publisher. The document streams while it is still being produced and is never held whole; when the consumer is slower than the renderer, the pipe fills and the render thread parks, which costs almost nothing on a virtual thread.
+
+`BlockingReactiveExportPort` is not export-specific in spirit — it is the general adaptation of "a library that writes into a stream" to "a publisher of chunks", so a format added later gets a reactive peer for free:
+
+[source,java]
+----
+ReactiveExportPort reactive
+    = new BlockingReactiveExportPort(excelExportPort, Executors.newVirtualThreadPerTaskExecutor());
+----
+
+NOTE: The header is *concatenated* ahead of the rows rather than folded into the first row's chunk. Emitting it as part of the first element would change that element's contents to work around a demand problem that concatenation already solves; a subscriber requesting one element receives exactly the header.

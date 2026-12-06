@@ -1,143 +1,435 @@
 [versions]
-# GRADLE PLUGIN VERSION
-antora = "1.0.0"
-classpath-collision-detector = "1.0.0"
-cyclonedx-gradle-plugin = "1.8.2"
-dependency-analysis-gradle-plugin = "1.32.0"
-jvm-dependency-conflict-resolution = "2.1.1"
-node = "7.1.0"
-spotless-plugin-gradle = "6.25.0"
-
 # DEPENDENCY VERSION
-assertj-core = "3.26.3"
-byte-buddy-agent = "1.14.18"
+archunit = "1.5.1"
+assertj-core = "3.27.7"
+awaitility = "4.3.0"
+aws-sdk = "2.55.11"
+bouncycastle = "1.85.2"
+bucket4j = "8.21.0"
+byte-buddy-agent = "1.18.14"
+caffeine = "3.3.0"
+dsl-json = "2.0.2"
 evo-inflector = "1.3"
+greenmail = "2.1.14"
+hibernate = "7.4.12.Final"
+hypersistence-utils = "3.15.3"
+jackson = "2.22.3"
+kotlin = "2.4.20"
+ksp = "2.3.12"
+kotlin-compile-testing = "0.14.0"
+ktor = "3.6.0"
+kotlinx-io = "0.9.1"
+kotlinx-serialization = "1.11.0"
+kotlinx-coroutines = "1.11.0"
+compose-multiplatform = "1.13.0-rc01"
+compose-material3 = "1.13.0-rc01"
+sqldelight = "2.4.0"
+android-gradle-plugin = "9.3.2"
+javax-activation-api = "1.2.0"
+androidx-navigation-compose = "2.10.0"
+androidx-activity-compose = "1.13.0"
+androidx-biometric = "1.1.0"
+androidx-fragment = "1.9.0"
+androidx-lifecycle-runtime = "2.11.0"
+androidx-browser = "1.9.0"
+okio = "3.18.2"
+crayfish = "0.1.1"
+jackson3-datatype-hibernate = "3.2.3"
+javapoet = "1.13.0"
+jakarta-validation-api = "3.1.1"
+jmh = "1.37"
+graphql-java-extended-scalars = "24.0"
+htmx-spring-boot = "5.2.0"
+jooq = "3.21.9"
+jsoup = "1.23.2"
+jspecify = "1.0.1"
+junit-jupiter = "6.1.3"
 jsr305 = "3.0.2"
+lombok = "1.18.48"
 mapstruct = "1.6.3"
-spring-boot = "3.3.1"
-springdoc-openapi-starter = "2.6.0"
-swagger = "2.2.22"
+mockito = "5.24.0"
+openfeature = "1.23.0"
+openpdf = "3.0.5"
+picocli = "4.7.7"
+poi = "5.5.1"
+shedlock = "7.10.1"
+slf4j = "2.0.20"
+spotbugs-annotations = "4.10.4"
+spring-ai = "2.0.1"
+spring-cloud = "2025.1.3"
+springdoc-openapi-starter = "3.1.1"
+swagger = "2.2.55"
+swagger-parser = "2.1.48"
+testcontainers = "2.0.5"
+vaadin = "25.3.1"
 
 [libraries]
-# GRADLE PLUGIN
-antora = { module = "org.antora:gradle-antora-plugin", version.ref = "antora" }
-classpath-collision-detector = { module = "io.fuchs.gradle.classpath-collision-detector:classpath-collision-detector", version.ref = "classpath-collision-detector" }
-cyclonedx-gradle-plugin = { module = "org.cyclonedx:cyclonedx-gradle-plugin", version.ref = "cyclonedx-gradle-plugin" }
-dependency-analysis-gradle-plugin = { module = "com.autonomousapps:dependency-analysis-gradle-plugin", version.ref = "dependency-analysis-gradle-plugin" }
-jvm-dependency-conflict-resolution = { module = "org.gradlex:jvm-dependency-conflict-resolution", version.ref = "jvm-dependency-conflict-resolution" }
-node = { module = "com.github.node-gradle:gradle-node-plugin", version.ref = "node" }
-spotless-plugin-gradle = { module = "com.diffplug.spotless:spotless-plugin-gradle", version.ref = "spotless-plugin-gradle" }
-spring-boot-gradle-plugin = { module = "org.springframework.boot:spring-boot-gradle-plugin", version.ref = "spring-boot" }
-
 # DEPENDENCY
+archunit = { module = "com.tngtech.archunit:archunit", version.ref = "archunit" }
 aspectjweaver = { module = "org.aspectj:aspectjweaver" }
 assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj-core" }
+aws-sdk-bom = { module = "software.amazon.awssdk:bom", version.ref = "aws-sdk" }
+aws-sdk-s3 = { module = "software.amazon.awssdk:s3" }
+aws-sdk-core = { module = "software.amazon.awssdk:sdk-core" }
+aws-sdk-aws-core = { module = "software.amazon.awssdk:aws-core" }
+aws-sdk-auth = { module = "software.amazon.awssdk:auth" }
+aws-sdk-regions = { module = "software.amazon.awssdk:regions" }
+aws-sdk-apache-client = { module = "software.amazon.awssdk:apache-client" }
+aws-sdk-netty-nio-client = { module = "software.amazon.awssdk:netty-nio-client" }
+bouncycastle-bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
+bucket4j-caffeine = { module = "com.bucket4j:bucket4j_jdk17-caffeine", version.ref = "bucket4j" }
+bucket4j-core = { module = "com.bucket4j:bucket4j_jdk17-core", version.ref = "bucket4j" }
+bucket4j-lettuce = { module = "com.bucket4j:bucket4j_jdk17-lettuce", version.ref = "bucket4j" }
+bucket4j-redis-common = { module = "com.bucket4j:bucket4j_jdk17-redis-common", version.ref = "bucket4j" }
+byte-buddy = { module = "net.bytebuddy:byte-buddy", version.ref = "byte-buddy-agent" }
 byte-buddy-agent = { module = "net.bytebuddy:byte-buddy-agent", version.ref = "byte-buddy-agent" }
 cache-api = { module = "javax.cache:cache-api" }
+caffeine = { module = "com.github.ben-manes.caffeine:caffeine", version.ref = "caffeine" }
+caffeine-jcache = { module = "com.github.ben-manes.caffeine:jcache", version.ref = "caffeine" }
 commons-lang3 = { module = "org.apache.commons:commons-lang3" }
+commons-logging = { module = "commons-logging:commons-logging" }
+dsl-json = { module = "com.dslplatform:dsl-json", version.ref = "dsl-json" }
 ehcache = { module = "org.ehcache:ehcache" }
 evo-inflector = { module = "org.atteo:evo-inflector", version.ref = "evo-inflector" }
+greenmail = { module = "com.icegreen:greenmail", version.ref = "greenmail" }
+greenmail-junit5 = { module = "com.icegreen:greenmail-junit5", version.ref = "greenmail" }
+flyway-core = { module = "org.flywaydb:flyway-core" }
+flyway-database-postgresql = { module = "org.flywaydb:flyway-database-postgresql" }
 hamcrest = { module = "org.hamcrest:hamcrest" }
-hibernate-core = { module = "org.hibernate.orm:hibernate-core" }
-hibernate-jcache = { module = "org.hibernate.orm:hibernate-jcache" }
-hibernate-jpamodelgen = { module = "org.hibernate.orm:hibernate-jpamodelgen" }
+hibernate-core = { module = "org.hibernate.orm:hibernate-core", version.ref = "hibernate" }
+hibernate-jcache = { module = "org.hibernate.orm:hibernate-jcache", version.ref = "hibernate" }
+hibernate-jpamodelgen = { module = "org.hibernate.orm:hibernate-jpamodelgen", version.ref = "hibernate" }
 hibernate-validator = { module = "org.hibernate.validator:hibernate-validator" }
+hypersistence-utils = { module = "io.hypersistence:hypersistence-utils-hibernate-70", version.ref = "hypersistence-utils" }
 h2 = { module = "com.h2database:h2" }
-jackson-annotations = { module = "com.fasterxml.jackson.core:jackson-annotations" }
-jackson-core = { module = "com.fasterxml.jackson.core:jackson-core" }
-jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind" }
-jackson-datatype-hibernate5-jakarta = { module = "com.fasterxml.jackson.datatype:jackson-datatype-hibernate5-jakarta" }
+jackson-annotations = { module = "com.fasterxml.jackson.core:jackson-annotations", version = "2.22" }
+jackson-core = { module = "com.fasterxml.jackson.core:jackson-core", version.ref = "jackson" }
+jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }
+jackson-datatype-hibernate5-jakarta = { module = "com.fasterxml.jackson.datatype:jackson-datatype-hibernate5-jakarta", version.ref = "jackson" }
+jackson3-core = { module = "tools.jackson.core:jackson-core" }
+jackson3-databind = { module = "tools.jackson.core:jackson-databind" }
+jackson3-datatype-hibernate7 = { module = "tools.jackson.datatype:jackson-datatype-hibernate7", version.ref = "jackson3-datatype-hibernate" }
+jakarta-mail-api = { module = "jakarta.mail:jakarta.mail-api" }
 jakarta-persistence-api = { module = "jakarta.persistence:jakarta.persistence-api" }
+jakarta-xml-bind-api = { module = "jakarta.xml.bind:jakarta.xml.bind-api" }
+jmh-core = { module = "org.openjdk.jmh:jmh-core", version.ref = "jmh" }
+jmh-generator-annprocess = { module = "org.openjdk.jmh:jmh-generator-annprocess", version.ref = "jmh" }
+jooq = { module = "org.jooq:jooq", version.ref = "jooq" }
+jooq-meta-extensions = { module = "org.jooq:jooq-meta-extensions", version.ref = "jooq" }
+javapoet = { module = "com.squareup:javapoet", version.ref = "javapoet" }
+
+# The multiplatform client runtime.
+ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+ktor-client-content-negotiation = { module = "io.ktor:ktor-client-content-negotiation", version.ref = "ktor" }
+ktor-serialization-kotlinx-json = { module = "io.ktor:ktor-serialization-kotlinx-json", version.ref = "ktor" }
+kotlinx-io-core = { module = "org.jetbrains.kotlinx:kotlinx-io-core", version.ref = "kotlinx-io" }
+ktor-client-auth = { module = "io.ktor:ktor-client-auth", version.ref = "ktor" }
+ktor-client-logging = { module = "io.ktor:ktor-client-logging", version.ref = "ktor" }
+ktor-client-mock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
+ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
+ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
+ktor-client-js = { module = "io.ktor:ktor-client-js", version.ref = "ktor" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "kotlinx-coroutines" }
+sqldelight-runtime = { module = "app.cash.sqldelight:runtime", version.ref = "sqldelight" }
+sqldelight-async-extensions = { module = "app.cash.sqldelight:async-extensions", version.ref = "sqldelight" }
+sqldelight-coroutines-extensions = { module = "app.cash.sqldelight:coroutines-extensions", version.ref = "sqldelight" }
+sqldelight-sqlite-driver = { module = "app.cash.sqldelight:sqlite-driver", version.ref = "sqldelight" }
+sqldelight-android-driver = { module = "app.cash.sqldelight:android-driver", version.ref = "sqldelight" }
+sqldelight-native-driver = { module = "app.cash.sqldelight:native-driver", version.ref = "sqldelight" }
+javax-activation-api = { module = "javax.activation:javax.activation-api", version.ref = "javax-activation-api" }
+androidx-navigation-compose = { module = "org.jetbrains.androidx.navigation:navigation-compose", version.ref = "androidx-navigation-compose" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity-compose" }
+compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose-multiplatform" }
+compose-ui-test = { module = "org.jetbrains.compose.ui:ui-test", version.ref = "compose-multiplatform" }
+compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose-multiplatform" }
+compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "compose-material3" }
+androidx-biometric = { module = "androidx.biometric:biometric", version.ref = "androidx-biometric" }
+androidx-fragment = { module = "androidx.fragment:fragment", version.ref = "androidx-fragment" }
+androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "androidx-lifecycle-runtime" }
+androidx-browser = { module = "androidx.browser:browser", version.ref = "androidx-browser" }
+androidx-activity-core = { module = "androidx.activity:activity", version.ref = "androidx-activity-compose" }
+okio = { module = "com.squareup.okio:okio", version.ref = "okio" }
+crayfish = { module = "com.github.skydoves:crayfish", version.ref = "crayfish" }
 jakarta-servlet-api = { module = "jakarta.servlet:jakarta.servlet-api" }
-jakarta-validation-api = { module = "jakarta.validation:jakarta.validation-api" }
+jakarta-validation-api = { module = "jakarta.validation:jakarta.validation-api", version.ref = "jakarta-validation-api" }
+tomcat-embed-el = { module = "org.apache.tomcat.embed:tomcat-embed-el" }
 jsonassert = { module = "org.skyscreamer:jsonassert" }
 json-path = { module = "com.jayway.jsonpath:json-path" }
-rest-assured-json-path = { module = "io.rest-assured:json-path" }
+jsoup = { module = "org.jsoup:jsoup", version.ref = "jsoup" }
+jspecify = { module = "org.jspecify:jspecify", version.ref = "jspecify" }
+ksp-symbol-processing-api = { module = "com.google.devtools.ksp:symbol-processing-api", version.ref = "ksp" }
+jetbrains-annotations = { module = "org.jetbrains:annotations", version = "26.1.0" }
+ksp-symbol-processing = { module = "com.google.devtools.ksp:symbol-processing", version.ref = "ksp" }
+ksp-symbol-processing-aa-embeddable = { module = "com.google.devtools.ksp:symbol-processing-aa-embeddable", version.ref = "ksp" }
+ksp-symbol-processing-common-deps = { module = "com.google.devtools.ksp:symbol-processing-common-deps", version.ref = "ksp" }
+kotlin-compile-testing = { module = "dev.zacsweers.kctfork:core", version.ref = "kotlin-compile-testing" }
+kotlin-compiler-embeddable = { module = "org.jetbrains.kotlin:kotlin-compiler-embeddable", version = "2.4.20" }
+kotlin-compile-testing-ksp = { module = "dev.zacsweers.kctfork:ksp", version.ref = "kotlin-compile-testing" }
 jsr305 = { module = "com.google.code.findbugs:jsr305", version.ref = "jsr305" }
-junit-jupiter-api = { module = "org.junit.jupiter:junit-jupiter-api" }
-junit-jupiter-engine = { module = "org.junit.jupiter:junit-jupiter-engine" }
-junit-jupiter-params = { module = "org.junit.jupiter:junit-jupiter-params" }
+junit-jupiter-api = { module = "org.junit.jupiter:junit-jupiter-api", version.ref = "junit-jupiter" }
+junit-jupiter-engine = { module = "org.junit.jupiter:junit-jupiter-engine", version.ref = "junit-jupiter" }
+junit-jupiter-params = { module = "org.junit.jupiter:junit-jupiter-params", version.ref = "junit-jupiter" }
+log4j-api = { module = "org.apache.logging.log4j:log4j-api" }
+log4j-to-slf4j = { module = "org.apache.logging.log4j:log4j-to-slf4j" }
 logback-classic = { module = "ch.qos.logback:logback-classic" }
 logback-core = { module = "ch.qos.logback:logback-core" }
-lombok = { module = "org.projectlombok:lombok" }
+lombok = { module = "org.projectlombok:lombok", version.ref = "lombok" }
 mapstruct = { module = "org.mapstruct:mapstruct", version.ref = "mapstruct" }
 mapstruct-processor = { module = "org.mapstruct:mapstruct-processor", version.ref = "mapstruct" }
-mockito-core = { module = "org.mockito:mockito-core" }
-mockito-junit-jupiter = { module = "org.mockito:mockito-junit-jupiter" }
+lombok-mapstruct-binding = { module = "org.projectlombok:lombok-mapstruct-binding", version = "0.2.0" }
+micrometer-commons = { module = "io.micrometer:micrometer-commons" }
+micrometer-context-propagation = { module = "io.micrometer:context-propagation" }
+micrometer-core = { module = "io.micrometer:micrometer-core" }
+micrometer-registry-prometheus = { module = "io.micrometer:micrometer-registry-prometheus" }
+micrometer-observation = { module = "io.micrometer:micrometer-observation" }
+micrometer-observation-test = { module = "io.micrometer:micrometer-observation-test" }
+micrometer-tracing = { module = "io.micrometer:micrometer-tracing" }
+micrometer-tracing-bridge-otel = { module = "io.micrometer:micrometer-tracing-bridge-otel" }
+mockito-core = { module = "org.mockito:mockito-core", version.ref = "mockito" }
+mockito-junit-jupiter = { module = "org.mockito:mockito-junit-jupiter", version.ref = "mockito" }
+nimbus-jose-jwt = { module = "com.nimbusds:nimbus-jose-jwt" }
+openfeature-sdk = { module = "dev.openfeature:sdk", version.ref = "openfeature" }
+openpdf = { module = "com.github.librepdf:openpdf", version.ref = "openpdf" }
+picocli = { module = "info.picocli:picocli", version.ref = "picocli" }
+poi = { module = "org.apache.poi:poi", version.ref = "poi" }
+poi-ooxml = { module = "org.apache.poi:poi-ooxml", version.ref = "poi" }
 postgresql = { module = "org.postgresql:postgresql" }
+r2dbc-h2 = { module = "io.r2dbc:r2dbc-h2" }
+r2dbc-postgresql = { module = "org.postgresql:r2dbc-postgresql" }
+r2dbc-spi = { module = "io.r2dbc:r2dbc-spi" }
+reactive-streams = { module = "org.reactivestreams:reactive-streams" }
+reactor-core = { module = "io.projectreactor:reactor-core" }
+reactor-test = { module = "io.projectreactor:reactor-test" }
+netty-buffer = { module = "io.netty:netty-buffer" }
 rest-assured = { module = "io.rest-assured:rest-assured" }
-slf4j-api = { module = "org.slf4j:slf4j-api" }
-slf4j-simple = { module = "org.slf4j:slf4j-simple" }
+rest-assured-json-path = { module = "io.rest-assured:json-path" }
+shedlock-core = { module = "net.javacrumbs.shedlock:shedlock-core", version.ref = "shedlock" }
+shedlock-provider-jdbc-template = { module = "net.javacrumbs.shedlock:shedlock-provider-jdbc-template", version.ref = "shedlock" }
+shedlock-spring = { module = "net.javacrumbs.shedlock:shedlock-spring", version.ref = "shedlock" }
+slf4j-api = { module = "org.slf4j:slf4j-api", version.ref = "slf4j" }
+slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
+spotbugs-annotations = { module = "com.github.spotbugs:spotbugs-annotations", version.ref = "spotbugs-annotations" }
 springdoc-openapi-starter-common = { module = "org.springdoc:springdoc-openapi-starter-common", version.ref = "springdoc-openapi-starter" }
+springdoc-openapi-starter-webflux-api = { module = "org.springdoc:springdoc-openapi-starter-webflux-api", version.ref = "springdoc-openapi-starter" }
+springdoc-openapi-starter-webflux-ui = { module = "org.springdoc:springdoc-openapi-starter-webflux-ui", version.ref = "springdoc-openapi-starter" }
 springdoc-openapi-starter-webmvc-ui = { module = "org.springdoc:springdoc-openapi-starter-webmvc-ui", version.ref = "springdoc-openapi-starter" }
+spring-aspects = { module = "org.springframework:spring-aspects" }
+spring-aop = { module = "org.springframework:spring-aop" }
+spring-r2dbc = { module = "org.springframework:spring-r2dbc" }
 spring-beans = { module = "org.springframework:spring-beans" }
+spring-batch-core = { module = "org.springframework.batch:spring-batch-core" }
+spring-batch-infrastructure = { module = "org.springframework.batch:spring-batch-infrastructure" }
+spring-batch-test = { module = "org.springframework.batch:spring-batch-test" }
 spring-boot = { module = "org.springframework.boot:spring-boot" }
+spring-boot-batch = { module = "org.springframework.boot:spring-boot-batch" }
 spring-boot-autoconfigure = { module = "org.springframework.boot:spring-boot-autoconfigure" }
+spring-boot-actuator = { module = "org.springframework.boot:spring-boot-actuator" }
+spring-boot-actuator-autoconfigure = { module = "org.springframework.boot:spring-boot-actuator-autoconfigure" }
+spring-boot-health = { module = "org.springframework.boot:spring-boot-health" }
+spring-boot-persistence = { module = "org.springframework.boot:spring-boot-persistence" }
+spring-boot-flyway = { module = "org.springframework.boot:spring-boot-flyway" }
+spring-boot-jdbc = { module = "org.springframework.boot:spring-boot-jdbc" }
+spring-boot-jooq = { module = "org.springframework.boot:spring-boot-jooq" }
+spring-boot-liquibase = { module = "org.springframework.boot:spring-boot-liquibase" }
+spring-boot-r2dbc = { module = "org.springframework.boot:spring-boot-r2dbc" }
+spring-boot-sql = { module = "org.springframework.boot:spring-boot-sql" }
+spring-boot-cache = { module = "org.springframework.boot:spring-boot-cache" }
+spring-boot-jackson = { module = "org.springframework.boot:spring-boot-jackson" }
 spring-boot-configuration-processor = { module = "org.springframework.boot:spring-boot-configuration-processor" }
-spring-boot-dependencies = { module = "org.springframework.boot:spring-boot-dependencies", version.ref = "spring-boot" }
+spring-boot-data-jpa-test = { module = "org.springframework.boot:spring-boot-data-jpa-test" }
+spring-boot-data-r2dbc-test = { module = "org.springframework.boot:spring-boot-data-r2dbc-test" }
+spring-boot-data-redis = { module = "org.springframework.boot:spring-boot-data-redis" }
 spring-boot-devtools = { module = "org.springframework.boot:spring-boot-devtools" }
 spring-boot-docker-compose = { module = "org.springframework.boot:spring-boot-docker-compose" }
+spring-boot-hibernate = { module = "org.springframework.boot:spring-boot-hibernate" }
+spring-boot-kafka = { module = "org.springframework.boot:spring-boot-kafka" }
+spring-boot-amqp = { module = "org.springframework.boot:spring-boot-amqp" }
+spring-boot-jpa-test = { module = "org.springframework.boot:spring-boot-jpa-test" }
+spring-boot-jdbc-test = { module = "org.springframework.boot:spring-boot-jdbc-test" }
+spring-boot-http-client = { module = "org.springframework.boot:spring-boot-http-client" }
+spring-boot-restclient = { module = "org.springframework.boot:spring-boot-restclient" }
+spring-boot-starter-cache = { module = "org.springframework.boot:spring-boot-starter-cache" }
 spring-boot-starter-data-jpa = { module = "org.springframework.boot:spring-boot-starter-data-jpa" }
+spring-boot-starter-data-jdbc = { module = "org.springframework.boot:spring-boot-starter-data-jdbc" }
+spring-boot-starter-data-r2dbc = { module = "org.springframework.boot:spring-boot-starter-data-r2dbc" }
+spring-boot-starter-data-redis = { module = "org.springframework.boot:spring-boot-starter-data-redis" }
+spring-boot-starter-data-jpa-test = { module = "org.springframework.boot:spring-boot-starter-data-jpa-test" }
+spring-boot-starter-actuator = { module = "org.springframework.boot:spring-boot-starter-actuator" }
+spring-boot-starter-flyway = { module = "org.springframework.boot:spring-boot-starter-flyway" }
+spring-boot-starter-liquibase = { module = "org.springframework.boot:spring-boot-starter-liquibase" }
+spring-boot-starter-graphql = { module = "org.springframework.boot:spring-boot-starter-graphql" }
+spring-boot-starter-graphql-test = { module = "org.springframework.boot:spring-boot-starter-graphql-test" }
+spring-boot-starter-grpc-server = { module = "org.springframework.boot:spring-boot-starter-grpc-server" }
+spring-boot-starter-grpc-server-test = { module = "org.springframework.boot:spring-boot-starter-grpc-server-test" }
+spring-boot-starter-grpc-client = { module = "org.springframework.boot:spring-boot-starter-grpc-client" }
+spring-boot-grpc-server = { module = "org.springframework.boot:spring-boot-grpc-server" }
+spring-boot-starter-hateoas = { module = "org.springframework.boot:spring-boot-starter-hateoas" }
+spring-boot-starter-jooq = { module = "org.springframework.boot:spring-boot-starter-jooq" }
+spring-boot-starter-mail = { module = "org.springframework.boot:spring-boot-starter-mail" }
+spring-boot-starter-opentelemetry = { module = "org.springframework.boot:spring-boot-starter-opentelemetry" }
 spring-boot-starter-test = { module = "org.springframework.boot:spring-boot-starter-test" }
 spring-boot-starter-web = { module = "org.springframework.boot:spring-boot-starter-web" }
+spring-boot-starter-webflux = { module = "org.springframework.boot:spring-boot-starter-webflux" }
 spring-boot-test = { module = "org.springframework.boot:spring-boot-test" }
+spring-boot-resttestclient = { module = "org.springframework.boot:spring-boot-resttestclient" }
+spring-boot-security = { module = "org.springframework.boot:spring-boot-security" }
+spring-boot-security-oauth2-client = { module = "org.springframework.boot:spring-boot-security-oauth2-client" }
 spring-boot-test-autoconfigure = { module = "org.springframework.boot:spring-boot-test-autoconfigure" }
 spring-boot-testcontainers = { module = "org.springframework.boot:spring-boot-testcontainers" }
+spring-boot-webclient = { module = "org.springframework.boot:spring-boot-webclient" }
+spring-boot-webflux = { module = "org.springframework.boot:spring-boot-webflux" }
+spring-boot-webflux-test = { module = "org.springframework.boot:spring-boot-webflux-test" }
+spring-boot-webmvc-test = { module = "org.springframework.boot:spring-boot-webmvc-test" }
+spring-ai-bom = { module = "org.springframework.ai:spring-ai-bom", version.ref = "spring-ai" }
+spring-ai-commons = { module = "org.springframework.ai:spring-ai-commons" }
+spring-ai-client-chat = { module = "org.springframework.ai:spring-ai-client-chat" }
+spring-ai-model = { module = "org.springframework.ai:spring-ai-model" }
+spring-ai-vector-store = { module = "org.springframework.ai:spring-ai-vector-store" }
+spring-ai-vector-store-advisor = { module = "org.springframework.ai:spring-ai-vector-store-advisor" }
+spring-cloud-dependencies = { module = "org.springframework.cloud:spring-cloud-dependencies", version.ref = "spring-cloud" }
+spring-cloud-commons = { module = "org.springframework.cloud:spring-cloud-commons" }
+spring-cloud-loadbalancer = { module = "org.springframework.cloud:spring-cloud-starter-loadbalancer" }
+spring-cloud-gateway-server-webflux = { module = "org.springframework.cloud:spring-cloud-gateway-server-webflux" }
+spring-cloud-starter-kubernetes-discoveryclient = { module = "org.springframework.cloud:spring-cloud-starter-kubernetes-discoveryclient" }
+spring-cloud-stream = { module = "org.springframework.cloud:spring-cloud-stream" }
+spring-cloud-stream-test-binder = { module = "org.springframework.cloud:spring-cloud-stream-test-binder" }
+spring-cloud-stream-binder-kafka = { module = "org.springframework.cloud:spring-cloud-stream-binder-kafka" }
+spring-cloud-stream-binder-rabbit = { module = "org.springframework.cloud:spring-cloud-stream-binder-rabbit" }
 spring-context = { module = "org.springframework:spring-context" }
 spring-context-support = { module = "org.springframework:spring-context-support" }
 spring-core = { module = "org.springframework:spring-core" }
 spring-data-commons = { module = "org.springframework.data:spring-data-commons" }
 spring-data-jpa = { module = "org.springframework.data:spring-data-jpa" }
+spring-data-jdbc = { module = "org.springframework.data:spring-data-jdbc" }
+spring-data-r2dbc = { module = "org.springframework.data:spring-data-r2dbc" }
+spring-data-relational = { module = "org.springframework.data:spring-data-relational" }
+spring-data-redis = { module = "org.springframework.data:spring-data-redis" }
+lettuce-core = { module = "io.lettuce:lettuce-core" }
 spring-expression = { module = "org.springframework:spring-expression" }
 spring-hateoas = { module = "org.springframework.hateoas:spring-hateoas" }
 spring-jcl = { module = "org.springframework:spring-jcl" }
+spring-jdbc = { module = "org.springframework:spring-jdbc" }
+spring-kafka = { module = "org.springframework.kafka:spring-kafka" }
+spring-messaging = { module = "org.springframework:spring-messaging" }
+spring-rabbit = { module = "org.springframework.amqp:spring-rabbit" }
+spring-amqp = { module = "org.springframework.amqp:spring-amqp" }
+spring-orm = { module = "org.springframework:spring-orm" }
+spring-security-config = { module = "org.springframework.security:spring-security-config" }
+spring-security-core = { module = "org.springframework.security:spring-security-core" }
+spring-security-crypto = { module = "org.springframework.security:spring-security-crypto" }
+spring-security-oauth2-client = { module = "org.springframework.security:spring-security-oauth2-client" }
+spring-security-oauth2-core = { module = "org.springframework.security:spring-security-oauth2-core" }
+spring-security-oauth2-jose = { module = "org.springframework.security:spring-security-oauth2-jose" }
+spring-security-oauth2-resource-server = { module = "org.springframework.security:spring-security-oauth2-resource-server" }
+spring-security-web = { module = "org.springframework.security:spring-security-web" }
 spring-test = { module = "org.springframework:spring-test" }
 spring-tx = { module = "org.springframework:spring-tx" }
 spring-web = { module = "org.springframework:spring-web" }
+spring-webflux = { module = "org.springframework:spring-webflux" }
+spring-graphql = { module = "org.springframework.graphql:spring-graphql" }
+spring-graphql-test = { module = "org.springframework.graphql:spring-graphql-test" }
+graphql-java = { module = "com.graphql-java:graphql-java" }
+graphql-java-extended-scalars = { module = "com.graphql-java:graphql-java-extended-scalars", version.ref = "graphql-java-extended-scalars" }
+grpc-api = { module = "io.grpc:grpc-api" }
+grpc-stub = { module = "io.grpc:grpc-stub" }
+grpc-protobuf = { module = "io.grpc:grpc-protobuf" }
+grpc-inprocess = { module = "io.grpc:grpc-inprocess" }
+protobuf-java = { module = "com.google.protobuf:protobuf-java" }
+spring-grpc-core = { module = "org.springframework.grpc:spring-grpc-core" }
+spring-grpc-test = { module = "org.springframework.grpc:spring-grpc-test" }
 spring-webmvc = { module = "org.springframework:spring-webmvc" }
+spring-boot-starter-thymeleaf = { module = "org.springframework.boot:spring-boot-starter-thymeleaf" }
+thymeleaf = { module = "org.thymeleaf:thymeleaf" }
+thymeleaf-spring6 = { module = "org.thymeleaf:thymeleaf-spring6" }
+htmx-spring-boot = { module = "io.github.wimdeblauwe:htmx-spring-boot", version.ref = "htmx-spring-boot" }
+webjars-locator-lite = { module = "org.webjars:webjars-locator-lite" }
+htmx-spring-boot-thymeleaf = { module = "io.github.wimdeblauwe:htmx-spring-boot-thymeleaf", version.ref = "htmx-spring-boot" }
 swagger-annotations-jakarta = { module = "io.swagger.core.v3:swagger-annotations-jakarta", version.ref = "swagger" }
 swagger-core-jakarta = { module = "io.swagger.core.v3:swagger-core-jakarta", version.ref = "swagger" }
 swagger-models-jakarta = { module = "io.swagger.core.v3:swagger-models-jakarta", version.ref = "swagger" }
-testcontainers-postgresql = { module = "org.testcontainers:postgresql" }
+swagger-parser-core = { module = "io.swagger.parser.v3:swagger-parser-core", version.ref = "swagger-parser" }
+swagger-parser-v3 = { module = "io.swagger.parser.v3:swagger-parser-v3", version.ref = "swagger-parser" }
+testcontainers = { module = "org.testcontainers:testcontainers", version.ref = "testcontainers" }
+testcontainers-jdbc = { module = "org.testcontainers:testcontainers-jdbc", version.ref = "testcontainers" }
+testcontainers-junit-jupiter = { module = "org.testcontainers:testcontainers-junit-jupiter", version.ref = "testcontainers" }
+testcontainers-postgresql = { module = "org.testcontainers:testcontainers-postgresql", version.ref = "testcontainers" }
+testcontainers-r2dbc = { module = "org.testcontainers:testcontainers-r2dbc", version.ref = "testcontainers" }
+testcontainers-kafka = { module = "org.testcontainers:testcontainers-kafka", version.ref = "testcontainers" }
+testcontainers-rabbitmq = { module = "org.testcontainers:testcontainers-rabbitmq", version.ref = "testcontainers" }
+s3mock-testcontainers = { module = "com.adobe.testing:s3mock-testcontainers", version = "5.2.3" }
+vaadin-bom = { module = "com.vaadin:vaadin-bom", version.ref = "vaadin" }
+vaadin-spring = { module = "com.vaadin:vaadin-spring" }
+vaadin-spring-boot-starter = { module = "com.vaadin:vaadin-spring-boot-starter" }
+vaadin-flow-server = { module = "com.vaadin:flow-server" }
+vaadin-app-layout-flow = { module = "com.vaadin:vaadin-app-layout-flow" }
+vaadin-ordered-layout-flow = { module = "com.vaadin:vaadin-ordered-layout-flow" }
+vaadin-grid-flow = { module = "com.vaadin:vaadin-grid-flow" }
+vaadin-form-layout-flow = { module = "com.vaadin:vaadin-form-layout-flow" }
+vaadin-text-field-flow = { module = "com.vaadin:vaadin-text-field-flow" }
+vaadin-combo-box-flow = { module = "com.vaadin:vaadin-combo-box-flow" }
+vaadin-upload-flow = { module = "com.vaadin:vaadin-upload-flow" }
+vaadin-radio-button-flow = { module = "com.vaadin:vaadin-radio-button-flow" }
+vaadin-button-flow = { module = "com.vaadin:vaadin-button-flow" }
+vaadin-checkbox-flow = { module = "com.vaadin:vaadin-checkbox-flow" }
+vaadin-side-nav-flow = { module = "com.vaadin:vaadin-side-nav-flow" }
+vaadin-dialog-flow = { module = "com.vaadin:vaadin-dialog-flow" }
+vaadin-flow-components-base = { module = "com.vaadin:vaadin-flow-components-base" }
+vaadin-notification-flow = { module = "com.vaadin:vaadin-notification-flow" }
+vaadin-flow-data = { module = "com.vaadin:flow-data" }
+vaadin-flow-html-components = { module = "com.vaadin:flow-html-components" }
+vaadin-browserless-test-junit6 = { module = "com.vaadin:browserless-test-junit6" }
+vaadin-browserless-test-shared = { module = "com.vaadin:browserless-test-shared" }
+vaadin-browserless-test-spring = { module = "com.vaadin:browserless-test-spring" }
+awaitility = { module = "org.awaitility:awaitility", version.ref = "awaitility" }
 
 [plugins]
-base-dependency-rules = { id = "dev.daymor.gradle.base.dependency-rules" }
-base-identity = { id = "dev.daymor.gradle.base.identity" }
-base-lifecycle = { id = "dev.daymor.gradle.base.lifecycle" }
-base-lifecycle-root = { id = "dev.daymor.gradle.base.lifecycle.root" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-spring = { id = "org.jetbrains.kotlin.plugin.spring", version.ref = "kotlin" }
+kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+compose-multiplatform = { id = "org.jetbrains.compose", version.ref = "compose-multiplatform" }
+sqldelight = { id = "app.cash.sqldelight", version.ref = "sqldelight" }
+android-kotlin-multiplatform-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "android-gradle-plugin" }
+ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 
-check-dependencies = { id = "dev.daymor.gradle.check.dependencies" }
-check-dependencies-root = { id = "dev.daymor.gradle.check.dependencies.root" }
-check-format-gradle = { id = "dev.daymor.gradle.check.format-gradle" }
-check-format-gradle-root = { id = "dev.daymor.gradle.check.format-gradle.root" }
-check-format-java = { id = "dev.daymor.gradle.check.format-java" }
+# Bundle plugins (used directly in subprojects)
+ultimanexus-jvm-bundle-java-simple-library = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.java-simple-library" }
+ultimanexus-jvm-bundle-check = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.check" }
+ultimanexus-jvm-bundle-spring-boot-simple-library = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.spring-boot-simple-library" }
+ultimanexus-jvm-bundle-spring-boot-simple-application = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.spring-boot-simple-application" }
+ultimanexus-jvm-bundle-spring-boot-complete-library = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.spring-boot-complete-library" }
+ultimanexus-jvm-bundle-spring-boot-native-application = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.spring-boot-native-application" }
+ultimanexus-jvm-bundle-spring-boot-native-complete-application = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.spring-boot-native-complete-application" }
+ultimanexus-jvm-bundle-ultima-nexus-jvm-application = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application" }
+ultimanexus-jvm-bundle-generated-tests = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-generated-tests" }
+ultimanexus-jvm-bundle-frontend-vaadin = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-frontend-vaadin" }
+ultimanexus-jvm-bundle-frontend-htmx = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-frontend-htmx" }
+ultimanexus-jvm-bundle-application-with-jooq = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application-with-jooq" }
+ultimanexus-jvm-feature-jooq-codegen = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.jooq-codegen" }
+vaadin = { id = "com.vaadin", version.ref = "vaadin" }
+ultimanexus-jvm-feature-protobuf-codegen = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.protobuf-codegen" }
+ultimanexus-jvm-feature-graalvm-native = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.graalvm-native" }
+ultimanexus-jvm-feature-spring-boot-aot = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.spring-boot-aot" }
+ultimanexus-jvm-feature-spring-boot-aot-cache = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.spring-boot-aot-cache" }
+ultimanexus-jvm-feature-spring-boot-configuration-processor = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.spring-boot-configuration-processor" }
+ultimanexus-jvm-bundle-test = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.test" }
+ultimanexus-jvm-test-test-fixtures = { id = "dev.daymor.ultimanexus.jvm.gradle.test.test-fixtures" }
+ultimanexus-jvm-test-performance-regression = { id = "dev.daymor.ultimanexus.jvm.gradle.test.performance-regression" }
+ultimanexus-jvm-bundle-report = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.report" }
+ultimanexus-jvm-feature-publish = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.publish" }
+ultimanexus-jvm-feature-publish-java = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.publish-java" }
+ultimanexus-jvm-bundle-jspecify = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.jspecify" }
+ultimanexus-jvm-dependency-jspecify = { id = "dev.daymor.ultimanexus.jvm.gradle.dependency.jspecify" }
+ultimanexus-jvm-dependency-lombok = { id = "dev.daymor.ultimanexus.jvm.gradle.dependency.lombok" }
+# Starter plugins
+ultimanexus-jvm-bundle-starter = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.starter" }
+ultimanexus-jvm-feature-spring-boot-library = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.spring-boot-library" }
 
-component-application = { id = "dev.daymor.gradle.component.application" }
-component-framework = { id = "dev.daymor.gradle.component.framework" }
-component-starter = { id = "dev.daymor.gradle.component.starter" }
-
-dependency-lombok = { id = "dev.daymor.gradle.dependency.lombok" }
-dependency-lombok-test = { id = "dev.daymor.gradle.dependency.lombok-test" }
-dependency-spring-boot-development = { id = "dev.daymor.gradle.dependency.spring-boot-development" }
-
-feature-antora = { id = "dev.daymor.gradle.feature.antora" }
-feature-antora-ui = { id = "dev.daymor.gradle.feature.antora-ui" }
-feature-compile-java = { id = "dev.daymor.gradle.feature.compile-java" }
-feature-javadoc = { id = "dev.daymor.gradle.feature.javadoc" }
-feature-publish = { id = "dev.daymor.gradle.feature.publish" }
-feature-publish-java = { id = "dev.daymor.gradle.feature.publish-java" }
-feature-spring-boot = { id = "dev.daymor.gradle.feature.spring-boot" }
-feature-use-all-catalog-versions = { id = "dev.daymor.gradle.feature.use-all-catalog-versions" }
-
-report-code-coverage = { id = "dev.daymor.gradle.report.code-coverage" }
-report-plugin-analysis = { id = "dev.daymor.gradle.report.plugin-analysis" }
-report-sbom = { id = "dev.daymor.gradle.report.sbom" }
-report-test = { id = "dev.daymor.gradle.report.test" }
-
-test-all-test = { id = "dev.daymor.gradle.test.all-test" }
-test-end-to-end-test = { id = "dev.daymor.gradle.test.end-to-end-test" }
-test-functional-test = { id = "dev.daymor.gradle.test.functional-test" }
-test-integration-test = { id = "dev.daymor.gradle.test.integration-test" }
-test-performance-test = { id = "dev.daymor.gradle.test.performance-test" }
-test-test = { id = "dev.daymor.gradle.test.test" }
-test-test-fixtures = { id = "dev.daymor.gradle.test.test-fixtures" }
+# Root project plugins
+ultimanexus-jvm-bundle-gradle-project-root = { id = "dev.daymor.ultimanexus.jvm.gradle.bundle.gradle-project-root" }
+# Documentation plugins
+feature-antora = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.antora" }
+feature-antora-ui = { id = "dev.daymor.ultimanexus.jvm.gradle.feature.antora-ui" }

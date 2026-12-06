@@ -1,0 +1,53 @@
+= Application Layer
+:description: Use case definitions, ports, and contracts in the Ultima Nexus hexagonal architecture.
+
+The application layer defines **what the application can do** through ports (interfaces) and **how data flows** through contracts (DTOs and mappers).
+
+== Role
+
+The application layer sits between the domain and the outer layers. It:
+
+* Defines **input ports** — what the outside world can ask the application to do
+* Defines **output ports** — what the application needs from external systems
+* Defines **contracts** — DTOs for data transfer between layers
+* Contains **application exceptions** — business logic error types
+
+== Dependency Rule
+
+[cols="1,1"]
+|===
+| Allowed imports | Domain layer
+| Forbidden imports | Infrastructure, Adapter, Configuration
+|===
+
+== Key Principle
+
+The application layer **defines interfaces** (ports) that infrastructure and adapters **implement**. This is dependency inversion — the core defines the contracts, and the periphery fulfills them.
+
+== Modules
+
+[cols="2,3"]
+|===
+| Module | Description
+
+| `application-exception`
+| Application-level exceptions (e.g., `NotFoundException`)
+
+| `application-contract-readable`
+| DTOs and mappers for read operations
+
+| `application-contract-writable`
+| DTOs and mappers for write operations
+
+| `application-port-input-readable`
+| Input ports for read use cases
+
+| `application-port-input-writable`
+| Input ports for write use cases
+
+| `application-port-output-readable`
+| Output ports for read persistence
+
+| `application-port-output-writable`
+| Output ports for write persistence
+|===

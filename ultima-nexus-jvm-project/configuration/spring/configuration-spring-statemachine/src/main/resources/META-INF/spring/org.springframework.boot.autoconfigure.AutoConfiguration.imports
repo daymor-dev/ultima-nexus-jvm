@@ -1,0 +1,3 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.statemachine.StateMachineHistoryAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.statemachine.StateMachineR2dbcHistoryAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.statemachine.StateMachineHistoryBridgeAutoConfig

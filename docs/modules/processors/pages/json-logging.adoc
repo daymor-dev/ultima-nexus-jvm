@@ -1,0 +1,87 @@
+= Structured JSON Logging Starter
+:description: An opt-in starter that turns Spring Boot's built-in structured-logging encoder on (Elastic Common Schema by default) without shipping a logback-spring.xml or pulling logstash-logback-encoder in. Adding the coordinate is the only opt-in step.
+:toc:
+:toclevels: 3
+
+Containerised applications in 2026 ship logs to stdout as structured JSON so log aggregators (Fluent Bit, Vector, Promtail, Filebeat, OpenTelemetry collectors) can lift every field — timestamp, level, MDC entries, SLF4J `KeyValuePair` fields, exception stack traces — into top-level JSON properties without a multiline parser. Spring Boot 3.4+ added a built-in encoder for ECS, Logstash, and GELF that handles this without third-party dependencies; the `starter-spring-observability-json-logging` starter wraps that encoder in a one-property opt-in so the framework's structured `framework.entry` / `framework.exit` / `framework.error` records (see xref:logging.adoc[Structured Logging]) land as machine-parseable JSON without any user-side `logback-spring.xml`.
+
+== Why this starter exists
+
+The framework's `LoggingObservationHandler` writes every record through SLF4J 2.x's fluent `addKeyValue` API. Whether those records appear in the console as the default human-readable text pattern or as JSON depends entirely on Spring Boot's `logging.structured.format.console` property — there is no codegen difference. This starter flips that one property at startup and lets the user revert it the moment they remove the dependency.
+
+The 2026 design intentionally skips:
+
+* the `net.logstash.logback:logstash-logback-encoder` dependency — Spring Boot's built-in encoder covers every field the framework needs and stays GraalVM-friendly;
+* a custom `logback-spring.xml` — fighting Spring Boot's profile-aware defaults breaks every per-environment override the user expects;
+* the OpenTelemetry log appender — alpha at the time of writing and changes shape between releases; users wanting OTLP logs install it explicitly.
+
+== Opt-in: add the coordinate
+
+[source,kotlin]
+----
+// build.gradle.kts
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-observability-json-logging:$ultimaNexusVersion")
+}
+----
+
+That is the only step. On the next boot, the JVM emits one structured JSON record per log event on stdout (and `stdout`-mirroring file appender, if Spring Boot has one configured):
+
+[source]
+----
+{"@timestamp":"2026-05-31T09:47:27.880582199Z","log":{"level":"INFO","logger":"d.d.u.j.e.s.c.annotation.CompanyService"},"process":{"pid":74434,"thread":{"name":"http-nio-8080-exec-1"}},"service":{"node":{},"name":"my-application"},"message":"framework.entry","entity":"company","operation":"save","layer":"service","ecs":{"version":"8.11"}}
+----
+
+Removing the coordinate restores Spring Boot's default text pattern. There is no in-app property the user toggles to "turn the starter off" — the starter is the artifact.
+
+== Configuration
+
+[cols="2m,1,3,1m",options="header"]
+|===
+| `ultima-nexus.logging.*` property | Default | Effect | Spring Boot property the starter sets
+
+| `ultima-nexus.logging.format.console`
+| `ecs`
+| Encoder for the console appender. Accepts every value Spring Boot's built-in encoder accepts: `ecs`, `logstash`, `gelf`, or the fully-qualified class name of a custom `StructuredLogFormatter<ch.qos.logback.classic.spi.ILoggingEvent>` implementation.
+| `logging.structured.format.console`
+
+| `ultima-nexus.logging.format.file`
+| same as `ultima-nexus.logging.format.console`
+| Encoder for the file appender, when Spring Boot is configured to write logs to disk. Set to `off` (case-insensitive) to leave `logging.structured.format.file` unset so the file appender keeps the default text pattern even when the console is JSON.
+| `logging.structured.format.file`
+|===
+
+The starter resolves both properties through an `EnvironmentPostProcessor` that runs at `LOWEST_PRECEDENCE` and writes its defaults to a property source added via `MutablePropertySources#addLast(...)`. Every standard Spring Boot property source — command-line arguments, JVM system properties, environment variables, `application.yml`, `application.properties`, OS-environment property contributors — therefore outranks the starter's defaults. Setting `logging.structured.format.console=` directly in `application.yml` always wins.
+
+[source,properties]
+----
+# application.properties — switch from ECS to Logstash JSON
+ultima-nexus.logging.format.console=logstash
+
+# application.properties — JSON on console but text on file
+ultima-nexus.logging.format.console=ecs
+ultima-nexus.logging.format.file=off
+
+# application.properties — override the starter completely via Spring Boot's own property
+logging.structured.format.console=gelf
+----
+
+[TIP]
+====
+Spring Boot's ECS encoder already populates `service.name` from `spring.application.name`. Set `spring.application.name` (and optionally `logging.structured.ecs.service.environment`, `logging.structured.ecs.service.version`, `logging.structured.ecs.service.node-name`) in `application.yml` and every record carries them as top-level `service.*` JSON properties.
+====
+
+== Composition with the framework's structured logging
+
+When this starter is on the classpath alongside the framework's standard logging auto-config (see xref:logging.adoc[Structured Logging]), every `framework.entry` / `framework.exit` / `framework.error` record that `LoggingObservationHandler` emits is converted to JSON by Spring Boot's encoder, with every SLF4J `KeyValuePair` (the observation's low-cardinality tags) and every MDC entry (the `http.request.id` correlation key bound by `MdcCorrelationIdFilter`) promoted to top-level JSON properties. The `LoggingObservationHandler`'s deferred argument-supplier behaviour (rendered only when `@Logged(arguments = true)` opts in) and the per-operation tag filter (`@Logged(operations = {...})`) are unchanged — both work the same way under JSON output as they do under the default text pattern.
+
+== Anti-patterns
+
+* **Do not ship a `logback-spring.xml` alongside this starter.** Spring Boot loads the user's `logback-spring.xml` *before* the built-in structured encoder is applied; the XML wins, the encoder never runs, and the starter becomes a no-op the user cannot debug.
+* **Do not pin `net.logstash.logback:logstash-logback-encoder` "for the extra fields"** — its `LogstashEncoder` does not see SLF4J 2.x `KeyValuePair` fields by default, requires GraalVM reflection hints, and produces a slightly different JSON shape than Spring Boot's `logstash` encoder. If a field is missing, the right answer is a custom `StructuredLogFormatter` bean read via `logging.structured.format.console=fully.qualified.MyFormatter`, not a parallel encoder.
+* **Do not force the starter on through a `BUILDPACK` env-var override at deploy time** — `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` flips the encoder on without the starter being on the classpath, which means Spring Boot's encoder runs without the framework's per-request correlation-id filter or per-class logger naming. Add the starter coordinate to the build instead.
+
+== When to skip the starter
+
+* Single-binary CLI tools, batch jobs, and Spring Boot apps that already write to syslog through a side-car — the default text pattern is more compact and the log aggregator does not benefit from JSON.
+* Apps that have already standardised on `logstash-logback-encoder` + a hand-written `logback-spring.xml` and need bit-for-bit JSON shape stability across releases — Spring Boot's encoder evolves its schema independently. Pinning the third-party encoder is a deliberate stability trade-off; this starter optimises for zero-dependency simplicity instead.

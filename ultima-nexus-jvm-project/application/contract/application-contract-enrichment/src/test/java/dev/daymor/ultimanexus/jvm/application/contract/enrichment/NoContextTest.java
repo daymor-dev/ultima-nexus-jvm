@@ -1,0 +1,73 @@
+/*
+ * Copyright (C) 2026 daymor.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package dev.daymor.ultimanexus.jvm.application.contract.enrichment;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Flow;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The publisher of a source that needs no context.
+ */
+@DisplayName("NoContext")
+class NoContextTest {
+
+    /** What the subscriber records on completion. */
+    private static final String DONE = "done";
+
+    @Test
+    @DisplayName("should emit the one value and complete when requested")
+    void shouldEmitTheValueOnceWhenRequested() {
+
+        final List<Object> received = new ArrayList<>();
+
+        NoContext.publisher().subscribe(new Flow.Subscriber<>() {
+
+            @Override
+            public void onSubscribe(final Flow.Subscription subscription) {
+
+                subscription.request(1);
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(final NoContext item) {
+
+                received.add(item);
+            }
+
+            @Override
+            public void onError(final Throwable failure) {
+
+                received.add(failure);
+            }
+
+            @Override
+            public void onComplete() {
+
+                received.add(DONE);
+            }
+        });
+
+        assertThat(received).containsExactly(NoContext.INSTANCE, DONE);
+    }
+}

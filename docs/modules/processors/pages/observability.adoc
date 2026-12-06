@@ -1,0 +1,279 @@
+= Observability (`@Observed`)
+:description: Add @Observed to a CRUD entity and every generated service operation emits a Micrometer observation — one recording that feeds both metrics and traces — with framework-standard span names and tags including success/failure outcome, per-operation business metrics (bulk batch size, async-job duration), a Prometheus + exemplars starter, automatic log↔trace correlation, and readiness health for framework backends, all at zero cost when no metrics or tracing backend is wired.
+:toc:
+:toclevels: 3
+
+Micrometer's Observation API is the 2026 standard for application observability on the JVM: a single `Observation` recording feeds **both** a metric (Prometheus, OTLP, ...) **and** a trace span (OpenTelemetry, Brave, ...) at once, so you instrument once and choose the backend with a dependency. The framework leans on that abstraction directly rather than inventing its own — `@Observed` on a CRUD entity makes the generated service emit those observations for you.
+
+== What `@Observed` does
+
+Annotate any `@GenerateStack` / `@GenerateApplication` entity with xref:annotations.adoc[`@Observed`]:
+
+[source,java]
+----
+@GenerateStack
+@Observed
+public record Company(@Nullable UUID id, String name) {}
+----
+
+The generated `CompanyService` then carries a single class-level `@io.micrometer.observation.annotation.Observed(name = "company")`. With an `ObservationRegistry` on the context (any metrics or tracing starter supplies one), **every** public service operation opens an observation — `findById`, `existsById`, `save`, `updateById`, `deleteById`, the paginated/filtered list, `count`, `aggregate`, and all the bulk and filtered-write operations:
+
+* the **metric** is the fixed name `ultima-nexus.crud`, with the entity and operation carried as tag dimensions — so the whole framework reports under one metric name with `entity` / `operation` dimensions, never a per-method name explosion;
+* the **span** is contextually named `company#save` (etc.) so traces read per-operation;
+* four low-cardinality tags — `entity`, `operation`, `layer=service`, and `outcome` (`success` when the operation returned, `failure` when it threw) — are attached to both, so per-operation success/failure rates and latencies chart straight off the one timer.
+
+== Full coverage with one annotation
+
+A class-level `@Observed` advice matches with an `@within(@Observed)` pointcut, which keys off each method's *declaring type*. The generated service exposes its CRUD operations as `default` methods inherited from the framework `Service*` interfaces, none of which carry `@Observed`, so the pointcut would match **nothing** on those inherited methods. (A `@target` pointcut — matching the bean's runtime class — avoids that but forces Spring AOP to consider proxying every bean and crashes on `final` infrastructure beans, so it is not used.)
+
+To make every operation observable while keeping the safe static pointcut, the service generator re-declares each operation as a thin delegating override on the annotated class. The method is then *declared on* the `@Observed` class, so `@within` matches it:
+
+[source,java]
+----
+@Service
+@Observed(name = "company")
+public class CompanyService implements ServiceSave<UUID, CompanyEntity>, /* ... */ {
+
+    @Override
+    public CompanyEntity save(final CompanyEntity model) {
+
+        return ServiceSave.super.save(model);
+    }
+
+    @Override
+    public Page<CompanyEntity> findAll(final FilterRequest filter, final FindAllQuery<CompanyEntity> query) {
+
+        return ServiceFindAllFiltered.super.findAll(filter, query);
+    }
+    // ... one delegating override per enabled operation, across the
+    //     read, write, filtered, and bulk surfaces
+}
+----
+
+Each override delegates straight to the framework default, so behaviour is unchanged — it exists only to move the declaring type onto the `@Observed` class. The weave covers the full surface gated by the entity's operation set: `findById`, `existsById`, `findAll` (+ filtered), `count`, `aggregate`, `save`, `updateById`, `applyPatchById`, `deleteById`, and the bulk / filtered-write operations.
+
+A create and an update each have a second entry point — `saveVersioned` and `updateByIdVersioned` — that also returns the freshness snapshot a xref:etags.adoc[conditional-request] controller needs, and it is the one an entity with `versioned = true` actually calls. The weave re-declares those too, so a versioned write is observed like any other.
+
+== Naming and tags
+
+[cols="1,1,2"]
+|===
+| What | Value | Notes
+
+| Metric name
+| `ultima-nexus.crud`
+| Fixed for every framework CRUD observation. The entity and operation ride as tag dimensions, not in the name, so the metric-name set is exactly one — the idiomatic "one metric, many dimensions" model.
+
+| Span (contextual) name
+| `company#save`
+| `\{prefix}#\{method}` — gives traces a per-operation label. The prefix is the entity name, or the `@Observed(spanName = ...)` override.
+
+| `entity` tag
+| `company`
+| Low cardinality. On both metric and span. The entity prefix.
+
+| `operation` tag
+| `save`
+| The service method name. Low cardinality (closed set).
+
+| `layer` tag
+| `service`
+| Fixed — identifies the hexagonal layer.
+
+| `outcome` tag
+| `success` / `failure`
+| `success` when the operation returned normally, `failure` when it threw. Low cardinality (two values). On both metric and span — so a single timer query yields per-operation error rate and success/failure latency split.
+|===
+
+The prefix override:
+
+[source,java]
+----
+@GenerateStack
+@Observed(spanName = "billing")
+public record Invoice(@Nullable UUID id, BigDecimal amount) {}
+----
+
+`Invoice`'s observations carry `entity = billing` and spans named `billing#save`, `billing#findById`, and so on. The metric name stays `ultima-nexus.crud` either way.
+
+== Selecting which operations to observe
+
+By default every operation is observed. Two complementary knobs narrow that — a per-entity compile-time selector on the annotation, and a global runtime property.
+
+=== Per-entity: `@Observed(operations = ...)`
+
+List the operations on the annotation to observe only those for that entity:
+
+[source,java]
+----
+@GenerateStack
+@Observed(operations = {ObservedOperation.SAVE, ObservedOperation.DELETE_BY_ID})
+public record Company(@Nullable UUID id, String name) {}
+----
+
+Here only `save` and `deleteById` are observed; the generator simply does not weave the observation join point onto the other operations, so they carry zero observation cost. An empty `operations` (the default) observes every operation. `ObservedOperation` is the complete observable surface — any generated operation can be named here, regardless of which feature annotation produced it:
+
+[cols="1,2"]
+|===
+| Group | Constants
+
+| Reads
+| `FIND_BY_ID`, `EXISTS_BY_ID`, `FIND_ALL`, `COUNT`, `AGGREGATE`
+
+| Single writes
+| `SAVE`, `UPDATE_BY_ID`, `PATCH_BY_ID`, `DELETE_BY_ID`
+
+| Bulk (from `@Bulk`)
+| `SAVE_ALL`, `UPDATE_ALL`, `PATCH_ALL`, `DELETE_ALL_BY_ID`
+
+| Filtered writes (from `@Bulk`)
+| `UPDATE_FILTERED`, `PATCH_FILTERED`, `DELETE_FILTERED`
+|===
+
+=== Globally: the runtime property
+
+To narrow observation across every `@Observed` entity — without recompiling — list the operations to keep:
+
+[source,properties]
+----
+ultima-nexus.observability.operations=save, deleteById
+----
+
+This registers an `OperationObservationPredicate` that records only observations whose `operation` tag is in the list; everything else is dropped. The names are the service method names (`save`, `findById`, `deleteById`, `findAll`, `count`, `aggregate`, `existsById`, `updateById`, `patchById`, and the bulk operations such as `saveAll`), so any generated operation can be selected. Leaving the property empty observes everything.
+
+The two compose: the annotation decides per entity what is *woven* (compile time); the property decides globally what is *recorded* from what was woven (runtime).
+
+For finer control — filtering by entity, time of day, or any other dimension — register your own Micrometer `ObservationPredicate` bean; it composes with the framework's:
+
+[source,java]
+----
+@Bean
+ObservationPredicate writesOnly() {
+
+    return (name, context) -> {
+        final KeyValue operation = context.getLowCardinalityKeyValue("operation");
+        return operation == null || !"findById".equals(operation.getValue());
+    };
+}
+----
+
+== `@Observed` is a blocking-stack capability
+
+The recording is an around-advice: the observation opens before the method runs and closes when it returns. A reactive service returns its publisher *before* any work happens, so an observation wrapped around that return would time assembly rather than execution — a duration that looks healthy precisely because it measures nothing, and an error tag that never sees the failure.
+
+`@Observed` on an entity whose stack is reactive (`@ExposeReactiveRest` + `@PersistR2dbc`) is therefore a compile-time error rather than an annotation that would be accepted and quietly record the wrong thing. A reactive request is still covered end to end: Spring's own `http.server.requests` observation spans it, and the framework's reactive correlation-id and user-context filters carry the request id and the acting principal through every scheduler hop, so its log records correlate with that observation exactly as on the servlet stack.
+
+== Wiring it up
+
+The framework contributes its `FrameworkObservedAspect` and the `FrameworkObservationConvention` automatically (via the application starter). Two things activate the recording:
+
+. **Annotation scanning** — set the Spring Boot property:
++
+[source,properties]
+----
+management.observations.annotations.enabled=true
+----
+. **AspectJ on the classpath** — add `spring-boot-starter-aspectj` (the framework needs the weaver to apply the aspect).
+
+To export the recordings, add a metrics and/or tracing backend — for example `micrometer-tracing-bridge-otel` plus an OTLP exporter for traces, or `micrometer-registry-prometheus` for metrics. The same `@Observed` annotation feeds whichever backends you place on the classpath; no framework change is needed to switch between them.
+
+=== Back-off and zero-cost default
+
+* When **no `ObservationRegistry` bean** is present (a plain app with no metrics or tracing wiring), the aspect binds the no-op registry and every observation is a no-op — the generated annotations stay inert at zero cost.
+* Supplying your own `FrameworkObservedAspect` or convention bean backs the framework defaults off (`@ConditionalOnMissingBean`).
+* Set `ultima-nexus.observability.enabled=false` to suppress the framework wiring entirely.
+
+== Per-operation business metrics
+
+The `ultima-nexus.crud` timer already yields per-operation invocation counts, success/failure rates (via the `outcome` tag), and latency for every observed operation. Two business signals that timer cannot capture — the *size* of a bulk batch and the *wall-clock duration* of an asynchronous job that spans threads — are recorded separately through a small vendor-neutral metrics port, `MetricsRecorder`, so the Micrometer binding stays in infrastructure and a future non-Spring base supplies its own.
+
+[cols="2,1,3"]
+|===
+| Metric | Type | Notes
+
+| `ultima-nexus.operation.bulk.size`
+| distribution summary
+| Recorded once per bulk execution with the row count, tagged `strategy` (`ALL_OR_NOTHING` / `PARTIAL` / `BEST_EFFORT`). Charts batch sizes as a histogram so you can see how large your bulk requests actually run.
+
+| `ultima-nexus.operation.async.duration`
+| timer
+| The accept-to-completion wall-clock duration of each asynchronous (`@Async`) job, tagged `outcome` (`success` / `failure`). The `@Observed` timer cannot see this — the job runs off the request thread on the virtual-thread executor — so the async dispatcher records it directly.
+|===
+
+These are emitted whenever a `MeterRegistry` is present; with no metrics backend the framework wires a no-op recorder, so the generated stack and the bulk/async runtime call the port unconditionally at zero cost.
+
+== Exposing metrics: the metrics starter
+
+Add the metrics starter to scrape every framework metric at `/actuator/prometheus`:
+
+[source,kotlin]
+----
+implementation("dev.daymor.ultimanexus.jvm:starter-spring-observability-metrics:<version>")
+----
+
+It pulls in Actuator and the Micrometer Prometheus registry, and sets two low-precedence defaults (overridable like any property):
+
+* `management.endpoints.web.exposure.include = health, info, prometheus` — exposes the Prometheus scrape endpoint alongside health and info;
+* `management.tracing.exemplars.include = true` — opts metric samples into carrying **exemplars**.
+
+=== Exemplars: jump from a metric spike to its trace
+
+An exemplar attaches the `traceId` / `spanId` of a representative request to a histogram sample, so a latency spike on a Prometheus chart links straight to the trace that caused it. Spring Boot wires the exemplar sampler automatically once a Prometheus registry **and** Micrometer Tracing are both present — the metrics starter supplies the registry, the xref:tracing.adoc[tracing starter] supplies the tracer. Add both starters and exemplars work with no further code. Exemplars are emitted only in the OpenMetrics scrape format, which a deployment selects on the Prometheus side.
+
+== Logs, metrics, and traces correlate automatically
+
+When the xref:tracing.adoc[tracing starter] is present, Micrometer Tracing binds `traceId` / `spanId` into the logging diagnostic context under its standard key names. Both the plain-text correlation pattern and the structured xref:json-logging.adoc[ECS / Logstash] encoders pick those up automatically, so every log line carries the same trace id its span and (with exemplars) its metric samples reference — the three pillars line up with no framework glue. The framework binds only the correlation fields the platform does not supply — `http.request.id`, `user.name`, and (under multi-tenancy) `tenant.id` — so each identifier appears exactly once rather than under two competing key names.
+
+== Backend health
+
+Spring Boot already contributes health indicators for the datasource, R2DBC, Redis, and message brokers. The framework adds contributors for the backends it owns and the platform cannot see — starting with the **transactional event outbox**. When `ultima-nexus.events.backend = outbox`, an `OutboxHealthIndicator` reports the unprocessed-row backlog and degrades to `DOWN` once the backlog reaches `ultima-nexus.events.outbox.health-threshold` (default `10000`) — the relay has stalled or the broker is unreachable. Per cloud-native practice it belongs to the **readiness** group, never liveness: a stalled outbox should stop new traffic, not trigger a pod restart that cannot fix the broker. Assign it to the readiness probe with:
+
+[source,properties]
+----
+management.endpoint.health.group.readiness.include=readinessState, db, outbox
+----
+
+== Runtime configuration reference
+
+[cols="2,1,3"]
+|===
+| Property | Default | Effect
+
+| `ultima-nexus.observability.enabled`
+| `true`
+| Master toggle for the framework's aspect + convention wiring. `false` backs the auto-configuration off entirely.
+
+| `ultima-nexus.observability.operations`
+| _(empty)_
+| Comma-separated allow-list of operation names to observe (for example `save, deleteById`). Empty observes every operation.
+
+| `management.observations.annotations.enabled`
+| `false`
+| Spring Boot property that enables `@Observed` annotation scanning. Must be `true` for the generated annotations to be honoured.
+
+| `ultima-nexus.events.outbox.health-threshold`
+| `10000`
+| Unprocessed-row backlog at or above which the outbox readiness health contributor reports `DOWN`. Active only when `ultima-nexus.events.backend = outbox` and Actuator is on the classpath.
+
+| `management.endpoints.web.exposure.include`
+| `health, info, prometheus`
+| Default set by the metrics starter (overridable). Exposes the Prometheus scrape endpoint alongside health and info.
+
+| `management.tracing.exemplars.include`
+| `true`
+| Default set by the metrics starter (overridable). Opts metric samples into carrying trace exemplars; effective when a Prometheus registry and Micrometer Tracing are both present.
+|===
+
+== Design notes
+
+* **Micrometer Observation is the abstraction.** The framework does not define its own recorder SPI — one `Observation` already feeds metrics and traces, and the backend is chosen by the application's dependencies. Adding OpenTelemetry vs. Brave is a classpath choice, not a framework change.
+* **Full coverage, safe pointcut.** The aspect uses a static `@within(@Observed)` pointcut (so it never tries to proxy `final` infrastructure beans, which a `@target` pointcut would), and the generator re-declares each operation as a delegating override so the inherited default-interface CRUD methods become matchable — covering the whole read / write / filtered / bulk surface.
+* **Convention in one place.** Span naming and tagging live in a single `FrameworkObservationConvention` bean. Adjusting the policy is one file; every observed entity picks it up.
+* **No metric-name explosion.** The metric name is the fixed `ultima-nexus.crud`; entity and operation are low-cardinality tags, so the metric-name set stays at exactly one.
+* **Two selection axes.** Per-entity selection is a compile-time concern via `@Observed(operations = ...)` (the generator only weaves the selected operations); global selection is a runtime `ObservationPredicate` concern via `ultima-nexus.observability.operations` or a custom predicate bean (no recompile). They compose — woven per entity, recorded globally.
+
+== See also
+
+* xref:annotations.adoc[Annotations] — the full `@Observed` attribute reference
+* xref:cache.adoc[Caching (`@Cached`)] — cache observations (hits / misses / evictions) propagate through the same observation surface and surface as `framework.entry` / `framework.exit` records via the single `LoggingObservationHandler`
+* xref:generated-code.adoc[Generated Code] — the complete shape of a generated service

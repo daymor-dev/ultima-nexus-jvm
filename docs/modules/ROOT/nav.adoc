@@ -1,10 +1,30 @@
-* xref:requirements.adoc[]
-* xref:quickstart.adoc[]
-* xref:installation.adoc[]
-* xref:relationship.adoc[]
-* xref:testing.adoc[]
-* xref:configuration.adoc[]
-* xref:modules.adoc[]
-* xref:examples.adoc[]
-* xref:reflection.adoc[]
-* xref:lombok.adoc[]
+.Getting Started
+* xref:index.adoc[Overview]
+* xref:quickstart.adoc[Quick Start]
+* xref:installation.adoc[Installation]
+* xref:bom.adoc[Bill of Materials]
+
+.Concepts
+* xref:architecture.adoc[Architecture]
+* xref:modules-overview.adoc[Modules]
+* xref:annotation-processors.adoc[Annotation Processors]
+* xref:annotation-topology.adoc[Annotation Topology]
+
+.Guides
+* xref:configuration.adoc[Configuration]
+* xref:configuration-inventory.adoc[Configuration Surface Inventory]
+* xref:testing.adoc[Testing]
+* xref:isolated-projects.adoc[Isolated Projects]
+* xref:postgres-test-containers.adoc[Postgres Test Containers]
+* xref:multiplatform-client.adoc[Multiplatform Client]
+* xref:multiplatform-account.adoc[Multiplatform Account Client]
+* xref:multiplatform-frontend.adoc[Multiplatform Frontend]
+* xref:multiplatform-shell.adoc[Multiplatform Application Shell]
+* xref:frontend-messages.adoc[Frontend Messages and Languages]
+* xref:translations.adoc[Translations for Multiplatform Clients]
+* xref:frontend-appearance.adoc[Light and Dark Appearance]
+* xref:native-image.adoc[Native Image]
+* xref:examples.adoc[Examples]
+
+.Help
+* xref:faq.adoc[FAQ]

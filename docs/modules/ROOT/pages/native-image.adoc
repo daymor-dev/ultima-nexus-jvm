@@ -1,0 +1,349 @@
+= Native Image
+:description: Build GraalVM native images with Ultima Nexus JVM for instant startup and minimal memory.
+
+Ultima Nexus JVM has first-class support for GraalVM native-image compilation.
+Because the framework uses annotation processors instead of reflection, native image builds work with minimal additional configuration.
+
+== Why Native?
+
+Startup has four levels, not two, and they build on one another. Measured on a
+reactive application (WebFlux + R2DBC + DSL-JSON) against PostgreSQL, three runs
+per level:
+
+[cols="2,1,1,2"]
+|===
+| Mode | Startup | Memory | Artefact
+
+| JVM, reflective
+| 4.19s
+| 632 MB
+| 66 MB jar
+
+| JVM + Spring AOT (`spring.aot.enabled=true`)
+| 3.38s
+| 551 MB
+| 66 MB jar
+
+| JVM + Spring AOT + JVM AOT cache (`aotRun`)
+| 1.79s
+| 560 MB
+| jar + 81 MB cache
+
+| Native image (`nativeCompile`)
+| 0.14s
+| 142 MB
+| 129 MB binary
+|===
+
+Spring AOT alone is the smallest step: it replaces reflective bean definitions
+with generated code, but the JVM still loads and links every class. The JVM AOT
+cache is what roughly halves startup, because that class loading was the real
+cost — and the two multiply, which is why both are enabled together. A native
+image is a different category rather than a further step: there is no JVM to
+boot. Its costs are a multi-minute build and a closed world, so the levels above
+it stay useful when either matters.
+
+Your own numbers will differ with context size; the shape of the progression is
+what transfers.
+
+Native images are ideal for:
+
+* **Cloud-native**: Faster container scaling, lower cloud costs
+* **Serverless**: Cold start times under 200ms
+* **CLI tools**: Instant execution without JVM overhead
+* **Edge computing**: Minimal resource footprint
+
+== Gradle Configuration
+
+Use the native application bundle plugin:
+
+.build.gradle.kts
+[source,kotlin]
+----
+plugins {
+    alias(libs.plugins.ultimanexus.jvm.bundle.spring.boot.native.complete.application)
+}
+----
+
+This plugin alias bundles:
+
+* **GraalVM native build tools** -- the `native-image` Maven/Gradle plugin for AOT compilation
+* **Spring Boot AOT processing** -- converts bean definitions, configuration properties, and conditional evaluations into generated code
+* **All Ultima Nexus framework modules** -- domain, application, adapter, infrastructure, and configuration layers
+
+== Building a Native Image
+
+Two ways to build, and the container is the one to reach for first.
+
+=== As a container (no local GraalVM needed)
+
+[source,bash]
+----
+./gradlew nativeImage
+----
+
+This packages the application as an OCI image through Cloud Native Buildpacks.
+The buildpack supplies the GraalVM toolchain inside the build container, so a
+Docker daemon is the only requirement -- there is nothing to install, and the
+toolchain is never the stale one that happens to be on the machine.
+
+Run it like any other image:
+
+[source,bash]
+----
+docker run --rm -p 8080:8080 my-app:1.0.0
+----
+
+Override the coordinates when the defaults do not fit:
+
+[source,kotlin]
+----
+nativeImageConfig {
+    imageName = "registry.example.com/my-app"
+    tag = "1.0.0"
+}
+----
+
+=== As a local binary
+
+[source,bash]
+----
+./gradlew nativeCompile
+./build/native/nativeCompile/my-app
+----
+
+This one *does* need a GraalVM JDK on the machine, and a recent one: the
+reachability metadata repository is versioned against the GraalVM release, and
+an installation older than the metadata fails the build before compiling
+anything, with:
+
+----
+... provides a reachability-metadata schema, but your GraalVM installation
+at ... does not. Please update your GraalVM installation to a newer version.
+----
+
+It means the toolchain, not the code — update to the current release in your
+line and build again. The container path has no such coupling.
+
+=== Memory
+
+The closed-world analysis holds the whole reachable graph in memory, and *each
+compiler thread carries its own share of it*. Memory and thread count multiply,
+so both are capped by default -- 5 GB across 4 threads, on both the container
+and local paths:
+
+[source,kotlin]
+----
+graalvmNativeConfig {
+    maxMemory = "5g"
+    buildParallelism = 4
+}
+----
+
+Raising `maxMemory` alone can make things **worse**. The heap is reserved up
+front, and what remains has to cover the JVM's own overhead plus every thread:
+on a 10 GB / 16-core machine, `8g` across 16 threads is killed sooner than `5g`
+across 4. Raise the ceiling on a machine with real headroom, and raise the
+thread count with it only if the memory is there.
+
+Too little does not degrade gracefully either -- the compiler is killed part-way
+through and the build reports only exit code 137, after many minutes. If a
+native build dies late with no error message, these two settings are the first
+thing to check.
+
+NOTE: Native compilation typically takes 5-25 minutes for a Spring Boot application, depending on the number of modules and the machine's available memory. It is far slower than a JVM build -- worth running in CI or before a release rather than on every change.
+
+== Why Annotation Processors Help
+
+Most GraalVM native-image challenges come from reflection:
+
+* Classpath scanning at startup
+* Dynamic proxy generation
+* Reflective bean creation
+
+Ultima Nexus avoids all of these by generating plain Java code at compile time. The native-image compiler sees concrete classes and direct method calls — no special configuration needed.
+
+== Spring Boot AOT
+
+When building for native, Spring Boot's AOT (Ahead-of-Time) processing converts:
+
+* Bean definitions into generated code
+* Configuration properties into type-safe accessors
+* Conditional evaluations into compile-time decisions
+
+The Ultima Nexus Gradle plugin `feature.spring-boot-aot` configures this automatically.
+
+== Runtime Hints
+
+A handful of framework features read their own runtime-retained annotations
+reflectively at request time — for example the observation convention inspects
+`@Logged`, the error mapper reads `@ProblemType`, the deprecation interceptor
+reads `@DeprecatedApi`, the idempotency filter reads `@Idempotent`, and the
+rate-limit interceptor and web filter read `@RateLimited`. GraalVM
+cannot infer these reflective reads by static analysis, so each affected module
+ships a small `org.springframework.aot.hint.RuntimeHintsRegistrar` that declares
+the annotation type (and its attribute methods) reachable.
+
+A second group covers **resources rather than reflection**. Several features
+load a file through a path built at run time — the audit-history, data-privacy,
+saga-log and webhook stores each apply an idempotent schema script named by a
+`classpath:` location, and the htmx frontend resolves its templates from a view
+name and its text from a message basename. A native image includes only the
+resources it is told about, and a path assembled at run time is invisible to the
+closed-world analysis, so the owning module registers each one. The text bundle
+is registered as a pattern, so a translation added beside it is included too.
+
+These registrars are **co-located with the feature that performs the reflective
+read or the resource load** and wired through that module's
+`META-INF/spring/aot.factories`, so the hints are contributed only when the
+feature is actually on the classpath — an application that does not depend on
+the cache or OpenAPI modules never carries their hints. No registrar enumerates your entities, DTOs, or controllers:
+generated code is plain component-scanned Java that Spring Boot's own AOT
+processing already makes reachable.
+
+You therefore need **no manual hints** for the framework or your generated code.
+If your own application performs reflection that GraalVM cannot see (for example
+binding JSON outside a `@RestController`, via `RestClient` or `RestTemplate`),
+use Spring's `@RegisterReflectionForBinding` on the relevant bean, exactly as you
+would in any Spring Boot native application.
+
+== Testing Native Images
+
+Use `@SpringBootTest` with the native profile to verify your application works correctly after AOT processing:
+
+[source,bash]
+----
+./gradlew nativeTest
+----
+
+== Persistence Backend Matters
+
+Every archetype builds a native image. Which persistence backend your entities
+use decides how much of that readiness comes from upstream and how much the
+framework supplies.
+
+**JPA / Hibernate** (the classic archetypes) has first-class native support:
+Hibernate ships its own native-image support, Spring Boot's AOT processing
+covers the mapping, and the combination is regression-tested upstream.
+
+**R2DBC** (the reactive and performance archetypes) ships AOT processing and
+GraalVM reflection hints from Spring Data itself, so the mapping layer is
+covered upstream rather than by community metadata. The rough edge is
+configuration rather than mapping: a reactive connection URL that resolves on
+the JVM can fail in the image with "Failed to determine a suitable R2DBC
+Connection URL", because the driver is discovered through the service loader.
+Register the driver provider explicitly when that happens.
+
+Check the frozen-condition case first, though. The same message appears -- and
+appears far sooner, on a plain AOT run rather than only in an image -- when the
+URL is supplied by a service connection instead of being configured. See
+<<A Service-Connection-Only Datasource Is Not AOT-Ready>>.
+
+**jOOQ** (opt-in per entity with `@PersistJooq`, through
+`starter-spring-persistence-jooq`) works in a native image, and the framework
+ships what makes it work -- you do not configure anything.
+
+Its vendor does not support native image in any edition, and its tracking
+issues are closed as unactionable, so the necessary configuration is the
+framework's to carry. `starter-spring-persistence-jooq` bundles it: a
+`native-image.properties` inside the jar declaring
+`--initialize-at-build-time=org.jooq`.
+
+That policy is not a preference, and the opposite one does not work.
+`SQLDataType` fills its type registry from a static initialiser that loads all
+fourteen dialect data-type classes **by name**, inside a `catch (Exception)`.
+All fourteen ship in the jar, but nothing references them statically -- so the
+closed-world analysis treats them as unreachable and removes them. The lookup
+then raises `MissingReflectionRegistrationError`, which extends `Error` rather
+than `Exception`, so the catch does not apply: it escapes mid-initialisation and
+leaves the registry half built. The failure surfaces much later as a
+`NullPointerException` inside a hash map, naming neither the dropped class nor
+the real cause.
+
+Initialising at build time runs that sequence during the build, where every
+dialect class is still on the classpath and no reflective lookup is needed, and
+snapshots the completed registry into the image. This is the same policy
+Micronaut and Quarkus apply to jOOQ. Reflection metadata alone is necessary but
+not sufficient -- it cannot express initialisation order -- and
+`--initialize-at-run-time` is the opposite of the fix, since the class is
+already run-time-initialised, which is why it fails.
+
+No archetype selects jOOQ, so this only applies to entities that ask for it by
+name.
+
+**Spring Data JDBC** (`@PersistJdbc`) has the strongest native evidence of the
+four: it carries native smoke tests in Spring's own CI (`data-jdbc-h2`,
+`data-jdbc-postgresql`), and since Spring Data 2025.1 its repositories are
+AOT-generated -- query
+implementations become compiled classes at build time, with the SQL dialect
+resolved during the build. Its limits are real, though: no many-to-many, no
+joins, no lazy loading, and `@Query` does not accept `Pageable` or `Sort`. An
+application that needs those drops to `JdbcClient` for the query in question,
+which composes with Spring Data JDBC through an ordinary repository fragment.
+
+== Conditions Freeze at Build Time
+
+The one behavioural difference worth knowing before the first build: under a
+closed world, `@ConditionalOnProperty`, `@Profile`, and `.enabled` flags are
+evaluated **while the image is built**, not when it starts. A bean whose
+property is absent at build time is not merely disabled -- it is never created,
+and no value supplied at runtime brings it back.
+
+So anything selected by a property must have that property set at build time.
+A JWT decoder gated on an issuer URI, a feature behind an `.enabled` flag, a
+bean confined to a profile: give each one a value in the image, even a
+placeholder, or it will be missing from a binary that otherwise starts
+perfectly.
+
+This is not a native-image rule. Spring AOT processing evaluates the same
+conditions at build time, so `spring.aot.enabled=true` on an ordinary JVM run
+inherits it in full -- the freeze arrives as soon as AOT is switched on, long
+before anything is compiled to a binary.
+
+=== A Service-Connection-Only Datasource Is Not AOT-Ready
+
+The case that catches people out, because it works perfectly until AOT is
+enabled: an application that declares **no** connection properties at all and
+lets Spring Boot's Docker Compose support supply them through a service
+connection at startup.
+
+That is a runtime mechanism, and AOT processing runs when no container exists.
+The connection-details bean is gated on the URL property being present, so with
+nothing set the condition evaluates false and the bean definition is never
+generated. Starting the application then fails even though Compose is running
+and the container is healthy:
+
+----
+Failed to configure a ConnectionFactory: 'url' attribute is not specified
+Reason: Failed to determine a suitable R2DBC Connection URL
+----
+
+The service connection is supplying the value, and nothing is there to receive
+it. No runtime property recovers this -- not even `SPRING_APPLICATION_JSON`,
+the highest-precedence source -- because the target bean was never generated.
+
+The fix is to declare the connection properties as placeholders:
+
+.application.properties
+[source,properties]
+----
+spring.r2dbc.url = r2dbc:postgresql://postgres:5432/database
+spring.r2dbc.username = sa
+spring.r2dbc.password = password
+----
+
+Their values do not matter and never take effect: the service connection
+overrides all three at startup exactly as before. Their presence at build time
+is the whole point -- it keeps the condition true so the bean definition is
+generated, leaving something for the real connection to be bound to.
+
+The same applies to `spring.datasource.url` for a JDBC stack, and to any other
+service connection you rely on for a property some bean is conditional on.
+
+TIP: A green functional test does not catch this. Testcontainers registers the
+connection through a `@DynamicPropertySource`/`@ServiceConnection` in the test
+context, which is a runtime mechanism too -- the tests pass while the packaged
+application cannot start. Enable `spring.aot.enabled` and run the application to
+verify.
+
+WARNING: `./gradlew nativeCompile` requires a GraalVM JDK on the machine, and one at least as new as the reachability metadata it consumes. `./gradlew nativeImage` has no such requirement -- the buildpack supplies its own toolchain -- which is why it is the recommended path.

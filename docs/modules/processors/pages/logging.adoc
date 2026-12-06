@@ -1,0 +1,177 @@
+= Structured Logging (`@Logged`)
+:description: A single Micrometer ObservationHandler subscribes to every framework or Spring Boot observation and emits structured SLF4J 2.x entry / exit / error records on the canonical per-class logger; the optional @Logged annotation overrides the runtime defaults per entity with full annotation/property parity.
+:toc:
+:toclevels: 3
+
+SLF4J 2.x structured key-value fields paired with Spring Boot 3.4+'s built-in structured-logging encoders is the 2026 standard for application logs on the JVM: a single SLF4J call feeds plain-text consoles, ECS-formatted JSON, Logstash JSON, GELF, or any custom encoder, and per-event fields become top-level JSON properties without remapping. The framework leans on Micrometer's `ObservationHandler` API: a single `LoggingObservationHandler` bean subscribes to every observation any layer of the application opens — the framework's per-CRUD-operation observations, Spring Boot's `http.server.requests` observation, custom observations registered by user code — and writes a structured entry / exit / error record to the canonical per-class SLF4J logger. The framework's once-per-request correlation-id filter always binds an `http.request.id` MDC key so every record on the same request can be stitched together regardless of which layer emitted it.
+
+== What ships
+
+`LoggingObservationHandler` is the single subscriber. It is registered automatically by `LoggingAutoConfig` when the framework's observation infrastructure (or any other `ObservationRegistry`) is on the classpath, and:
+
+* writes a `framework.entry` record on every `onStart` lifecycle callback;
+* writes a `framework.exit` record on every `onStop` callback, carrying `duration_ms` measured from the start;
+* writes a `framework.error` record on every `onError` callback, carrying the throwable as the SLF4J record's `cause`;
+* attaches the observation's low-cardinality tags as first-class structured key-value fields on every record;
+* resolves the target SLF4J logger from the intercepted target's concrete class (Spring CGLIB suffixes stripped), so the canonical `logging.level.<class.fqn>=...` property tunes verbosity per generated service exactly like every other Spring bean.
+
+Beneath the handler, **a correlation-id filter is always installed**, on either web stack. It reads the standard `X-Request-ID` header (or the trace-id portion of a W3C `traceparent`) on the way in, generates a UUID fallback when neither is supplied, binds it as the canonical `http.request.id` MDC key for the duration of the request, and echoes it back on the response `X-Request-ID` header.
+
+How it binds differs, because it has to. In a **servlet** application `MdcCorrelationIdFilter` binds the id to the request thread and clears the MDC on the way out, so a pooled thread does not leak prior-request context. In a **reactive** application there is no request thread to bind to — the request is a chain of operators Netty may run on different event-loop threads — so `ReactiveCorrelationIdFilter` puts the id on the Reactor context, the one carrier that travels with the request, and a registered `ThreadLocalAccessor` restores it into the MDC around each operator. An ordinary `log.info(...)` sees `http.request.id` either way, and there is nothing to clear on the reactive side: the context is per-request and is discarded with it. See xref:reactive.adoc[Reactive Stack].
+
+Spring Boot also auto-populates MDC with `traceId` and `spanId` when Micrometer Tracing is on the classpath; the framework's filter complements that with the `http.request.id` round-trip the caller can correlate against, and an opt-in starter adds the authenticated `user.name` MDC field — see xref:tracing.adoc[Distributed Tracing & User Correlation].
+
+== Configuration: annotation/property parity
+
+Every per-entity attribute on `@Logged` has a matching application-wide property under the `ultima-nexus.logging.*` prefix. Resolution order:
+
+. **`@Logged(attribute = ...)`** on the entity wins when the attribute was explicitly set on the annotation.
+. **`ultima-nexus.logging.<attribute>`** property is the application-wide fallback for any attribute the annotation left at its default.
+. **Built-in default** ships in the framework when neither annotation nor property is present.
+
+The runtime handler reads low-cardinality observation tags the framework convention emits from the resolved `@Logged` policy; tags appear only for attributes the user explicitly set, so the property side of the table wins for every unset attribute.
+
+[cols="1m,1,2,1m,2",options="header"]
+|===
+| `@Logged` attribute | Default | Effect | Property | Notes
+
+| `level()`
+| `LogLevel.DEBUG`
+| Level for `framework.entry` / `framework.exit` records.
+| `ultima-nexus.logging.level`
+| Error records always emit at ERROR regardless.
+
+| `arguments()`
+| `false`
+| Whether to render the rendered method-argument list on entry records.
+| `ultima-nexus.logging.arguments`
+| Argument values are rendered through the generated entity / DTO `toString` — `@Masked` fields are redacted before the value reaches the log.
+
+| `entry()`
+| `true`
+| Whether the handler emits `framework.entry` records at all.
+| `ultima-nexus.logging.entry`
+| Set to `false` for exit-only timing logs.
+
+| `exit()`
+| `true`
+| Whether the handler emits `framework.exit` records at all (with `duration_ms`).
+| `ultima-nexus.logging.exit`
+| Set to `false` to suppress timing records but keep entry / error records.
+
+| `operations()`
+| `{}` (all)
+| Restrict logging to a subset of CRUD operations (`SAVE`, `DELETE_BY_ID`, …). Empty = log every operation.
+| —
+| Convention attaches the per-observation `ultima-nexus.logging.operation-allowed` tag; handler skips records (other than `framework.error`) when the tag is `false`.
+|===
+
+There is also a master switch:
+
+[cols="2m,1,3",options="header"]
+|===
+| Property | Default | Effect
+
+| `ultima-nexus.logging.enabled`
+| `true`
+| When `false`, the entire `LoggingAutoConfig` backs off — no handler bean, no correlation-id filter, no MDC binding.
+|===
+
+=== Examples
+
+Bare `@Logged` keeps every default — DEBUG entry / exit records on every operation, no arguments:
+
+[source,java]
+----
+@GenerateStack
+@Observed
+@Logged
+public record Company(@Nullable UUID id, String name) {}
+----
+
+Production-leaning: INFO level, write-side arguments logged, read operations suppressed:
+
+[source,java]
+----
+@GenerateStack
+@Observed
+@Logged(
+    level = LogLevel.INFO,
+    arguments = true,
+    operations = { LoggedOperation.SAVE, LoggedOperation.UPDATE_BY_ID, LoggedOperation.DELETE_BY_ID })
+public record Order(@Nullable UUID id, String reference, BigDecimal total) {}
+----
+
+Application-wide property-driven defaults (no annotation needed):
+
+[source,properties]
+----
+ultima-nexus.logging.level=INFO
+ultima-nexus.logging.arguments=false
+ultima-nexus.logging.entry=true
+ultima-nexus.logging.exit=true
+logging.structured.format.console=ecs
+logging.level.com.example.api.OrderService=DEBUG
+----
+
+== Logger naming
+
+The handler resolves the SLF4J logger name from the observation's context:
+
+* When the context carries an AspectJ target (the framework's `@Observed` service observations do), the logger is named after the intercepted target's concrete class — for example `dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.CompanyService`. CGLIB-enhanced class names (with `$$` in them) fall back to the user-defined superclass so the logger name stays stable across boot cycles.
+* When the context carries no resolvable target class (Spring Boot's `http.server.requests` observation, custom application observations created with `Observation.start("…")`), the records fall through to a stable framework-wide fallback logger named `ultima-nexus.observation`.
+
+This means `application.properties` tunes verbosity using the canonical Java idiom:
+
+[source,properties]
+----
+# Silence framework records for a single entity
+logging.level.dev.daymor.ultimanexus.jvm.example.spring.crud.annotation.CompanyService=INFO
+
+# Silence the framework fallback logger
+logging.level.ultima-nexus.observation=INFO
+
+# Suppress every framework record at once via package hierarchy
+logging.level.dev.daymor.ultimanexus.jvm.example=INFO
+----
+
+== Record shape
+
+Every record carries the observation's low-cardinality tags as structured SLF4J key-value fields. For the framework's per-CRUD-operation observations the convention (`FrameworkObservationConvention`) sets three base tags: `entity`, `operation`, `layer=service`. Exit records additionally carry `duration_ms`. Error records carry the throwable as the SLF4J `cause`.
+
+A typical successful request that goes controller → service emits:
+
+[source]
+----
+ultima-nexus.observation        : framework.entry  observation="http.server.requests"  method="POST"   uri="/api/companies"
+…CompanyService                 : framework.entry  observation="ultima-nexus.crud"     entity="company" operation="save" layer="service" arguments="[Company[id=null, name=Acme]]"
+…CompanyService                 : framework.exit   observation="ultima-nexus.crud"     entity="company" operation="save" layer="service" duration_ms=2.345
+ultima-nexus.observation        : framework.exit   observation="http.server.requests"  method="POST"   uri="/api/companies" duration_ms=15.789
+----
+
+Spring Boot 3.4+'s built-in `logging.structured.format.console=ecs|logstash|gelf` encoder (or any equivalent structured-logging encoder) promotes the structured fields to top-level JSON properties without further plumbing. The xref:json-logging.adoc[JSON Logging Starter] ships an opt-in module that flips that encoder on (ECS by default) when added to the build — no `logback-spring.xml`, no third-party encoder dependency.
+
+== Composition with `@Observed`
+
+The framework's `@Observed` annotation (covered in xref:observability.adoc[Observability]) drives the framework's per-CRUD-operation observations. The logging handler is one subscriber; metrics and tracing handlers are other subscribers; all three handlers see the same observation lifecycle. Enabling `@Observed` on an entity therefore enables structured logging on the same operations at no extra cost: the same `entity` / `operation` / `layer=service` tags appear on the metric, the span, and every framework log record.
+
+When `@Observed` is not present on an entity, no framework observation fires for its operations, so the per-CRUD-operation logging records do not appear either. The HTTP-edge `framework.entry` / `framework.exit` records still appear because Spring Boot's `http.server.requests` observation is always on.
+
+== Substituting the handler
+
+To suppress the framework's records but keep the wiring intact, register a Spring bean that overrides `LoggingObservationHandler` with a custom subclass or a no-op handler:
+
+[source,java]
+----
+@Configuration
+class LoggingOverrideConfig {
+
+    @Bean
+    LoggingObservationHandler ultimaNexusLoggingObservationHandler(ObservationRegistry registry) {
+
+        return new MyCustomLoggingHandler(registry);
+    }
+}
+----
+
+To plug in a completely different logging strategy, write your own `ObservationHandler<Observation.Context>` bean — Spring Boot's actuator-driven `ObservationRegistry` picks up any handler bean in the context. The framework's handler simply becomes one of multiple subscribers.

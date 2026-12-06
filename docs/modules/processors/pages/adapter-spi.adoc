@@ -1,0 +1,156 @@
+= Input Adapter SPI
+:description: The canonical input-adapter composition shape every generated CRUD surface follows -- an input port, a typed input Adaptable pipeline, a typed output Adaptable pipeline, and a railway-oriented terminal verb -- and how to customise the inbound and outbound wire-shape conversions.
+
+Every generated `\{Entity}InputAdapter` bridges an external interface (a Spring MVC controller) to an application-layer input port.
+It does so through a single, uniform composition shape -- the *input adapter SPI* -- so that one mental model covers `findById`, `save`, paged reads, projections, predicate-driven filtered writes, and bulk envelopes alike.
+
+== The canonical shape
+
+For each operation `xxx`, the `InputAdapterXxx` contract declares four members:
+
+[cols="1,3"]
+|===
+| Member | Role
+
+| `getInputPortXxx()`
+| Returns the application-layer input port the adapter delegates to. The port carries the use-case logic; the adapter carries only wire-shape translation.
+
+| `xxxInputAdapters() : Adaptable<IN, M, OUT>`
+| The inbound pipeline. Converts the external request shape (`IN`) into the model the input port consumes (`M`) -- for example a request DTO into the domain model, or a typed filter record into a framework `FilterRequest`.
+
+| `xxxOutputAdapters() : Adaptable<M, OUT, OUT>`
+| The outbound pipeline. Converts the input port's result (`M`) into the external response shape (`OUT`) -- for example a domain model into a `ResponseEntity`, or a model into a response DTO.
+
+| `default OUT xxx(IN in) { ... }`
+| The terminal verb. Routes the request through the input pipeline, the input port, and the output pipeline using `Adaptable.adaptProcess(...)`.
+|===
+
+The terminal verb is always the same railway-oriented routing:
+
+[source,java]
+----
+default OUT findById(final I id) {
+
+    return Adaptable.adaptProcess(id, findByIdInputAdapters(), findByIdOutputAdapters(),
+        adaptedId -> getInputPortFindById().findById(adaptedId).orElse(null));
+}
+----
+
+`adaptProcess` runs the input pipeline, hands the adapted value to the process function (the input-port call), then runs the output pipeline -- short-circuiting to the `OUT` "stop" value if any stage fails.
+This is the same `Adaptable` composition used everywhere in the adapter layer; see xref:ROOT:architecture.adoc[the architecture overview] for the layer boundaries it respects.
+
+[NOTE]
+====
+A two-input operation (`updateById`, which takes both an id and a body) uses the `BiAdaptable` / `BiToOneAdaptable` counterpart of `adaptProcess`.
+The shape is otherwise identical: two input pipelines fold into the model, one output pipeline shapes the response.
+====
+
+== Per-request parameters
+
+Some verbs need data that is neither the primary input nor part of the pipeline -- a pagination query, a parsed patch document, resolved bulk safety caps, or the requested response representation.
+These are threaded as ordinary method parameters on the terminal verb and captured by the process lambda, which keeps `xxxInputAdapters()` / `xxxOutputAdapters()` parameterless:
+
+[source,java]
+----
+default OUT findAllFiltered(final F filter, final FindAllQuery<M> query) {
+
+    return Adaptable.adaptProcess(filter, findAllFilteredInputAdapters(), findAllFilteredOutputAdapters(),
+        folded -> findModelPage(folded, query));
+}
+----
+
+Here the typed filter record `filter` flows through the pipeline (folded into a `FilterRequest`), while the pagination `query` rides along as a captured parameter.
+
+== Generated implementations
+
+The annotation processor emits the four members for every enabled operation.
+For a scalars-only `@GenerateStack` entity whose request shape equals its domain shape, the input and output pipelines are identities:
+
+[source,java]
+----
+@Override
+public Adaptable<UUID, UUID, ResponseEntity<?>> findByIdInputAdapters() {
+
+    return Adaptable.identity();
+}
+
+@Override
+public Adaptable<Company, ResponseEntity<?>, ResponseEntity<?>> findByIdOutputAdapters() {
+
+    return ResponseEntityAdapter.ok();
+}
+----
+
+For a filtered read or filtered write, the input pipeline folds the generated typed filter-request record into a framework `FilterRequest`:
+
+[source,java]
+----
+@Override
+public Adaptable<CompanyFilterRequest, FilterRequest, ResponseEntity<?>> findAllFilteredInputAdapters() {
+
+    return Adaptable.from(CompanyFilterRequest::toFilterRequest);
+}
+----
+
+When the request DTO differs from the domain model (a split DTO topology), the input pipeline runs the generated mapper instead of an identity:
+
+[source,java]
+----
+@Override
+public Adaptable<CompanyRequest, Company, ResponseEntity<?>> saveInputAdapters() {
+
+    return Adaptable.from(dtoMapper::toDomain);
+}
+----
+
+== Customising the wire-shape conversion
+
+Because the inbound and outbound conversions are first-class `Adaptable` pipelines, you can compose extra stages onto them in a hand-written adapter without touching the input port or the controller.
+This is the supported seam for cross-cutting request/response concerns:
+
+[source,java]
+----
+public class CompanyInputAdapter
+    implements InputAdapterSave<UUID, UUID, CompanyRequest, Company, ResponseEntity<?>> {
+
+    private final CompanyMapper mapper;
+
+    @Override
+    public Adaptable<CompanyRequest, Company, ResponseEntity<?>> saveInputAdapters() {
+
+        // mask a write-only field, then map to the domain model
+        return Adaptable.<CompanyRequest, CompanyRequest, ResponseEntity<?>>from(this::redactSecrets)
+            .then(Adaptable.from(mapper::toDomain));
+    }
+
+    @Override
+    public Adaptable<Company, ResponseEntity<?>, ResponseEntity<?>> saveOutputAdapters() {
+
+        return ResponseEntityAdapter.created(company -> uri(company.getId()));
+    }
+}
+----
+
+Typical compositions:
+
+* *Logging / auditing* -- a transparent stage that records the inbound payload and continues unchanged.
+* *Field masking* -- strip or redact write-only or sensitive fields before they reach the domain model.
+* *Header / metadata injection* -- enrich the outbound response on the output pipeline.
+* *Error enrichment* -- map a domain failure into a structured error body on the "stop" branch.
+
+Each stage returns an `AdaptableResult` that either continues with the converted value or stops early with the `OUT` value, so a stage can reject a request (fail fast) by returning a stop result.
+
+== Why the uniform shape matters
+
+Holding every input adapter to the same four-member shape gives the framework three properties:
+
+. *One mental model.* Reading any generated adapter -- read, write, projection, filtered, or bulk -- you know exactly where the port call, the inbound conversion, and the outbound conversion live.
+. *Composable customisation.* Cross-cutting concerns attach to the input or output pipeline uniformly, instead of each operation inventing its own override hook.
+. *Layer integrity.* The adapter does only wire-shape translation; the use-case logic stays in the input port, and HTTP transport stays in the controller. Dependencies still point inward.
+
+== See also
+
+* xref:generated-code.adoc[Generated Code] -- the full set of generated stack classes.
+* xref:dto-topology.adoc[DTO Topology] -- how request/response DTOs drive the input/output pipelines.
+* xref:bulk-operations.adoc[Bulk &amp; Filtered-Write Operations] -- the filtered-write and envelope-bulk adapters.
+* xref:patch-strategies.adoc[PATCH Strategies] -- the multi-strategy patch input adapter.

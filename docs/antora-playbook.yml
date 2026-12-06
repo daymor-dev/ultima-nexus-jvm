@@ -1,35 +1,39 @@
 site:
-  url: https://sakura-boot.daymor.dev/
-  title: Sakura Boot
-  start_page: sakura-boot::index.adoc
+  url: https://ultima-nexus-jvm.daymor.dev/
+  title: Ultima Nexus JVM
+  start_page: ultima-nexus-jvm::index.adoc
   robots: allow
 content:
   sources:
-    - url: ./.. #https://github.com/daymor-dev/sakura-boot.git
-      branches: [ HEAD, '0.*', '!0.1.x' ]
-      start_paths:
-        - docs
-        - sakura-boot-project/*/docs
-        - sakura-boot-project/sakura-boot-test/*/docs
+    - url: ./..
+      branches: [HEAD]
+      start_paths: [docs]
+    - url: https://github.com/daymor-dev/ultima-nexus-jvm-gradle-plugins.git
+      branches: [main]
+      start_paths: [docs]
+    - url: https://github.com/daymor-dev/ultima-nexus-jvm-check.git
+      branches: [main]
+      start_paths: [docs]
 runtime:
   fetch: true
 asciidoc:
   attributes:
-    release-version: '0.1.1'
-    spring-version: '3.3.1'
-    java-version: '21'
-    mapstruct-version: '1.6.3'
+    release-version: '0.9.0'
+    spring-version: '4.0'
+    java-version: '25'
+    check-version: '0.9.0'
+    plugins-version: '0.9.0'
 ui:
   bundle:
-    url: ./antora-ui-sakura-boot/build/ui-bundle.zip
+    url: ./antora-ui-ultima-nexus/build/ui-bundle.zip
     snapshot: true
 output:
   dir: ./build/documentation
   destinations:
+    - provider: fs
     - provider: archive
-      path: ./build/documentation/documentation.zip
+      path: ./build/documentation/site.zip
 antora:
   extensions:
     - require: '@antora/lunr-extension'
       index_latest_only: true
-

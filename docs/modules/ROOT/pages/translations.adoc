@@ -1,0 +1,232 @@
+= Translations for Multiplatform Clients
+:toc: left
+:toclevels: 3
+
+A Kotlin Multiplatform client says the same things the server says, in the same languages, from the same files.
+The `messages_<language>.properties` bundles an application already ships to its server are the single source of truth; the build turns them into typed words and lookup tables for `commonMain`, checks every language for missing keys, and the runtime changes language while the app runs.
+Nothing is written by hand on the Kotlin side.
+
+== The Pipeline
+
+[source]
+----
+messages.properties          (default language: declares every key and its text)
+messages_fr.properties       (a translation: must have every key)
+messages_ja.properties
+        │   annotation processor, at compile time of the server module
+        ▼
+<package>/Translations.kt    one object: the tables of every language, as map literals
+<package>/<Group>Word.kt     one enum per group of keys, e.g. LibraryWord, PlayerWord
+        │   commonMain of the multiplatform module
+        ▼
+ProvideUiText(Translations.catalogue, languageState) { ... }
+uiText(LibraryWord.TITLE)    uiText(HistoryWord.PLAYS, 3)    uiPlural(HistoryWord.PLAYS, 3)
+----
+
+No reflection and no lookup by an enum's name: a word carries its key as a literal, so an Android release build (where R8 renames enum constants) behaves exactly like a debug build.
+
+== The Design Decisions
+
+=== Properties files, not platform resources
+
+*Checked (November 2026):* Compose Multiplatform string resources (kotlinlang.org, "Using multiplatform resources") support plurals with the six CLDR quantities, but in Android's `strings.xml` format with `%1$d` placeholders, through a Gradle plugin and a generated `Res` class; the page does not describe changing the language while the app runs, which is why apps build their own.
+That is a second source of truth next to the server's `.properties` files, and a second placeholder syntax for the same sentence.
+This pipeline keeps the one format the server already reads, and does not depend on the resources plugin, so a module that cannot apply it (a library such as the generated client) can still use it.
+
+=== Placeholders: `\{0}`, not ICU
+
+The syntax is the subset of `java.text.MessageFormat` that the server and the client read identically: `\{0}`, `\{1}`, ... and a doubled apostrophe (`''`) for a literal one.
+ICU MessageFormat (and MessageFormat 2, the 2025 Unicode standard) would put plural logic inside the value, but Spring's `MessageSource` on the server cannot read it, so one value could not serve both; a plural is therefore expressed in the key instead (next section).
+Arguments are written with `toString()`: a number that must read `1 234` in French and `1,234` in English is formatted by the caller, because no number formatter is common to every Kotlin target.
+
+The build refuses what would be read differently on the two sides:
+
+* a `{` that is not `\{0}`, `\{1}`, ... (`{0,number}` is not supported);
+* a lone apostrophe in a message that has a placeholder (`MessageFormat` reads it as the start of quoted text and swallows the placeholder; write `l''ajout de \{0}`).
+
+=== Plurals: one key per form
+
+*Checked (November 2026):* the Unicode CLDR language plural rules chart (unicode.org/cldr/charts/latest/supplemental/language_plural_rules.html).
+A plural message is a family of keys ending in a CLDR category:
+
+[source,properties]
+----
+sample.history.plays.one={0} play
+sample.history.plays.other={0} plays
+----
+
+`\{0}` is the count.
+The family becomes one word (`HistoryWord.PLAYS`), and `uiPlural(HistoryWord.PLAYS, 3)` picks the form of the language in use.
+`other` is required in every language.
+Each language must also provide the other forms its rules use for a whole count below a million:
+
+[cols="2,3"]
+|===
+| Languages | Forms the bundle must have
+
+| `ja`, `zh`, `ko`, `vi`, `th`, `id`, `ms` | `other`
+| `en`, `de`, `nl`, `sv`, `nb`, `da`, `fi`, `hu`, `tr`, `el`, `bg`, `ca`, `eu`, `fr`, `pt`, `es`, `it` | `one`, `other`
+| `cs`, `sk` | `one`, `few`, `other`
+| `ru`, `uk`, `pl` | `one`, `few`, `many`, `other`
+| `ar` | `zero`, `one`, `two`, `few`, `many`, `other`
+|===
+
+French, Portuguese, Spanish and Italian also have `many`, which CLDR uses only for whole millions; it is optional and falls back to `other`.
+A count is a whole number (`Long`); fractions are formatted by the caller.
+A language whose rules are not in this table fails the build when the bundles contain a plural message, with a message saying where to add them, instead of silently showing the wrong form.
+
+NOTE: A key is a plural family only when it has an `.other` form, so an ordinary key such as `player.repeat.one` beside `player.repeat.all` stays an ordinary key.
+The one reserved name is `.other`: do not end an ordinary key with it.
+
+=== Missing keys fail the build
+
+The default bundle declares every key.
+Each other language is checked against it, and the build fails with the whole list at once:
+
+[source]
+----
+error: Translation: fr: missing 2 key(s): sample.library.sort, sample.library.sort.title
+error: Translation: ja: key(s) the default bundle does not declare: sample.libary.title
+error: Translation: ja: placeholders differ from the default bundle in: sample.library.rename
+error: Translation: ru: plural 'sample.history.plays' lacks the form(s) [few, many]
+----
+
+Keys under `ultima-nexus.` are the framework's own; a language may add or reword them without the default bundle declaring them.
+While a language is being written, `-Aultimanexus.kmp.translations.check=warn` turns the errors into warnings, and the Kotlin is still generated; a missing key then falls back at runtime, as below.
+
+=== Default language and the fallback chain
+
+The default bundle's language is `en` unless `ultimanexus.kmp.translations.default` says otherwise.
+A word is looked up in the language in use (`fr-CA` tries `fr-CA`, then `fr`), then in the default language, then the English text the word carries.
+So a half-translated language, or a language the device asks for that the app does not ship, reads correctly in the default language rather than as a blank or a key.
+
+=== Switching language while the app runs
+
+`ProvideUiText` derives the resolver from the language and provides it through `LocalUiText`.
+`LanguageState` (persisted choice, platform default, endonym menu) already exists; reading its flow in `ProvideUiText` means choosing another language recomposes every screen that reads a word, the generated ones included, with no restart.
+
+=== Security and failure behaviour
+
+* The bundles are read from the build's own source tree at compile time; nothing is read at runtime and no file name or key comes from a user.
+* A translation is data, never code: values are written into Kotlin string literals with `\`, `"`, `$` and control characters escaped, so a value cannot inject Kotlin.
+* The runtime is total: a missing key, a placeholder without an argument or an unknown language returns text, never throws.
+* Generated files carry a banner; stale `<Group>Word.kt` files of a removed group are deleted only when they carry it.
+
+== The Words
+
+A key is `<namespace>.<group>.<name>`.
+The group becomes the enumeration and the name the constant:
+
+[cols="2,2"]
+|===
+| Key | Word
+
+| `sample.library.title` | `LibraryWord.TITLE`
+| `sample.library.noResults` | `LibraryWord.NO_RESULTS`
+| `sample.library.sort.title` | `LibraryWord.SORT_TITLE`
+| `sample.history.plays.one` / `.other` | `HistoryWord.PLAYS` (one plural word)
+| `sample.title` | `GeneralWord.TITLE`
+|===
+
+Two keys that would become the same constant (`noResults` and `no.results`) fail the build and name both.
+A word has `text` (the default language's text, for a plural word its `other` form) and `messageKey`.
+Each enum implements `UiWord`, so one accessor reads them all.
+
+== Using It
+
+=== The server module
+
+The processor runs in the compilation of the module that holds the bundles and writes next to the other generated multiplatform sources (`ultimanexus.kmp.output`, see xref:multiplatform-client.adoc[the multiplatform client]):
+
+[source,kotlin]
+----
+abstract class TranslationArguments : CommandLineArgumentProvider {
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val bundles: ConfigurableFileCollection
+
+    @get:Internal abstract val directory: DirectoryProperty
+
+    @get:Input abstract val kotlinPackage: Property<String>
+
+    override fun asArguments(): Iterable<String> =
+        listOf(
+            "-Aultimanexus.kmp.translations=${directory.get().asFile}",
+            "-Aultimanexus.kmp.translations.package=${kotlinPackage.get()}",
+        )
+}
+
+tasks.named<JavaCompile>("compileJava") {
+    options.compilerArgumentProviders.add(
+        objects.newInstance<TranslationArguments>().apply {
+            directory.set(layout.projectDirectory.dir("src/main/resources"))
+            bundles.from(fileTree("src/main/resources") { include("messages*.properties") })
+            kotlinPackage.set("com.example.app.i18n")
+        }
+    )
+}
+----
+
+The bundles are declared as inputs so that editing one regenerates the Kotlin; their location is not an input, so the build cache survives moving the project.
+
+[cols="2,3"]
+|===
+| Compiler argument | Meaning
+
+| `ultimanexus.kmp.translations` | Directory of the bundles. Without it nothing is generated.
+| `ultimanexus.kmp.translations.package` | Package of the generated Kotlin. Required.
+| `ultimanexus.kmp.output` | Where the Kotlin is written; the same argument the other multiplatform generators use.
+| `ultimanexus.kmp.translations.basename` | Bundle name, `messages` by default.
+| `ultimanexus.kmp.translations.default` | Language of the default bundle, `en` by default.
+| `ultimanexus.kmp.translations.name` | Name of the generated object, `Translations` by default.
+| `ultimanexus.kmp.translations.check` | `warn` to report missing keys as warnings.
+| `ultimanexus.kmp.translations.ownedWords` | Comma-separated groups (`auth`) whose enumeration the application keeps writing itself, because it carries more than a text and a key. The group's keys stay in the tables and in the key check; only the enumeration is not generated.
+|===
+
+=== The multiplatform module
+
+[source,kotlin]
+----
+val languages = remember { LanguageState(scope, Translations.catalogue.offered, preferences, platformLanguage).also { it.restore() } }
+
+ProvideUiText(Translations.catalogue, languages) {
+    LanguageMenu(language, languages.offered, languages::choose)
+    Text(uiText(LibraryWord.TITLE))
+    Text(uiText(HistoryWord.WELCOME, name))        // {0} filled
+    Text(uiPlural(HistoryWord.PLAYS, count))       // the form of the language in use
+}
+----
+
+`Translations.catalogue` is already laid over the framework's own words, so the generated screens' buttons switch language with the rest.
+Outside a composable, `catalogue.resolverFor(language).format(word, args)` and `.plural(word, count)` do the same.
+
+NOTE: The example `example-spring-multiplatform` / `example-spring-multiplatform-app` wires all of this: three bundles, the build hook above, the generated application shell with its language menu, and `TicketTranslationsTest` proving each language, a placeholder and a plural.
+
+== The Framework's Own Words
+
+The framework ships French and Japanese for every key it shows, as `ultima-nexus-messages_fr.properties` and `ultima-nexus-messages_ja.properties` beside the English `ultima-nexus-messages.properties` (the failure sentences, the `ultima-nexus.ui.*` words of the generated screens, and the operational pages).
+The server-rendered frontends resolve them through Spring's `MessageSource` with no configuration; the multiplatform runtime carries the same text as generated Kotlin (`FrameworkTranslations`), and `FrameworkTranslationsDriftTest` fails when the Kotlin differs from the bundles.
+
+IMPORTANT: These translations were written by the project's AI assistant (Claude), not by a translation service, and no native speaker has reviewed them yet.
+Some French and Japanese wording of the common words was taken from the framework's frontend example.
+A correction is welcome as a pull request to the three bundles; the generated Kotlin is then regenerated from them.
+
+An application overrides any of them in its own `messages_<language>.properties`; its entry wins.
+
+== Migrating a Hand-Written Catalogue
+
+An application that keeps its words as Kotlin enums and a `Translations` map moves over like this:
+
+. Put each English text in `messages.properties` under the key the enum already used (`sample.library.title`), a plural as `.one` and `.other` keys, and each translation in `messages_<language>.properties`.
+Keys do not change, so the server's entries are the same entries.
+. Add the build hook above. Delete the hand-written `Translations`, the word enums and the language list the generator now writes (`Translations.catalogue.offered`).
+. Replace `strings(word)` by `uiText(word)`; constants keep their names when the key's last parts spell them (`sample.library.empty.action` is `EMPTY_ACTION`).
+. Replace any hand-written build-time translation check: the processor already fails the compilation on a missing key.
+
+== Limits
+
+* Counts are whole numbers; the plural rules for fractions (`v != 0`) are not applied.
+* Typed placeholders (`{0,number}`, `{0,date}`) are refused; format values in code.
+* A language outside the plural table can be used for messages without plurals.
+* One bundle directory and one base name per module.

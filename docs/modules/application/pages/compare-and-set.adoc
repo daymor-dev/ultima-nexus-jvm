@@ -1,0 +1,174 @@
+= Compare-and-Set Writes
+:description: updateByIdIf — replace a row only while it still matches a condition, decided by the database in the statement that writes, so exactly one of two concurrent callers wins. Reactive (R2DBC) and blocking (JPA, JDBC, jOOQ).
+:toc:
+:toclevels: 3
+
+Some writes are only correct if the row is still in the state the caller saw: spending a single-use token, claiming a queued job, moving a record from one state to the next.
+Written as *read the row, check it in code, then save it*, they fail under concurrency: two callers both read the unspent token, both pass the check, and both spend it.
+
+`updateByIdIf` is the write that closes that gap.
+It replaces the row identified by an id **only while the stored row still matches a condition**, and the database — not the application — decides it, in the statement that writes.
+Exactly one of two concurrent callers gets the row back; the other learns that nothing matched.
+
+== The operation
+
+Every entity that can be updated by id and is stored in a relational database gets it on its generated service, next to `updateById`:
+
+[source,java]
+----
+FilterRequest unspent = FilterRequest.of(FilterCriterion.of("consumedAt", Operator.IS_NULL));
+
+// Reactive: emits the written token, or completes empty.
+Mono<TokenEntity> spent = ReactorFlow.toMono(
+    tokenService.updateByIdIf(id, unspent, token.toBuilder().consumedAt(now).build()));
+
+// Blocking: the written token, or empty.
+Optional<Token> spent = tokenService.updateByIdIf(id, unspent, token.withConsumedAt(now));
+----
+
+The condition is a `FilterRequest` — the same typed filter the read endpoints use — so any criterion an entity can be filtered by can guard a write: a column that is still null, a state that is still `PENDING`, a counter that is still below a limit.
+An empty `FilterRequest` only requires the row to exist.
+
+The answer has two outcomes, not three:
+
+[cols="1,3"]
+|===
+| The row matched
+| It now holds the replacement, and the written model is returned.
+
+| Nothing matched
+| The row is absent, or no longer matches. Nothing was written; the result is empty.
+|===
+
+"Absent" and "changed" are deliberately one answer.
+By the time a caller could tell them apart, the answer may already have changed again; what the caller can act on is that its write did not happen.
+
+== How it is decided
+
+On R2DBC and jOOQ it is a single statement:
+
+[source,sql]
+----
+UPDATE token SET note = ?, consumed_at = ?, … WHERE id = ? AND consumed_at IS NULL
+----
+
+The number of rows it changed is the answer.
+The database serialises two such statements on the same row, and the second one re-evaluates its condition against the row the first one wrote, so it no longer matches.
+On JPA the row is loaded with `WHERE id = ? AND <condition>` under a pessimistic write lock inside the service's transaction and then written; the lock is held until commit, so a second caller waits and then finds no matching row.
+On JDBC the row is locked the same way, with a `SELECT … FOR UPDATE` carrying the condition, and then written through Spring Data JDBC's update, so its conversions, callbacks and `@Version` apply.
+
+Every writable column is written, as `updateById` writes it: the id and insert-only columns are left alone, and each value goes through the mapping its property declares.
+
+=== Versioned entities
+
+For an entity with a version (`@EntityConfig(versioned = true)`), the stored version must also equal the version the replacement carries, and the row is written with the next version — as an optimistic-locking update does.
+A replacement built from a stale read therefore never matches, and the version the ETag is built from never moves backwards.
+
+== Writing only the fields you name
+
+`updateByIdIf` writes every writable column back.
+That is the right write when the caller holds the whole truth about the row, and the wrong one when it only wants to change one thing: a conditional state change built from a read also writes back the other columns as the read saw them, so an edit of any of them that happened in between is lost.
+Revoking a token, setting a first password, relabelling a voucher: each changes one column, and none of them has a reason to touch the rest.
+
+`updateFieldsByIdIf` is the same compare-and-set with the columns named.
+Next to `updateByIdIf` on every generated service that offers it:
+
+[source,java]
+----
+FilterRequest live = FilterRequest.of(FilterCriterion.of("revokedAt", Operator.IS_NULL));
+
+// Reactive: the row as stored after the write, or empty.
+Mono<TokenEntity> revoked = ReactorFlow.toMono(tokenService.updateFieldsByIdIf(id, live,
+    TokenEntity.builder().revokedAt(now).build(), Set.of("revokedAt")));
+
+// Blocking.
+Optional<Token> revoked = tokenService.updateFieldsByIdIf(id, live, token.withRevokedAt(now), Set.of("revokedAt"));
+----
+
+The reactive example's `POST /vouchers/\{id}/relabel` is this write: it sets the voucher's code from a request that never read the voucher, so a redemption spending the balance at the same moment is not undone by it.
+
+The model only has to carry the named fields, so a caller that never read the row can build one holding nothing else.
+The condition, the two outcomes (written, or nothing matched) and the guarantee that exactly one of two concurrent callers wins are those of `updateByIdIf`; so is everything the write goes through, listed below.
+The one difference in the answer: the written row is read back and returned whole, because the caller did not write most of it and so cannot know it.
+
+[cols="1,3"]
+|===
+| R2DBC, jOOQ
+| One `UPDATE token SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`: the columns not named are not in the statement. The row is read back once the statement matched.
+
+| JPA
+| The row is locked and loaded as for `updateByIdIf`, and only the named attributes are copied onto the managed row before the flush, so dirty checking updates just those columns.
+
+| JDBC
+| The row is locked as for `updateByIdIf`, read under the lock, the named properties are copied onto it and it is written through Spring Data JDBC's update, so conversions and callbacks apply.
+|===
+
+What may be named: a scalar property of the entity — the property names the filters use.
+These are refused with an `IllegalArgumentException` (or, through the service, an `InvalidInputException`) before anything is written:
+
+* an empty selection, or a name the entity does not have;
+* the identifier, and the version, which the store advances itself;
+* a column the store only inserts, an association or a collection — those change through a replacement, which resolves and checks their references;
+* on a `@StateMachine` entity, the state property: a write by field name never reaches the replacement hook that keeps the stored state, so the state is declared the server's, and it still moves only through its transitions.
+
+For a versioned entity the stored version must equal the version the model carries (when it carries one) and the write advances it, exactly as for `updateByIdIf`: a model built from a stale read never matches.
+The write guards see the model as an update, in the transaction, before the store.
+A `@Cached` entity evicts the row; an `@Events` entity publishes its `Updated` event with the row as stored, only when a row was written; a row-owned entity adds the caller's writable scope to the condition in the same statement.
+The replacement hook `prepareUpdate` is not run, since it carries server-managed values over a whole replacement.
+
+A reference cannot be named on JPA (an association) or jOOQ (a foreign key is not one of the plain columns it sets); on R2DBC and JDBC the references the model carries are checked readable, as for any write of the entity.
+
+== Everything else a write does
+
+`updateByIdIf` is a full replacement that happens to be conditional, so it goes through everything `updateById` goes through (and `updateFieldsByIdIf` through the same, except where the section above says otherwise):
+
+* **Server-owned values** are prepared first. A `@StateMachine` entity keeps its stored state, so its state still changes only through its transitions — a condition cannot be used to jump a state machine.
+  The transitions themselves are compare-and-set writes on the stored state: see xref:processors:statemachine.adoc#concurrent-transitions[Concurrent transitions].
+* **Write guards** (xref:write-guards.adoc[Write guards]) see it as an update and can veto it.
+* **Transactions**: it runs in the service's own transaction, with the preparation and the guards.
+* **Caching**: a `@Cached` entity evicts the row on a conditional write, whether or not it matched.
+* **Domain events**: an `@Events` entity publishes its `Updated` event only when a row was written. A write that matched nothing announces nothing.
+* **Row ownership**: on an `@OwnedBy` entity the caller's writable scope joins the condition in the same statement, so a row the caller may only read — or not see at all — never matches, and the answer does not reveal that it exists. A call that states no scope reaches no row.
+
+Spring Data's entity callbacks do not run for the R2DBC write, because it is a statement rather than an entity save; on JPA and JDBC the write is an entity save and they do.
+Values the server owns belong in the model — or in the service's write preparation — before the write.
+
+== Where it is offered, and where it is not
+
+Both writes are offered together, on the same surfaces: wherever `updateByIdIf` is offered, so is `updateFieldsByIdIf`.
+
+[cols="2,1,3"]
+|===
+| Surface | Offered | Why
+
+| Generated service (both stacks)
+| Yes
+| The operation is a programmatic port: it is how server code — a token redemption, a job worker, a workflow step — makes a race-free decision.
+
+| R2DBC, JPA, JDBC, jOOQ stores
+| Yes
+| A relational store can decide a condition in the statement that writes.
+
+| HTTP-client, messaging, AI and notification outputs
+| No
+| A store-free backend has no row to compare against; its entities get no `updateByIdIf`.
+
+| A relational store with a store-keeping side effect (`@Enrich`, `@CallHttp`, store-keeping messaging or notification), or a hand-written base type
+| Not yet
+| The side effect runs around `updateById` only; running it around a conditional write, only when a row matched, is not generated yet. Use `updateById`, or split the side effect into an event listener.
+
+| REST, GraphQL, gRPC, messaging, CLI inputs
+| No
+| An arbitrary server-side condition is business logic, not a transport operation. Clients already have the standard conditional replacement: `PUT` with `If-Match` against the entity's version (see xref:processors:etags.adoc[Conditional requests]).
+
+| Frontend
+| No
+| The screens edit a row with `If-Match` like any other client; the conditional write is a server decision.
+|===
+
+== See also
+
+* xref:ports.adoc[Ports]
+* xref:write-guards.adoc[Write guards]
+* xref:background-jobs.adoc[Background jobs]
+* xref:processors:reactive.adoc[Reactive stack]

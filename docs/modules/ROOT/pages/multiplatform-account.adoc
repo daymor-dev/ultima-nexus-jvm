@@ -1,0 +1,143 @@
+= Multiplatform Account Client
+:description: Sign people in from Android, iOS, desktop and the browser with the local account module: routes, a session that renews itself, a claims accessor and a hook for when the session ends.
+
+The `kmp-account` module is the client of the local account module.
+It holds no screens: it is what a sign-in screen, a settings screen and a navigation gate are written against, and it is the same code on every target the shared source set compiles to.
+
+It adds four things to the xref:multiplatform-client.adoc[multiplatform client runtime]:
+
+* `AccountClient`, every route of the module as a suspending function.
+* `AccountSession`, which keeps the tokens, renews them and tells you when the session ends.
+* `AccountClaims`, the claims of the access token for display.
+* `SessionEndedListener` and `AccountSessionState`, the hook and the state a navigation gate observes.
+
+== Wiring It
+
+The session needs the routes twice.
+The routes that issue tokens (sign-in, refresh, sign-out) go through a transport with no credentials; the rest go through one that carries the session's.
+They must be two transports: a refresh sent through a client that waits on the credentials waits on itself.
+
+[source,kotlin]
+----
+val urls = mapOf(AccountClient.DEFAULT_SERVICE to "https://api.example.com")
+
+val session = AccountSession(
+    anonymous = AccountClient(KtorClientTransport(kmpHttpClient(engine()), urls), basePath = "/api/auth"),
+    authenticated = { credentials ->
+        AccountClient(
+            KtorClientTransport(kmpHttpClient(engine(), credentials = credentials), urls),
+            basePath = "/api/auth",
+        )
+    },
+    store = platformTokenStore(),
+    listener = { reason -> navigator.toSignIn(reason) },
+)
+
+session.restore()
+session.keepRenewed(applicationScope)
+----
+
+`basePath` is where the server mounts the module (`ultima-nexus.account.web.path`, default `/auth`).
+The same `session.credentials` can authenticate the generated clients of the rest of the API: build a `kmpHttpClient` with it and every call carries the access token and is renewed the same way.
+
+== What The Session Does
+
+[cols="1,3"]
+|===
+| Call | Behaviour
+
+| `signIn(username, password)`
+| Stores the pair and returns the claims. Refused while somebody is signed in, so no server session is orphaned.
+
+| `restore()`
+| Run once at launch. Renews a due token. A refusal from the server leaves the state signed out and tells the listener; a server that could not be reached leaves the person signed in on the held tokens, so the application opens offline.
+
+| `keepRenewed(scope)`
+| Renews shortly before the access token expires, so no request waits for a refresh. A failed attempt is retried after a wait that doubles from five seconds to one minute. Waits for the next sign-in while nobody is signed in.
+
+| `reauthenticate(password)`
+| Proves the password again; keeps the refresh token and replaces the access token with one whose `auth_time` is now.
+
+| `changePassword`, `setFirstPassword`
+| Store the fresh pair the server answers. The server ends every other session.
+
+| `adopt(tokens)`
+| Takes over a pair this session did not issue: the answer of a federated sign-in callback or of a provider step-up. Validated before anything is stored (a readable access token with a subject, not expired, a lifetime above the renewal skew and at most one day, a refresh token unless `cookieSession`); a refused call changes nothing. Takes the lock renewals take, so a renewal on the wire cannot overwrite the adopted pair. Tells the listener nothing, because no session ended. Refused while a different account is signed in.
+
+| `signOut()`
+| Signs this device out first, then asks the server. A server that cannot be reached cannot keep the person signed in; its failure is raised afterwards.
+
+| `signOutEverywhere()`, `deleteAccount()`
+| Sign out once the server has confirmed.
+|===
+
+The routes that issue or invalidate a session are not public on `AccountClient`; they are reached through the session so that no call can leave a spent refresh token on the device.
+The others (`register`, `verifyEmail`, `forgotPassword`, `profile`, `changeUsername`, ...) are plain route calls on `session.account`.
+
+`profile().pendingEmail` (`address`, `expiresAt`, `expiry` as an instant) is present while a change of address waits for its code, so a screen restored after a restart can show the code field again and finish with `confirmEmailChange(code)`.
+It is `null` with no change pending, once the code is entered, or after it expires; `email` stays the address in force until then.
+
+=== Connected providers
+
+`session.account.providers()` lists the identities the account signs in with: `provider`, `key`, `linkedAt` (`linkedInstant`) and `removable`, which says whether removing that provider leaves another way to sign in (a password, or another provider). `session.removeProvider(provider, password)` removes it. The server wants a recent sign-in: with a `password` a stale one is answered by `reauthenticate` and one more try; without it the `STEP_UP_REQUIRED` refusal is raised, and an account with no password steps up through its provider and `adopt`s the tokens that returns. `PROVIDER_NOT_LINKED` and `LAST_SIGN_IN_METHOD` are the other refusals. A `removable` of `false` is a hint for the screen; the server decides again, atomically, when the removal arrives.
+
+=== Renewal Is Serialised
+
+Any number of requests that meet an expired access token cause one refresh.
+A refresh token is single use and a spent one revokes the whole session, so two refreshes would end the session they were meant to extend.
+A sign-out that lands while a refresh is on the wire stays a sign-out.
+
+=== When The Session Ends
+
+A refresh the server refuses ends the session once, however many calls noticed: `state` becomes `SignedOut(REFRESH_REFUSED)`, the stored tokens are cleared and the listener runs.
+The listener is called outside the lock that serialises renewals, so it may navigate or sign in again at once.
+A refresh that merely could not reach the server ends nothing and costs nothing.
+
+[source,kotlin]
+----
+when (val state = session.state.value) {
+    AccountSessionState.Unknown -> Splash()
+    is AccountSessionState.SignedOut -> SignIn(state.reason)
+    is AccountSessionState.SignedIn -> App(state.claims)
+}
+----
+
+== Reading The Claims
+
+[source,kotlin]
+----
+val claims = session.claims                 // or AccountClaims.parse(accessToken)
+if (claims?.hasRole("ADMIN") == true) showAdminEntry()
+if (claims?.authenticatedWithin(5.minutes) != true) askForThePasswordFirst()
+----
+
+IMPORTANT: The claims are read, not verified. The client holds no signing key; the server verifies the token on every call. Use the claims to decide what to show, never what a person may do.
+
+== Refusals
+
+A refused call raises a `KmpClientException`.
+`failure.accountRefusal()` names the account server's refusal (`SIGN_IN_REFUSED`, `STEP_UP_REQUIRED`, `CODE_REFUSED`, `CONFLICT`, ...) and `failure.accountReasons()` lists the rules a registration or a new password broke.
+A sign-in refusal is the same whether the username is unknown or the password wrong, and a code refusal is the same whether the code was unknown, spent or expired; the client cannot tell them apart and neither can anyone watching it.
+
+An action that needs a recent sign-in (changing the email, deleting the account) answers `STEP_UP_REQUIRED`: ask for the password, call `reauthenticate`, repeat the action.
+The client does not renew the token on that answer; the token is good.
+
+== Browsers
+
+On a browser the server keeps the refresh token in an `HttpOnly` cookie its scripts cannot read, and the sign-in answer carries the access token only.
+Create the session with `cookieSession = true`: a refresh is sent with an empty body and the browser attaches the cookie, and `restore()` continues the session the cookie holds after a reload.
+Keep the access token in memory (the default `InMemoryTokenStore`); the cookie is the persistence.
+
+== Password Managers
+
+`AccountSession(logins = ...)` and `shellSession(logins = ...)` take a `LoginKeeper`, normally the platform's `PasswordManager` from `kmp-frontend`.
+The session offers it the login after the server accepted a `signIn`, a `register`, a `resetPassword` (when the username is known) or a `changePassword` and `setFirstPassword`, and never before, so a refused password is never offered for saving.
+A keeper that fails cannot fail the call: the server's acceptance stands.
+`CredentialForm`, `CredentialField` and `CredentialFormState` hold the fields of each screen with their `autocomplete` tokens (`current-password` for a password that exists, `new-password` for one being chosen) and the login a form makes.
+The fields, the platform seams and the support matrix are in xref:multiplatform-frontend.adoc#_password_managers[Multiplatform Frontend].
+
+== Keeping The Tokens Safe
+
+* The store behind `AccountSession` is a `KmpTokenStore`. On Android use `AndroidSilentTokenStore` (Keystore AES-GCM, no prompt; `AndroidKeystoreTokenStore` asks for a biometric per read); `androidx.security:security-crypto` is deprecated and a test fails the build if it is added to any KMP module. Renewal in the background reads the store, so use one that can be read without asking the person to confirm each time.
+* Nothing prints a token or a password: `AccountTokens`, `KmpToken` and every request body print their non-secret parts only.
+* Every wait is bounded. A renewal loop that cannot reach the server backs off to a minute; a token whose lifetime does not exceed the renewal margin is refused when it is issued, because it would be renewed on every call.

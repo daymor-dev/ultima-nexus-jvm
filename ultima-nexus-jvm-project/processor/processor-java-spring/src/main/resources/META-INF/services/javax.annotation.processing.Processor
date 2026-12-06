@@ -1,0 +1,5 @@
+dev.daymor.ultimanexus.jvm.processor.java.spring.RepositoryProcessor
+dev.daymor.ultimanexus.jvm.processor.java.spring.OutputPortProcessor
+dev.daymor.ultimanexus.jvm.processor.java.spring.ServiceProcessor
+dev.daymor.ultimanexus.jvm.processor.java.spring.InputAdapterProcessor
+dev.daymor.ultimanexus.jvm.processor.java.spring.ControllerProcessor

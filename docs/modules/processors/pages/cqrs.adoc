@@ -1,0 +1,104 @@
+= CQRS Read/Write Split (`@Queryable(cqrs = true)`)
+:description: A single attribute splits a CRUD entity's generated persistence stack into a read model and a write model. Queries flow through a read-only repository and output port; commands flow through a write-only repository and output port. Both target the same database, so a read always observes a committed write — the split is logical, with no second datastore and no eventual consistency.
+:toc:
+:toclevels: 3
+
+Command Query Responsibility Segregation (CQRS) separates the model that answers queries from the model that performs commands. The defining act is creating two objects where there was previously one — a query side and a command side — so each can evolve and be reasoned about independently.
+
+A common misconception is that CQRS requires a separate read database kept in sync by events. It does not. The lighter and far more common form keeps a single database and splits only the *logical* layers: a read model and a write model over the same tables. That form gives you the separation without eventual consistency, stale reads, or sync infrastructure. The framework generates exactly this form.
+
+Place `@Queryable(cqrs = true)` on a `@GenerateStack` entity and the generator emits a read-only repository and output port carrying the query operations, and a write-only repository and output port carrying the command operations. The generated service injects both; queries run through the read model and commands through the write model. Both target the same database and schema, so reads are always strongly consistent with writes.
+
+== Quick start
+
+[source,java]
+----
+@GenerateStack
+@Queryable(cqrs = true)
+public record Catalog(@Nullable UUID id, String name) {}
+----
+
+Generating `Catalog` now emits a split persistence stack instead of the single unified repository and output port:
+
+[source,java]
+----
+// Read model — query operations only:
+public interface CatalogReadRepository extends RepositoryFindById<UUID, CatalogEntity>, ... {}
+public interface CatalogReadOutputPort extends OutputPortFindById<UUID, CatalogEntity>, ... {}
+public class CatalogReadPersistenceAdapter implements CatalogReadOutputPort { ... }
+
+// Write model — command operations only:
+public interface CatalogWriteRepository extends RepositorySave<UUID, CatalogEntity>, ... {}
+public interface CatalogWriteOutputPort extends OutputPortSave<CatalogEntity>, ... {}
+public class CatalogWritePersistenceAdapter implements CatalogWriteOutputPort { ... }
+----
+
+The generated service injects both ports and routes each operation to the matching side:
+
+[source,java]
+----
+@Service
+public class CatalogService implements ... {
+
+    public CatalogService(CatalogReadOutputPort readPort, CatalogWriteOutputPort writePort) { ... }
+
+    // findById / findAll / count / aggregate  -> read port
+    // save / updateById / deleteById          -> write port
+}
+----
+
+No extra dependency or configuration is needed — the split is pure code generation over the framework's existing read and write base interfaces.
+
+== The annotation
+
+`cqrs` is an attribute on `@Queryable`, because the read/write split is fundamentally a query-surface concern. It is independent of the other query toggles: a bare `@Queryable(cqrs = true)` splits the stack without enabling filtering, counting, or aggregation, and combining it with `filterable = true` / `count = true` / `aggregate = true` routes those query surfaces onto the read model.
+
+[cols="1m,1,3",options="header"]
+|===
+| Attribute | Default | Meaning
+
+| cqrs
+| false
+| When `true`, generate a distinct read model (`\{Entity}ReadRepository` / `\{Entity}ReadOutputPort`) and write model (`\{Entity}WriteRepository` / `\{Entity}WriteOutputPort`) over the same database, and have the generated service inject both. When `false`, generate the unified single repository and output port.
+|===
+
+== What lands on each side
+
+The split follows the natural command/query boundary:
+
+[cols="1,2",options="header"]
+|===
+| Side | Operations
+
+| Read model
+| `findById`, `existsById`, `findAll` (filtered or unfiltered), `count`, `aggregate` — and, when `@Cached` is present, the cache annotations are woven onto these read methods.
+
+| Write model
+| `save`, `updateById`, `deleteById`, the bulk and filtered-write operations — and, when `@Events` is present, the domain-event publish is woven onto these write methods.
+|===
+
+A command may read before it writes: a versioned `updateById` loads the current row to carry its version forward, so the write repository carries a `findById` for that load-modify-save path. Reading inside a command does not violate the split — only queries are forbidden from mutating state.
+
+== Strong consistency
+
+Both models target the same database and the same schema. There is no second datastore and no synchronization step, so a read issued after a committed write always observes that write. This is the property most applications actually want: the architectural separation of query and command code, without the eventual-consistency surprises of a separate read store.
+
+A separate read database synchronized by events is a heavier, advanced variant suited only to systems whose read and write loads diverge so far that they must scale independently — at the cost of stale reads. That variant is not generated; the framework's split is the strongly-consistent, single-database form.
+
+== Customization and escape hatches
+
+Each generated read or write repository and output port is an ordinary Spring bean. Provide your own bean of the same type and the generated one steps aside, so you can hand-tune either side — for example, a read repository backed by a database view, or a write repository with a custom batching strategy — without abandoning generation for the other side.
+
+== Applicability
+
+The split applies to JPA-backed entities whose boundary type is the entity itself (the collapsed `@GenerateDto(mode = NONE)` topology). When a separate `\{Entity}Dto` is generated (`SINGLE` or `SPLIT` topology), the mapping persistence adapter owns the boundary translation and is not split; `@Queryable(cqrs = true)` on such an entity emits a build warning and falls back to the unified stack rather than failing the build.
+
+== Generated tests
+
+When the entity also carries `@GenerateTests`, the generated integration and functional suites are CQRS-aware: the repository integration test autowires the read repository for its query assertions and the write repository for its command assertions, and the functional test seeds data through the write repository. No hand-written test is required to cover the split.
+
+== See also
+
+* xref:cache.adoc[Caching (`@Cached`)] — woven onto the read model.
+* xref:events.adoc[Domain Events (`@Events`)] — woven onto the write model.
+* xref:transports.adoc[Transports & Persistence] — choosing input and output adapters.

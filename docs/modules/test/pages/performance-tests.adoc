@@ -1,0 +1,194 @@
+= Performance Tests
+:description: JMH-based performance benchmarking infrastructure for Ultima Nexus JVM applications.
+
+Performance tests live in `src/performanceTest/java` and use https://openjdk.org/projects/code-tools/jmh/[JMH (Java Microbenchmark Harness)] to measure throughput and latency. The framework provides abstract base classes that handle Spring Boot lifecycle management within JMH trials.
+
+== How It Works
+
+Performance tests run as JUnit tests that launch JMH benchmarks programmatically. JMH forks a separate JVM for each benchmark trial. For Spring endpoint benchmarks, the framework boots the full application inside the forked JVM, runs the benchmark iterations, and shuts down the context.
+
+== Benchmark Types
+
+The framework provides three categories of benchmark infrastructure.
+
+=== Adapter Benchmarks
+
+`AbstractAdaptableBenchmark` measures the overhead of the `Adaptable` chain composition pattern. It benchmarks identity, single adapter, chained adapters (2 and 4), raw function calls, `Adaptable.from(Function)` wrapping, and the full `adaptProcess` pipeline.
+
+Concrete subclasses implement `AdaptableBenchmarkSpec` to supply the adapters and functions under test. Individual benchmarks can be disabled via `supports*()` methods.
+
+[source,java]
+----
+@State(Scope.Benchmark)
+@Warmup(iterations = 3, time = 1)
+@Measurement(iterations = 5, time = 1)
+@Fork(1)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+public class MyAdaptablePT extends AbstractAdaptableBenchmark {
+
+    @Override
+    public Adaptable<String, String, String> createSingleAdapter() {
+        return Adaptable.from(String::toUpperCase);
+    }
+
+    @Override
+    public Function<String, String> createFunction() {
+        return String::toUpperCase;
+    }
+
+    @Override
+    public Adaptable<String, String, String> createInputAdapter() {
+        return Adaptable.from(String::trim);
+    }
+
+    @Override
+    public Adaptable<String, String, String> createOutputAdapter() {
+        return Adaptable.from(String::toUpperCase);
+    }
+
+    @Override
+    public Function<String, String> createProcess() {
+        return s -> s + "-processed";
+    }
+}
+----
+
+=== Jackson Serializer Benchmarks
+
+`AbstractJacksonSerializeBenchmark` and `AbstractJacksonDeserializeBenchmark` measure Jackson ObjectMapper serialization and deserialization performance. Subclasses provide the `ObjectMapper` configuration and the object/JSON to benchmark.
+
+=== Spring Endpoint Benchmarks
+
+`AbstractSpringEndpointBenchmark` is the base class for E2E HTTP benchmarks. It manages the Spring Boot application lifecycle within JMH trials:
+
+* `@Setup(Level.Trial)` boots the application and creates a `RestTestClient` bound to the running server.
+* `@TearDown(Level.Trial)` shuts down the application context.
+* `afterContextStarted(ctx)` is a hook for data seeding.
+
+Two specialized subclasses build on this:
+
+[cols="1,2"]
+|===
+| Class | Purpose
+
+| `AbstractPTReadableBenchmark`
+| Seeds a single entity via POST, then benchmarks GET (find-by-ID) and HEAD (exists-by-ID) requests.
+
+| `AbstractPTWritableBenchmark`
+| Benchmarks POST (save), PUT (update), PATCH (partial update), and DELETE operations.
+|===
+
+=== Benchmarks of a Secured Application
+
+The framework's security filter chain answers `401` to every request that carries no credential: one `@Secured` entity, a row owner (`@OwnedBy`) or a tenant read from the token (`ultima-nexus.tenancy.resolver=CLAIM`) is enough to lock the whole application. A benchmark that sent no token could measure nothing but that refusal, so a generated benchmark authenticates the way the generated functional suite of the same entity does, on the blocking and the reactive stack alike:
+
+* `getExtraConfigurations()` names `SecuredFtTestConfig`, which the benchmark boots together with the application. It registers the HMAC decoder (and its reactive peer) the application's resource server verifies tokens with, the same supported mechanism the functional suite imports, so no switch of the application's security is needed.
+* `getDefaultRequestHeaders(environment)` returns an `Authorization: Bearer` header on every request, seeding included. The token comes from `benchmarkTokens()`, a factory signing with the secret of that decoder, valid for twelve hours, and carries the roles of the entity, the owning subject of a row-owned entity, and, when the application reads the tenant from the token, the tenant under the claim the application is configured with. Otherwise the tenant travels in the tenant header, as before.
+
+An entity that is neither secured, owned nor tenant-scoped gets neither override. A hand-written benchmark opts in the same way:
+
+[source,java]
+----
+@Override
+protected Class<?>[] getExtraConfigurations() {
+    return new Class<?>[] {SecuredFtTestConfig.class};
+}
+
+@Override
+protected Map<String, String> getDefaultRequestHeaders(final Environment environment) {
+    return Map.of("Authorization", "Bearer " + benchmarkTokens().mintForRoles("USER"));
+}
+----
+
+== Writing an Endpoint Benchmark
+
+[source,java]
+----
+import java.util.concurrent.TimeUnit;
+
+import org.openjdk.jmh.annotations.*;
+import org.openjdk.jmh.infra.Blackhole;
+
+@State(Scope.Benchmark)
+@BenchmarkMode(Mode.Throughput)
+@OutputTimeUnit(TimeUnit.SECONDS)
+@Warmup(iterations = 3, time = 2)
+@Measurement(iterations = 5, time = 2)
+@Fork(1)
+public class CompanyReadPT extends AbstractPTReadableBenchmark {
+
+    @Override
+    protected Class<?> getApplicationClass() {
+        return MyApplication.class;
+    }
+
+    @Override
+    public String getBasePath() {
+        return "/api/companies";
+    }
+
+    @Override
+    public String getSeedJson() {
+        return "{\"name\":\"BenchCo\"}";
+    }
+}
+----
+
+The base class automatically:
+
+1. Starts the Spring Boot application.
+2. Creates a `RestTestClient` bound to `http://localhost:\{port}`.
+3. Seeds an entity by POSTing to the base path and extracting the ID from the `Location` header.
+4. Runs `benchmarkFindById` and `benchmarkExistsById` methods.
+5. Writes results to `build/reports/jmh/\{ClassName}.json`.
+
+== JMH Annotations Reference
+
+[cols="1,2"]
+|===
+| Annotation | Purpose
+
+| `@State(Scope.Benchmark)`
+| Shared state across all benchmark threads in a trial.
+
+| `@BenchmarkMode(Mode.Throughput)`
+| Measures operations per time unit. Use `Mode.AverageTime` for latency.
+
+| `@OutputTimeUnit(TimeUnit.SECONDS)`
+| Time unit for results output.
+
+| `@Warmup(iterations = 3, time = 2)`
+| Number and duration of warmup iterations before measurement.
+
+| `@Measurement(iterations = 5, time = 2)`
+| Number and duration of measurement iterations.
+
+| `@Fork(1)`
+| Number of forked JVMs. Use 1 for CI, higher for more accurate results.
+
+| `@Benchmark`
+| Marks a method as a benchmark.
+
+| `@Setup(Level.Trial)`
+| Runs once per trial (before all iterations).
+
+| `@TearDown(Level.Trial)`
+| Runs once per trial (after all iterations).
+|===
+
+== Important Notes
+
+* **Base path must include the context path** for performance tests. Unlike `RestTestClient` in functional tests, `RestTestClient.bindToServer()` does NOT auto-include the context path. Use the full path like `"/api/companies"`.
+* **JMH lock file**: Multiple benchmark classes running concurrently can cause lock contention on `/tmp/jmh.lock`. The Gradle `performanceTest` task sets `jmh.ignoreLock=true` as a system property to work around this.
+* **JMH annotation processor** generates `_jmhType` subclasses that inherit `@Test` methods. The Gradle task excludes `**/jmh_generated/**` to avoid running them as unit tests.
+* **Results** are written as JSON to `build/reports/jmh/`.
+
+== Running Performance Tests
+
+[source,bash]
+----
+./gradlew performanceTest    # All benchmarks (Docker required)
+----
+
+Performance tests require Docker for the PostgreSQL container used by Spring endpoint benchmarks.

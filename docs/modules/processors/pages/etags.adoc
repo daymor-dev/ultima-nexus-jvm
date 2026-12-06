@@ -1,0 +1,366 @@
+= Conditional Requests (ETag / Last-Modified)
+:description: RFC 9110 / 7232 conditional-request handling — strong ETag from @Version, weak Last-Modified from auditing, automatic 304 Not Modified on safe reads, 412 Precondition Failed on unsafe writes, plus Cache-Control: no-store on every mutation reply.
+:toc:
+:toclevels: 3
+
+The framework wires HTTP conditional-request handling onto every CRUD endpoint **automatically** when the entity has a JPA `@Version` field (optimistic locking) and/or a Spring Data `@LastModifiedDate` field (auditing). Both paths give clients two real benefits: cheap cache revalidation on `GET` (saves bandwidth via `304 Not Modified`) and lost-update prevention on `PUT` / `PATCH` / `DELETE` (returns `412 Precondition Failed` when the resource changed underfoot).
+
+Zero annotation, zero code change. The codegen reads `@EntityConfig(versioned = true, auditable = true)` (already shipped on most entities) and emits the request-side validators on the generated controllers.
+
+== Activation
+
+Conditional handling activates on a per-entity basis when either flag is on:
+
+[source,java]
+----
+@GenerateStack
+@EntityConfig(versioned = true, auditable = true)
+public record Company(@Nullable UUID id, String name) {}
+----
+
+* `versioned = true` adds a JPA `@Version Long version` field. The framework emits a strong `ETag: "<version>"` header on every single-entity response and accepts `If-Match` / `If-None-Match` on inbound requests.
+* `auditable = true` adds Spring Data `@CreatedDate` / `@LastModifiedDate` `Instant` fields. The framework emits a `Last-Modified` header (truncated to second precision per RFC 7232 §2.2) and accepts `If-Unmodified-Since` / `If-Modified-Since`.
+
+The two opt-ins compose: when both are on, both validators are emitted side-by-side and clients can use either family. When neither is on, the request-side hooks are no-ops and the entity behaves as if conditional requests don't exist (200 / 204 always, no 304 / 412).
+
+== Surface map
+
+The eight RFC 7232 / RFC 9110 verbs the framework speaks:
+
+[cols="1,1,1,2,2"]
+|===
+| Method | Header (in)            | Validator | Outcome on hit                                                                                          | Outcome on miss
+
+| `GET`  | `If-None-Match`        | `@Version` (weak comparison per RFC 7232 §3.2) | `304 Not Modified` (no body, `ETag` header preserved)                                                   | `200 OK` with body
+| `GET`  | `If-Modified-Since`    | `@LastModifiedDate` (truncated to seconds)     | `304 Not Modified`                                                                                      | `200 OK` with body
+| `PUT`  | `If-Match`             | `@Version` (strong comparison per RFC 7232 §3.1) | `200 OK` + `Cache-Control: no-store`                                                                   | `412 Precondition Failed`
+| `PUT`  | `If-Unmodified-Since`  | `@LastModifiedDate`                            | `200 OK` + `Cache-Control: no-store`                                                                    | `412 Precondition Failed`
+| `PATCH`| `If-Match`             | `@Version`                                     | `200 OK` + `Cache-Control: no-store`                                                                    | `412 Precondition Failed`
+| `PATCH`| `If-Unmodified-Since`  | `@LastModifiedDate`                            | `200 OK` + `Cache-Control: no-store`                                                                    | `412 Precondition Failed`
+| `DELETE`| `If-Match`            | `@Version`                                     | `204 No Content` + `Cache-Control: no-store`                                                            | `412 Precondition Failed`
+| `DELETE`| `If-Unmodified-Since` | `@LastModifiedDate`                            | `204 No Content` + `Cache-Control: no-store`                                                            | `412 Precondition Failed`
+| `POST /\{id}/restore` | `If-Match`, `If-Unmodified-Since` | `@Version`, `@LastModifiedDate` (blocking stack, restorable entities) | `204 No Content` | `412 Precondition Failed`
+|===
+
+With both write headers present, `If-Match` decides and `If-Unmodified-Since` is ignored (RFC 9110 sections 13.1.4 and 13.2.2).
+
+=== Precedence of the write preconditions
+
+A write that carries both `If-Match` and `If-Unmodified-Since` is evaluated as RFC 9110 prescribes, on every stack and for `PUT`, `PATCH` and `DELETE` (and, on the blocking stack, the restore of a soft-deleted row) alike: `If-Match` decides when it is present, and `If-Unmodified-Since` is ignored (section 13.1.4: "A recipient MUST ignore If-Unmodified-Since if the request contains an If-Match header field"; section 13.2.2 evaluates `If-Match` first and `If-Unmodified-Since` only when `If-Match` is absent). A stale date next to a current tag therefore does not refuse the write, and a current date next to a stale tag does not rescue it. RFC 9110 sections 13.1.1, 13.1.4 and 13.2.2 were checked against rfc-editor.org on 2026-10-30.
+
+One deliberate deviation: the RFC says a recipient MUST ignore an `If-Unmodified-Since` whose value is not a valid HTTP-date. For a write the framework fails closed instead and answers `412 Precondition Failed`, so a typo never silently overwrites or deletes a row. A malformed date next to an `If-Match` is ignored, like every date in that case. The decision lives in one class, `WritePreconditions` (`spring-web-adapter`), which the generated blocking controllers and the generated reactive hooks both call.
+
+An entity that is neither `versioned` nor `auditable` has no validator: the hooks are not emitted and the headers are ignored, as stated above.
+
+Absent headers fall through silently — the request behaves as if the framework had no conditional-request handling at all (200 / 204 reply, no 304 / 412). This keeps callers that don't care about caching or concurrency working unchanged.
+
+== Reactive stack (WebFlux and R2DBC)
+
+A `versioned = true` entity persisted with `@PersistR2dbc` (and one persisted with `@PersistJdbc`, whose blocking adapter reports the version and the audit instants of every read and write as described in xref:jdbc-persistence.adoc#_optimistic_locking_and_the_etag[Spring Data JDBC persistence]) holds its version in a Spring Data `@Version Long version` property mapped to the `version` column, which the generated migration adds with `default 0`. The generated WebFlux controller speaks these verbs for it:
+
+[cols="1,1,3"]
+|===
+| Method | Header (in) | Outcome
+
+| `GET /\{id}` | -- | `200 OK` with the version as the `ETag` header and as the `version` property of the body
+| `PUT /\{id}` | `If-Match` | The row is replaced only while it still holds the version the caller read, in the one `UPDATE ... WHERE id = ? AND version = ?` that writes it; `412 Precondition Failed` when another client wrote first. The `200 OK` carries the new `ETag`.
+| `PUT /\{id}` | none | The row is replaced over whatever version it holds, and its version still moves forward. A write that loses a concurrent race answers `409 Conflict`.
+| `DELETE /\{id}` | `If-Match`, `If-Unmodified-Since` | The row is deleted only while the stored row satisfies the header: it is loaded and checked in the delete's own transaction (through the caller's writable ownership scope for an owned entity, so another subject's row answers `404`), a stale header answers `412 Precondition Failed` and deletes nothing, and an id that addresses no row answers `404`. The delete is the service's own `deleteById`, so a soft delete, a cascade and a published `@Events` delete event apply to it as to an unconditional one. Without either header the row is deleted whatever it holds.
+| `PUT /\{id}`, `PATCH /\{id}` | `If-Unmodified-Since` | `412 Precondition Failed` when the stored row was last modified after the date (an `auditable = true` entity; without an audit instant the header cannot fail). The stored row is loaded and checked in the write's own read-write transaction, so the check cannot pass against a row another request has just changed. An id that addresses no row answers `404`; a header that is not an HTTP-date fails closed with `412`.
+| `PATCH /\{id}` | `If-Match` | `412 Precondition Failed` when the loaded row no longer holds the named version.
+|===
+
+An `auditable = true` reactive entity also answers a `Last-Modified` header (the stored last-modification instant, truncated to the second) on `GET /\{id}` and on the `200 OK` of a `PUT`; WebFlux evaluates the validators of a `GET` response itself and answers `304 Not Modified` to an `If-None-Match` naming the `ETag` or an `If-Modified-Since` that is not older than the `Last-Modified`, and a `PATCH` naming `If-Unmodified-Since` answers `412 Precondition Failed` once the row was modified after that date (see xref:r2dbc-persistence.adoc#_audit_columns[R2DBC audit columns]). A `PUT` and a `PATCH` evaluate `If-Unmodified-Since` the same way, through the one precondition seam of the reactive services. When a request carries both `If-Match` and `If-Unmodified-Since`, `If-Match` decides alone (see <<_precedence_of_the_write_preconditions,Precedence of the write preconditions>>), as on the blocking stack. A `PUT` whose `If-Match` names something that is not a version of this service (a weak or foreign tag) is refused with `412`; `*` means "any existing row" and is treated as no version.
+
+=== HTTP cache policy on the reactive stack
+
+An entity declaring `@Cached(service = CacheTier.OFF)` answers `Cache-Control: max-age=<ttl>, public|private` (or `no-store`) with `Vary: Accept` on `GET /\{id}`, the page and `/count`, next to the `ETag` and `Last-Modified` above, so a cache revalidates instead of re-downloading. The conditional rules are the ones this page fixes for both stacks: `If-None-Match` decides alone when `If-Modified-Since` is also present (RFC 9110 sections 13.1.3 and 13.2.2), a `304 Not Modified` repeats the `ETag`, `Last-Modified` and `Cache-Control` of the `200`, and every write reply carries `Cache-Control: no-store`. The scope is `private` for an `@Secured` or `@OwnedBy` entity so a shared cache never serves one caller's rows to another; see xref:cache.adoc#reactive[`@Cached` on the reactive stack]. `FolioHttpCacheFT` proves it end to end.
+
+=== A store with no read side
+
+A conditional write has to read the stored row to compare its version or last-modified instant with the caller's. The reactive messaging and HTTP-client output adapters (a `Pulse`-shaped entity that is published rather than stored) have no read port, so a `PUT` naming `If-Unmodified-Since` or a `DELETE` naming `If-Match` / `If-Unmodified-Since` against one cannot be honoured. The framework neither ignores the header nor fails with an internal error: it answers `501 Not Implemented` (RFC 9110 section 15.6.2) with the problem code `precondition_not_supported` (`PreconditionNotSupportedException`; `UNIMPLEMENTED` on gRPC) and a message that names the entity, never the store. The caller repeats the write without the header. Unconditional writes are unaffected, and a `PUT` whose `If-Match` is present never needs the read (the version is checked in the write itself). `PulseReactiveMessagingOutputFT` proves the `501`.
+
+The cases above are proven end to end on both stacks: `FolioConditionalWriteFT` (reactive, versioned and audited), `DiaryHistoryOwnershipFT` (reactive, owned, events), `WaybillConditionalWriteFT` (blocking JDBC) and `SupportTicketConditionalRestoreFT` (blocking restore).
+
+A jOOQ-persisted entity cannot be `versioned = true`: the jOOQ output adapter neither writes a version column nor checks one on update, so the processor refuses it at compile time (an `auditable = true` jOOQ entity does answer a `Last-Modified`, see xref:jooq-persistence.adoc#_audit_columns[jOOQ persistence]) with a message naming `@PersistJpa`, `@PersistJdbc` and `@PersistR2dbc` as the stores that lock optimistically.
+
+== Offline clients
+
+The generated Kotlin Multiplatform offline repository uses `If-Match` to keep two devices editing one row offline from silently overwriting each other: it records the version a queued update or delete was based on and sends it as `If-Match`. A `412` is not retried; the device keeps the server's row and is told its edit lost (xref:ROOT:multiplatform-frontend.adoc#_when_two_devices_edit_the_same_row[When Two Devices Edit The Same Row]). The version travels in the `ETag` header of a single-row read and as the `version` property of the response body, in a single row and in every row of a list, so a pulled row is stored with it. See xref:ROOT:multiplatform-client.adoc#_conditional_writes[Conditional Writes] for the client side.
+
+== The version in the response body
+
+The response of a versioned entity also carries the version as a `version` property, for single rows and list pages alike, so a client that cannot make one request per row (an offline client pulling a page) still learns each row's version. It is the same value as the `ETag`, read from the same column: the entity mapper records it against the domain instance it builds and the response mapper publishes it. It is generated for the default `SPLIT` `@GenerateDto` mode. With `NONE` the response is the domain type, which has no version, and with `SINGLE` one record is both request and response, which must not carry a version; in both the body carries none and the `ETag` header remains the only source. Hand-written response records or mappers publish a version only if they declare and fill one.
+
+
+=== A versioned entity as a relation target
+
+A `versioned = true` entity can be the target of a to-one relationship or an element of a to-many one. The related row is a read-only reference inside its owner: a read of the owner publishes the related row with its own `version`, read from the same source as its `ETag`; a write of the owner never carries the related row's version and never changes the related row, which stays under its own endpoint and its own `If-Match`. The generated mappers of the owner declare that conversion themselves, so the related entity's `version` is never an unmapped target of a nested mapping. The same holds on JPA, R2DBC and JDBC (where the association is held as a typed id reference, no nested row is mapped).
+
+== Strong vs weak validators
+
+[cols="1,1,2"]
+|===
+| Validator | Source | RFC 7232 comparison rule
+
+| Strong (`"<n>"`)
+| `@Version` numeric counter
+| `If-Match` strong-only (`W/"5"` does NOT match the resource's strong `"5"`); `If-None-Match` weak-OK (matches both `"5"` and `W/"5"`).
+
+| Weak (`Last-Modified: <date>`)
+| `@LastModifiedDate` `Instant` truncated to seconds
+| Always second-precision; sub-second jitter is ignored.
+|===
+
+The framework's `etagOf(version)` always emits strong tags because JPA `@Version` guarantees byte-for-byte equality on unchanged state. Inbound `If-None-Match` headers may carry weak tags from intermediaries; the framework's evaluator strips the `W/` prefix before comparison so cache hits aren't lost.
+
+== Worked example — bandwidth-saving GET
+
+Round-trip without conditional headers:
+
+[source,http]
+----
+GET /api/companies/abc-123
+HTTP/1.1
+----
+
+[source,http]
+----
+HTTP/1.1 200 OK
+ETag: "0"
+Last-Modified: Wed, 13 May 2026 09:00:00 GMT
+Content-Type: application/json
+Content-Length: 158
+
+{"id":"abc-123","name":"Acme","version":0,"lastModifiedAt":"2026-05-13T09:00:00Z"}
+----
+
+The client caches the body with `ETag: "0"`. Later, to check freshness:
+
+[source,http]
+----
+GET /api/companies/abc-123
+If-None-Match: "0"
+HTTP/1.1
+----
+
+[source,http]
+----
+HTTP/1.1 304 Not Modified
+ETag: "0"
+Last-Modified: Wed, 13 May 2026 09:00:00 GMT
+----
+
+No body, no JSON serialization on the server, no bytes over the wire. The client reuses its cached copy.
+
+== Worked example — lost-update prevention
+
+Two clients (A and B) both `GET` company `abc-123` and receive `ETag: "5"`. Client A then `PUT`s a rename:
+
+[source,http]
+----
+PUT /api/companies/abc-123
+If-Match: "5"
+Content-Type: application/json
+
+{"id":"abc-123","name":"Acme renamed","status":"ACTIVE"}
+----
+
+[source,http]
+----
+HTTP/1.1 200 OK
+ETag: "6"
+Cache-Control: no-store
+----
+
+A's update succeeded; the version is now `6`. Client B then tries to `PUT` its own rename (still using the stale ETag `"5"`):
+
+[source,http]
+----
+PUT /api/companies/abc-123
+If-Match: "5"
+Content-Type: application/json
+
+{"id":"abc-123","name":"Acme also renamed","status":"ACTIVE"}
+----
+
+[source,http]
+----
+HTTP/1.1 412 Precondition Failed
+----
+
+B's stale update is rejected without touching the database. B can re-`GET` to see A's change, decide whether to merge, and retry.
+
+The same flow applies to `PATCH` and `DELETE` — `If-Match` is the universal lost-update guard for unsafe methods.
+
+== Wildcard `*`
+
+`If-Match: *` matches any current representation of the resource. Used by clients that want to update / delete *only if the resource still exists* (any version):
+
+[source,http]
+----
+DELETE /api/companies/abc-123
+If-Match: *
+----
+
+* If `abc-123` exists → `204 No Content`.
+* If `abc-123` was already deleted → `412 Precondition Failed`.
+
+`If-None-Match: *` is the inverse — useful as an "only-if-not-present" probe (rarely needed; `POST` is the standard create verb).
+
+== HEAD requests
+
+Spring MVC auto-derives `HEAD` from every `@GetMapping` endpoint and strips the response body per RFC 9110 §9.3.2. The framework needs no extra configuration: `HEAD /api/companies/\{id}` returns the same status code, `ETag`, `Last-Modified`, and `Cache-Control` headers as the equivalent `GET`, with an empty body.
+
+[source,http]
+----
+HEAD /api/companies/abc-123
+If-None-Match: "0"
+HTTP/1.1
+----
+
+[source,http]
+----
+HTTP/1.1 304 Not Modified
+ETag: "0"
+Last-Modified: Wed, 13 May 2026 09:00:00 GMT
+----
+
+This makes `HEAD` the cheapest possible freshness check — the server still loads the entity to compare the version, but skips the body marshalling on both the 200 and 304 paths. Useful for clients that want to validate cached state without re-fetching.
+
+== Cache-Control
+
+Framework-emitted `Cache-Control` directives are scoped to **mutation responses only**. Read responses carry no `Cache-Control` directive — caching policy is a deployment concern.
+
+* `PUT` / `PATCH` / `DELETE` responses always include `Cache-Control: no-store`. This prevents intermediaries (corporate proxies, CDNs) from caching mutation replies. The originating client can read the response body normally — `no-store` only forbids intermediate caching.
+* `GET` responses include only `ETag` / `Last-Modified` validators. To add `max-age` / `private` / etc. directives at the deployment level, register a `WebMvcConfigurer` or `OncePerRequestFilter` in your application:
+
+[source,java]
+----
+@Configuration
+class CacheControlConfig {
+
+    @Bean
+    public OncePerRequestFilter cacheControlFilter() {
+
+        return new OncePerRequestFilter() {
+            @Override
+            protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain) throws ServletException, IOException {
+                if ("GET".equalsIgnoreCase(request.getMethod()) && response.getHeader("Cache-Control") == null) {
+                    response.setHeader("Cache-Control", "private, max-age=300");
+                }
+                chain.doFilter(request, response);
+            }
+        };
+    }
+}
+----
+
+== Collection responses
+
+`GET /api/companies` (the paginated find-all surface) does **NOT** emit an ETag or `If-None-Match` validator by default. Computing a meaningful ETag for a collection requires either a second `MAX(lastModifiedAt) + COUNT(*)` query or full response materialization, both of which add latency to the common case.
+
+Applications that need collection-level caching can register a `OncePerRequestFilter` that hashes the response body and adds the `ETag` header — the same pattern Spring's `ShallowEtagHeaderFilter` uses, with the same trade-off (saves bandwidth, not server CPU).
+
+The single-entity endpoints (`GET /\{id}`) carry full conditional-request handling out of the box, which covers the most common cache-validation use case (clients re-fetching a known resource).
+
+== Performance story
+
+The framework's strong ETag is a 1-byte version-counter read off the loaded entity — zero hash computation, zero body serialization. The 304 short-circuit happens *after* the entity is loaded (we need the version to compare) but *before* the response body is marshalled — so on a 304, DSL-JSON / Jackson is skipped entirely.
+
+This is materially cheaper than the standard `ShallowEtagHeaderFilter` approach, which renders the full response body to compute a content hash. The framework's approach trades one extra `SELECT` for zero serialization; `ShallowEtagHeaderFilter` does the opposite.
+
+== HATEOAS composition
+
+When `@Queryable(hateoas = true)` is also active, conditional-request handling composes naturally:
+
+* The entity's `_links.self.href` returns the same `ETag` header whether fetched via `GET /api/companies/\{id}` or via the HAL `_links.self.href` URL — they're the same endpoint.
+* The HAL-FORMS `_templates.editXxxxxx` `PUT` / `PATCH` affordances also carry the `If-Match` / `If-Unmodified-Since` precondition — clients following the affordances inherit lost-update protection.
+* `_links.edit` (an IANA-registered alternative to `_links.self` for the edit URL) and `_links.collection` (back-pointer to the parent collection) are unaffected by conditional headers — they're routing hints, not state.
+
+== Customisation seam — overriding the precondition
+
+The codegen emits a default `buildPrecondition(String, String)` method on every controller that has at least one validator. Applications that want different semantics (e.g. always-pass, custom validator) can override the method on a hand-written controller subclass:
+
+[source,java]
+----
+@RestController
+@RequestMapping("/api/companies")
+public class CompanyControllerOverride extends CompanyController {
+
+    @Override
+    public Predicate<CompanyEntity> buildPrecondition(@Nullable String ifMatch, @Nullable String ifUnmodifiedSince) {
+
+        // Treat all writes as unconditional — useful for administrative override endpoints.
+        return company -> true;
+    }
+}
+----
+
+The same hook exists on `MvcControllerFindById` for the read side (`buildFreshnessPredicate`) and on `MvcControllerUpdateById` / `MvcControllerDeleteById` / `MvcControllerPatchByIdMultiStrategy` for the write sides.
+
+== Composition matrix
+
+[cols="1,3"]
+|===
+| Adjacent feature | Interaction
+
+| Pagination (`PageRequest`)
+| Single-entity endpoints get full conditional handling; paginated collections do not (see "Collection responses" above).
+
+| Filtering (`?filter=` / typed-record params)
+| `GET /api/companies?nameEq=Acme` does not emit ETag / Last-Modified — collection scope.
+
+| `?total=` count
+| Same as filtering — collection scope, no ETag.
+
+| HATEOAS / HAL / HAL-FORMS
+| Composes — `_links.self` and `_links.edit` URLs carry the same conditional handling as the underlying endpoint.
+
+| PATCH strategies
+| Inherits the same `buildPrecondition` mechanism. All three strategies (Merge DTO, RFC 7396, RFC 6902) accept `If-Match` and `If-Unmodified-Since`.
+
+| Projections (`?fields=` / named)
+| Conditional handling applies to the underlying single-entity load. The 304 short-circuit happens before projection materialization.
+
+| DTO mapping (`@GenerateDto`)
+| Composes in every mode. When the response body is a separate DTO that omits the version / audit columns, the framework reads the `ETag` / `Last-Modified` validators from the persisted resource at the persistence boundary (inside the same transaction as the write), so `GET` / `POST` / `PUT` / `PATCH` replies carry the same validators as the no-DTO (`NONE`) mode. The `@Version` counter still increments exactly once per update, and a stale `If-Match` still yields `412 Precondition Failed`.
+
+| Bulk operations (`POST /bulk*`)
+| Per-item conditional handling is not yet supported in the bulk surface.
+
+| `@SoftDelete`
+| Soft-delete writes are still PATCH/UPDATE under the hood — they get `If-Match` / `Cache-Control: no-store` like any other write.
+|===
+
+== When NOT to use
+
+* **Stateless lookup tables.** If your entity is a fixed reference table (countries, currencies) that never changes between deployments, you don't need `@Version` and don't get conditional handling — just CDN-cache the response with a long `max-age`.
+* **High-frequency, low-stakes writes.** If concurrent updates are rare and the cost of an occasional lost update is low, `@Version` adds a small overhead per write; you may prefer to rely on application-level merge policies.
+* **Append-only domains.** Event-store-style entities don't update in place, so optimistic locking is irrelevant.
+
+For everything else — CRUD on shared resources with multiple concurrent clients — leaving `versioned = true` on is the right default.
+
+== Behavior under each DTO mode
+
+ETags + `Last-Modified` are derived from the entity's `@Version` and `@LastModifiedDate` fields at the persistence boundary. The conditional-request semantics on the wire are identical across `@GenerateDto` modes; only the way the headers are threaded through the response pipeline changes.
+
+[cols="1,3"]
+|===
+| DTO mode | Conditional-request behavior
+
+| `NONE`
+| The response body IS the entity, so the version / last-modified columns are visible on the body and the conditional-request support reads them directly. No special carrier wiring needed.
+
+| `SINGLE` and `SPLIT`
+| The wire DTO omits the version / last-modified columns by design (server-only). The framework's generated persistence adapter exposes a `findByIdVersioned` / `saveVersioned` / `updateByIdVersioned` / `applyPatchByIdVersioned` variant that returns a `VersionedResult<M>` carrier — the body plus a snapshot of the freshness coordinates captured in the producing transaction. The generated `ConditionalInputAdapterSupport` overrides on the input adapter use the carrier to emit `okWith(dto, version, lastModified)` so the headers match the committed write with no extra query. Zero behavioral difference on the wire; the carrier is internal.
+|===
+
+The `If-Match` / `If-None-Match` / `If-Modified-Since` / `If-Unmodified-Since` precondition checks fire at the controller boundary in every mode, before any body parsing — so 412 (lost-update) precedes 400 (validation) and 422 (invariant) in error precedence.
+
+
+== See Also
+
+* xref:security.adoc[Security] — `@Secured` HTTP-layer authorisation runs in the filter chain BEFORE conditional-request precondition checks: `401` / `403` precedes `412` / `304`.
+* xref:openapi.adoc[OpenAPI 3.1 Spec] — `412 Precondition Failed` joins the status-code matrix; `If-Match` / `If-None-Match` / `If-Modified-Since` / `If-Unmodified-Since` documented as `@Parameter` entries; `ETag` advertised as a `@Header` on by-id reads.
+

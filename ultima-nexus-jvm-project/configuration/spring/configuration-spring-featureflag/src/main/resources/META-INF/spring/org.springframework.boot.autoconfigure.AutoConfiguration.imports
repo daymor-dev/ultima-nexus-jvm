@@ -1,0 +1,3 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.featureflag.FeatureFlagAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.featureflag.FeatureFlagStoreAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.featureflag.FeatureFlagAdminAutoConfig

@@ -1,0 +1,2052 @@
+= Test Generation (`@GenerateTests`)
+:toc: left
+:toclevels: 3
+
+`@GenerateTests` is a source-level annotation that stamps test
+classes onto an entity record alongside the regular CRUD stack the
+framework emits for `@GenerateStack` / `@GenerateApplication`. The
+generator delegates assertion logic to the framework's existing
+template-method test interfaces and only supplies the per-entity
+hooks each suite needs (REST base path, a pre-populated builder,
+the autowired client and the store bean of the backend the entity is
+persisted through).
+
+== Adopt in one plugin
+
+Apply the `bundle.ultima-nexus-jvm-generated-tests` plugin alongside
+the application bundle. It adds the test processor, the per-tier
+test-base and starter dependencies, and the JMH benchmark processor,
+and wires each test task to its tier:
+
+[source,kotlin]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-application")
+    id("dev.daymor.ultimanexus.jvm.gradle.bundle.ultima-nexus-jvm-generated-tests")
+}
+----
+
+The generator writes every test class into the main
+annotation-processor output. Each test task selects its tier by
+class-name suffix — `*Test` runs under `test`, `*IT` under
+`integrationTest`, `*FT` under `functionalTest`, `*PT` under
+`performanceTest` — so a tier's generated classes run alongside any
+hand-written peers in the matching source set. The suffixes are
+disjoint, so a task scanning the shared main output never picks up
+another tier's classes; no per-tier tag filter is needed, and a
+hand-written test carrying no tag still runs. The JMH benchmark
+harness is built at compile time, so the generated `*PT` source is
+fed into the `performanceTest` source set and compiled by the JMH
+annotation processor.
+
+Annotate the entity:
+
+[source,java]
+----
+@GenerateStack
+@GenerateTests
+public record Company(@Nullable UUID id, String name) {}
+----
+
+A clean build now emits, into the user's `src/main/java` source
+tree alongside the existing CRUD-generated classes:
+
+* `CompanyTestDataBuilder` — fluent factory pre-populating String
+  scalars with `"Sample <FieldName>"`, numerics with `100` (kept inside
+  any declared `@Min` / `@Max` / `@Size` bounds), booleans with `true`,
+  enums with their first constant, and `java.time` values — `Instant`
+  included — with a fixed ISO-8601 sample. Each embedded value (a
+  `@ValueObject` group, an embedded record) is built through its
+  constructor from the same member defaults, since leaving it unset would
+  write `NULL` into every column it owns. Relationships and unsupported
+  types are left blank for the user to fill in.
+* `CompanyMapperTest` — JUnit unit test (no Spring context)
+  asserting the Lombok builder round-trip on the generated
+  `CompanyEntity` preserves every scalar property. Tagged
+  `generated-unit`, so it runs under the `test` task.
+* `CompanyRepositoryIT` — `@DataJpaTest` persistence slice
+  implementing every relevant `Repository*Test` interface
+  (FindById, ExistsById, Save, UpdateById, DeleteById) against a
+  real Testcontainers Postgres. Tagged `generated-integration`.
+  When the entity is tenant-scoped (`@TenantScoped`), the slice also
+  imports `TenancyDataJpaTestConfig` and binds the test tenant
+  (`test-tenant`) around each test, so the multi-tenant `SessionFactory`
+  builds and reads and writes scope to that tenant — a non-tenant
+  entity's slice is unaffected.
+* `CompanyFT` — full HTTP-stack `@SpringBootTest(RANDOM_PORT)`
+  with Testcontainers Postgres. Implements the core CRUD interfaces
+  (`FTFindByIdTest`, `FTExistsByIdTest`, `FTSaveTest`,
+  `FTUpdateByIdTest`, `FTPatchByIdTest`, `FTDeleteByIdTest`,
+  `FTBulkSaveTest`, `FTBulkDeleteByIdsTest`, `FTFilteredUpdateTest`,
+  `FTFilteredPatchTest`, `FTFilteredDeleteTest`) plus the paginated
+  `FTCursorPaginationTest` (which carries the raw `findAll` suite), and
+  the cross-cutting interfaces whose surface flag is on:
+  `FTFilterableFindAllTest` (`@Queryable(filterable = true)`),
+  `FTSecuredAccessTest` (`@Secured`), `FTConditionalRequestTest`
+  (versioned / auditable), `FTCacheControlHeaderTest` +
+  `FTCacheStatisticsActuatorTest` (`@Cached`), `FTHateoasLinksTest`
+  (`@Queryable(hateoas = true)`), `FTTenantIsolationTest`,
+  `FTTenantReadIsolationTest`, `FTTenantUpdateIsolationTest` and
+  `FTTenantDeleteIsolationTest` (`@TenantScoped` — a resource created
+  under one tenant is listed for that tenant and never for another, and
+  another tenant reading, replacing or deleting it by id is answered
+  `404` while it stays intact for its own tenant; see
+  <<_suites_of_a_tenant_scoped_entity>>), `FTSoftDeleteRestoreTest`
+  (`@EntityConfig(softDelete = true)` + `@Persistence(restorable = true)`
+  — a soft-deleted resource is hidden, then visible again after
+  `POST \{basePath}/\{id}/restore`), `FTStoreFileTest` (`@StoreFile` — a
+  multipart upload downloads byte-for-byte with its original filename,
+  then `404`s after delete), `FTEventsTest` (`@Events` — a create, update
+  and delete each publish their matching lifecycle event after commit;
+  covers synchronous and `async = true` delivery alike),
+  `FTBatchImportExportTest` (`@BatchImport(CSV)` + `@BatchExport(CSV)` — a
+  multipart CSV upload runs the import job to `SUCCEEDED`, the rows list
+  back, and the export job likewise reaches `SUCCEEDED`),
+  `FTExceptionHandlerTest` (any
+  un-secured entity with a `findById` surface — a GET against a
+  non-existent id is mapped to an RFC 9457 404 problem detail), and
+  `FTOpenApiDeprecationHeadersTest` / `FTOpenApiVaryHeaderTest`
+  (OpenAPI `@ApiMeta`). Tagged `generated-functional`.
++
+When an operation is made asynchronous with `@Async` (see
+xref:async-operations.adoc[Asynchronous Operations]), the generated FT
+implements the asynchronous variant of that operation's interface instead of
+the synchronous one — `FTAsyncSaveTest` in place of `FTSaveTest`,
+`FTAsyncBulkSaveTest` in place of `FTBulkSaveTest`. The asynchronous variant
+asserts the `202 Accepted` + job-`Location` contract rather than the
+synchronous `201` / `200`, and polls that job resource until it reaches its
+terminal `SUCCEEDED` state — proving the dispatched off-thread persist actually
+committed; the remaining (synchronous) operations keep their ordinary interfaces.
+* `CompanyPT` — JMH micro-benchmark extending
+  `AbstractPTReadableBenchmark` (when at least one read endpoint
+  surfaces). The generated `getApplicationClass()` returns the
+  resolved `@SpringBootApplication` class, so the benchmark boots
+  and measures the GET / HEAD read paths without any hand-authored
+  override. When the entity is `@Queryable`, the benchmark also
+  covers its query hot paths — the filtered, paginated find-all, the
+  grouped aggregate (`@Queryable(aggregate = true)`), and the
+  filtered count (`@Queryable(count = true)`) — targeting the same
+  request shapes the generated functional test proves, and seeding a
+  small varied dataset over HTTP so those queries have rows to match.
+  Tagged `generated-performance`.
+
+== Business-action test tiers
+
+When an entity carries one or more `@Action` methods, the generator
+emits a matching test in every tier so each action endpoint is
+covered the same way a CRUD operation is. For an entity `Widget`
+with a `relabel` self-mutation action:
+
+* `WidgetActionUseCaseTest` — JUnit unit test (no Spring context)
+  for each action's generated use-case. It mocks the use-case's
+  collaborators, invokes the action with sampled command values
+  (strings as `"Sample <field>"`, numerics `100`, booleans `true`,
+  a `UUID` as a fixed canonical literal), and asserts the mapped
+  result. An action whose command carries a type the helper cannot
+  sample (an enum, temporal, or nested object) is skipped. Tagged
+  `generated-unit`.
++
+An entity served by the reactive stack (`@PersistR2dbc`) gets the
+`StepVerifier` peer under the same name. The use case answers a
+`Flow.Publisher` over reactive output ports, so the test mocks the
+ports and the action mapper, runs the real pipeline and drives the
+publisher with Reactor's `StepVerifier`, every wait bounded by a
+5-second timeout. Each instance action gets two tests: its shape's
+contract (a self-mutation loads the row, runs the method and writes
+the result back; a query emits the method's value and writes nothing;
+a void action completes empty and writes nothing) and the
+missing-target contract (an absent row fails with `NotFoundException`
+and writes nothing). A static factory persists the freshly built model,
+a static query is compared with the static method's value. A write
+runs through a real `ReactiveWriteTransaction` without a transaction
+manager, which runs it unchanged; an `@OwnedBy` instance action also
+mocks the scope resolver and the ownership registry. An action backed
+by a lifecycle transition (a method-backed `@Transition`) is a
+self-mutation whose use case also takes the transition table and the
+post-save effects the entity opts into (event publisher, handler,
+history port), so its test mocks those too and pins the contract:
+a legal event runs the method and moves the row through the
+compare-and-set write (never a plain save), then runs each effect; an
+event the table does not permit, a guard that rejects the row and a
+compare-and-set that matches nothing (a concurrent transition won)
+each fail with `TransitionRejectedException`, write nothing and run no
+effect. On an `@OwnedBy` entity the transition's use case loads and writes
+inside the scope the transition narrows the caller's to (`by = OWNER`,
+`by = PARTY`, or either party), so the test resolves a caller's scope,
+narrows it the same way and stubs the load and the compare-and-set write
+for that scope alone: a use case that dropped or widened the scope reaches
+no stub and fails. A further test has the store answer nothing for that
+scope, which is another subject's row: it fails with `NotFoundException`,
+writes nothing and runs no effect. A bulk action, a query whose result
+cannot be sampled and an action on an entity whose identifier is not a UUID,
+long, integer or string are covered by the functional tier instead.
++
+On the blocking stack the use case of a transition on an `@OwnedBy` entity
+with a second subject (`alsoReadableBy`) runs inside
+`TransitionScopes.call(party, ...)`, which makes the store's own scope the
+transition's. The store is a mock in the unit test, so its load and its
+compare-and-set write assert from inside the call that the scope in force
+is the sampled caller's scope narrowed to the party the transition is
+reserved to; a use case that ran outside the party fails. `Booking` of
+`example-spring-owned-by` (blocking) and `Pickup` of
+`example-spring-reactive` are owned entities with method-backed transitions
+reserved to each party and prove the generated suites; their functional
+tests (`BookingTransitionFT`, `PickupTransitionFT`) prove the rows of
+another subject are refused with `404` and left unchanged.
+* `WidgetActionControllerIT` — a `@WebMvcTest` slice of the woven
+  `WidgetController` that asserts each action endpoint's web
+  binding (path and HTTP method) with every controller collaborator
+  supplied as a `@MockitoBean`. The collaborator set is resolved
+  from the same source the controller generator uses, so the slice
+  mocks exactly the beans the controller constructor needs and the
+  slice context starts. It runs with the security filter chain
+  disabled, so it verifies routing rather than access — authorized
+  and forbidden access are covered end-to-end by the functional
+  tier. Tagged `generated-integration`.
++
+An entity served by the reactive stack (`@ExposeReactiveRest`) gets a
+`@WebFluxTest` slice of the generated `WidgetActionController` under the
+same name. Its only collaborators are the reactive use cases of the
+actions it serves, each a `@MockitoBean`. Each sampleable non-bulk
+action stubs its use case to answer an empty publisher, sends the
+documented request (verb, path, JSON body) through `WebTestClient`,
+expects the success status (`204` for a void action) and verifies the
+use case received exactly the command the request carries, so the path
+variable, the validated body and the command construction are asserted,
+not only that a route exists. Actions backed by a lifecycle transition
+are served by the transitions controller, which gets a slice of its own
+(`WidgetTransitionsControllerIT`): a `@WebFluxTest` of
+`WidgetTransitionsController` with the find-by-id port, the transition
+table and one use case per public transition as `@MockitoBean`s, one
+test per sampleable transition (method-backed or type-level) that posts
+`POST /\{id}/\{event}` and verifies the use case received the command the
+request carries. The controller of an `@OwnedBy` entity resolves the
+caller's scope and reads its ownership policy from the registry when it is
+built, so the slice supplies the scope resolver as a `@MockitoBean` and a
+real registry (a nested `@TestConfiguration` importing the entity's
+generated ownership contribution). One more test proves the
+`GET /\{id}/transitions` read runs inside the scope the resolver answers:
+the row is reachable in that scope alone, so a controller that read it in
+any other scope would advertise no events. `Shipment` and `Pickup` of
+`example-spring-reactive` carry `@GenerateTests` and prove both generated
+suites.
+* `WidgetActionFT` — full HTTP-stack coverage of each action
+  through the running application against Testcontainers Postgres,
+  asserting the action's success status and response per shape.
+  Tagged `generated-functional`.
+* `WidgetActionPT` — JMH micro-benchmark extending
+  `AbstractPTActionBenchmark` with one `@Benchmark` per sampleable
+  action. A target-operating action seeds a fresh entity and POSTs
+  the action against `+{basePath}/{id}/{segment}+`; a collection-level
+  action POSTs against `+{basePath}/{segment}+`. A bulk action
+  (query-string filter binding) and an action whose command body
+  cannot be sampled are skipped. Tagged `generated-performance`.
+
+== Declared page tests
+
+A `@GeneratePage` declaration binds to no entity, so it has none of the CRUD suites.
+Placed on the page, `@GenerateTests` generates the page's *rendering* tests instead, one per backend the page targets:
+
+[source,java]
+----
+@GeneratePage(route = "welcome", title = "Welcome", content = {
+    @GeneratePage.ContentBlock(kind = PageContentKind.HEADING, text = "Welcome"),
+    @GeneratePage.ContentBlock(kind = PageContentKind.PARAGRAPH, text = "A page declared by annotation.")
+})
+@GenerateTests
+public record LandingPage() {}
+----
+
+* `LandingPageFrontendRenderFT` — the `frontendRender` tier. A Vaadin browserless test that navigates to the generated `LandingPageView` and asserts the page title the router records is the declared title, and that the rendered view carries the text of every heading and paragraph block.
+It needs `com.vaadin:browserless-test-spring` on the compile classpath, like the entity render tier.
+* `LandingPageFrontendFT` — the `frontendFullstack` tier. It implements `FTPageHtmxTest`, requests the page's htmx route (`/ui/welcome`) from the running application, and asserts the declared title is the document title, every heading and paragraph block renders, and — for a dashboard declaring `entities` — one section renders per embedded entity.
+Values are compared with the response's HTML entities decoded, so a declared text carrying a quote or an ampersand matches as written.
+
+A raw-`HTML` content block is rendered as markup rather than as the text it was declared with, so neither test asserts it.
+The test context is given the Postgres container only when the application keeps a relational store — the page is a dashboard, or a `@GenerateStack`, `@GenerateEntity` or `@GenerateApplication` is declared alongside it; a static page in an application with no persistence of its own is tested with no database.
+As for every generated HTTP suite, the htmx test authenticates when any entity of the application is `@Secured`, and otherwise switches the application-wide security filter chain off.
+
+== Application-scoped actuator test
+
+The Spring Boot Actuator endpoints (`/actuator/health`,
+`/actuator/info`) are global — there is no per-entity trigger, and
+asserting them once per entity would re-test the same endpoint N
+times. They are therefore tested once for the whole application: when
+`@GenerateTests` is placed on the class carrying `@GenerateApplication`,
+the processor emits a single `\{App}ActuatorFT` implementing
+`FTActuatorHealthTest` + `FTActuatorInfoTest`.
+
+[source,java]
+----
+@ApiInfo(title = "Acme API", version = "1.0", description = "...")
+@GenerateApplication
+@GenerateTests
+public final class AcmeApplication { /* inner @GenerateStack entities */ }
+----
+
+The generated `AcmeApplicationActuatorFT` asserts:
+
+* `/actuator/health` returns `200` with `status: UP`, and — when
+  health details are shown — that the `db`, `diskSpace`,
+  `livenessState`, and `readinessState` components are `UP`.
+* `/actuator/info` returns `200` and publishes the application
+  metadata under `$.app.*`. The expected `name` / `version` /
+  `description` values are taken from `@ApiInfo` on the application
+  class (its single declaration of identity), so the assertions agree
+  with the `info.app.*` properties the application configures.
+
+Both suites **stand down gracefully** when the application does not
+expose the relevant endpoint or detail level — a probe returning
+`404` (endpoint not exposed via
+`management.endpoints.web.exposure.include`), a missing `components`
+block (no `management.endpoint.health.show-details=always`), or a
+missing `app` block (no `info.app.*` properties) skips the affected
+assertions rather than failing. Exposing the endpoints and configuring
+the metadata is an application decision, not a framework requirement.
+
+To exercise the suite for real, the application's test profile sets
+`management.endpoints.web.exposure.include=health,info`,
+`management.endpoint.health.show-details=always`,
+`management.endpoint.health.probes.enabled=true`, and the
+`info.app.name` / `info.app.version` / `info.app.description`
+properties matching its `@ApiInfo`.
+
+== Tier tags and how each generated test runs
+
+Every emitted test class carries `@Tag("generated")` plus a
+tier-specific tag — `generated-unit`, `generated-integration`,
+`generated-functional` or `generated-performance`. The build wiring
+above routes each tier to the test task that matches it:
+
+* The `generated-unit` `\{Entity}MapperTest` runs under `test`. It
+  has no Spring context, database or HTTP, so there is nothing to
+  gate — it always runs.
+* The `generated-integration` `\{Entity}RepositoryIT` runs under
+  `integrationTest`, and the `generated-functional` `\{Entity}FT`
+  runs under `functionalTest`. Both touch Testcontainers, so they
+  stay behind `-PincludeGeneratedTests=true`; the default
+  `./gradlew integrationTest` / `./gradlew functionalTest` runs only
+  the hand-authored suites.
+
+=== The web stack every generated suite boots
+
+Every generated suite that starts an application context names its web
+application type among its inline `@SpringBootTest` properties (a
+generated benchmark, among the arguments it starts the application with)
+(`spring.main.web-application-type=servlet` or `=reactive`); none is left
+to detection. Spring Boot picks the servlet stack whenever Spring MVC and
+the servlet API are on the class path, and every functional-test class
+path carries Spring MVC through the framework's shared test fixtures, so a
+reactive application left to detection would start as a servlet one and
+fail for want of a servlet server. The property has to be inline on the
+test: Spring Boot chooses the test context from the test's own inline
+properties, never from `application.properties`.
+
+Each suite boots the stack serving what it drives:
+
+[cols="2,3"]
+|===
+| Suite | Stack
+
+| `\{Entity}FT`, `\{Entity}CliFT`, `\{Entity}MessagingFT`, `\{Entity}GraphQlFT`
+| The stack serving the entity's HTTP controller: reactive for
+  `@ExposeReactiveRest`, servlet for `@ExposeRest`. An entity declaring
+  both is tested on the reactive controller, which its `\{Entity}FT` drives.
+  An entity with no HTTP controller follows its own adapters: reactive when
+  any of them is (`@PersistR2dbc`, `@ExposeReactiveMessaging`, ...).
+
+| `\{Entity}FrontendFT`, `\{Entity}FrontendRenderFT`, the declared page suites
+| Always servlet: htmx is served by Spring MVC and Vaadin by its servlet,
+  whatever stack the entity behind the views uses.
+
+| `\{Entity}PT`, `\{Entity}ActionPT`
+| The entity's stack, as for its functional test. A benchmark starts the
+  application through `SpringApplication`, so it passes the type as a
+  command-line argument (`getExtraApplicationArgs()`).
+
+| `\{App}ActuatorFT`
+| Reactive only when every entity of the application is served
+  reactively and the application declares no view or page, the precedence
+  Spring Boot itself gives the servlet stack; an application declaring
+  nothing follows the build's default stack.
+|===
+
+The generator emits a constraint-aware default JSON body and a
+matching builder factory (`CompanyTestDataBuilder.aCompany()`) that
+produce a valid entity for any record-shaped source. Every writable
+top-level scalar is sampled with a type-appropriate value: strings get
+`"Sample <field>"`, every numeric type gets `100` (deliberately larger
+than a sample string's length so the common
+`numeric >= text.length()` cross-field invariant holds), booleans
+get `true`, `java.time` values (`Instant` included) get a fixed ISO-8601
+sample, and an enum gets its first declared constant — the same value the
+builder seeds, so a required field is never left out. The PUT body injects the path id only when the request
+type carries one (a `NONE` / `SINGLE` DTO topology, or a
+`@GenerateApplication` entity whose default is `NONE`); a `SPLIT`
+request/response pair or a custom `request` DTO has no id, so none is
+injected. The autowired repository field is named after the generated
+bean (`companyRepository`), so an application that declares extra
+repositories extending the generated one still resolves the injection
+by name instead of failing on an ambiguous by-type match. This covers:
+
+* The `\{Entity}MapperTest` builder round-trip (a plain JUnit unit
+  test with no Spring context, no DB, no HTTP).
+* The functional-test surface for the great majority of entities —
+  scalar records, validated fields (`@NotBlank`, `@Positive`, `@Size`),
+  single-field cross-field invariants, custom request/response DTOs,
+  SINGLE-mode DTOs, and entities with multiple repositories.
+
+What the generator still cannot synthesise, and which therefore needs
+a hand-written body, is narrower: a request DTO that *requires* a field
+the unauthenticated test cannot supply — a role-gated
+`@RestrictedField` write that is also non-nullable, or a required
+relationship / value-object the sampler skips. Those entities turn the
+generated FT off (`@GenerateTests(functional = false)`) and rely on a
+hand-authored functional test; everything else generates a working
+`\{Entity}FT`.
+
+When an entity carries `@Secured`, the generated `\{Entity}FT`
+authenticates itself. The emitter mixes in `FTSecuredAccessTest`,
+imports the turnkey `SecuredFtTestConfig` (an HMAC `JwtDecoder`, its
+reactive peer, plus a `JwtTestFactory` bean), and enables the framework's
+security filter chain with
+`@TestPropertySource("ultima-nexus.security.filter-chain.enabled=true")`.
+
+Authentication is decided *application-wide*, not per entity. The chain
+ends with `anyRequest().authenticated()`, so a single `@Secured` entity
+anywhere in the application makes every endpoint require a credential —
+including the endpoints of entities that declare no roles at all, and the
+application-scoped actuator and OpenAPI suites. Every generated suite in
+such an application therefore imports the JWT fixture and sends a token,
+while only the entities that declare roles also mix in the role
+assertions. Deciding this per entity is what would leave the unsecured
+entities' suites sending no credential into a locked application, where
+every request answers `401` and the failure names the capability under
+test rather than the missing token.
+The chain wires JWT resource-server validation automatically because a
+`JwtDecoder` bean is present, mapping the token's `roles` claim to
+`ROLE_*` authorities — the form the per-entity `hasAnyRole(...)` rules
+expect.
+
+The behaviour-exercising tests (CRUD, read, write, query) issue their
+requests through `requestClient()`, which the secured suite overrides to
+carry a Bearer token minted for the union of the entity's read and write
+roles, so they reach the handler instead of being rejected at the filter
+chain. The security tests assert the access-control outcomes directly:
+401 for an unauthenticated request, 403 for an authenticated principal
+whose role is insufficient (`FTSecuredReadRoleTest`, generated only when
+the entity declares read roles: an entity that restricts only writes or
+uses field-level authorization has reads open to any authenticated
+principal, so it is not given the suite), 200 for the correct role, and
+Bearer-JWT acceptance.
+
+Cross-site request forgery is covered by `FTBearerWriteTest` (writable
+module), mixed in for every `@Secured` entity that exposes `save`. Its two
+tests send the *same valid body* and differ only in credentials, which is what
+separates a credential refusal from an ownership or validation refusal of the
+body:
+
+* `shouldAcceptBearerAuthenticatedCreateWithoutAntiForgeryToken` issues the
+  create through `requestClient()`, i.e. as the owning principal (the token
+  carries every role the entity declares and, for an `@OwnedBy` /
+  `@OwnedThrough` entity, the owning subject) with no anti-forgery token, and
+  asserts a 2xx status.
+* `shouldRefuseSameCreateCarryingOnlyAmbientCredentials` sends the identical
+  create with only what a browser attaches by itself (a forged `Origin`,
+  `Sec-Fetch-Site: cross-site` and session cookies) and no `Authorization`
+  header, and asserts 401 or 403. Because the first test proves the body is
+  acceptable to the owner, the refusal can only be for want of a credential:
+  401 on a stateless bearer-token chain (which switches CSRF off, as CSRF
+  defends cookie-session clients and not token APIs; the ambient cookie must
+  never authenticate a write), 403 where the chain carries the CSRF filter.
+
+The generator cannot decide between those two outcomes at generation time:
+whether the chain carries the CSRF filter is fixed when the application starts,
+by its configured policy (`ultima-nexus.security.filter-chain.csrf`) and by
+whether an interactive federated sign-in gives it a session, none of which the
+entity's annotations carry. The suite is therefore generated in the one form
+that holds on both chains, with no run-time branch and no skip.
+`ServletCsrfProbe` / `ReactiveCsrfProbe` remain available for an application
+test that wants to ask the running chain.
+
+This makes the generated functional suite work end-to-end for a secured
+entity with no hand-authored security test and no security-excluding
+profile — `@GenerateTests(functional = false)` is reserved for the rare
+case where the request DTO *requires* a value the generated body cannot
+synthesise (for example a non-nullable role-gated `@RestrictedField`
+write the unauthenticated 401 test would also need omitted).
+
+The MapperTest suite is the most reliable signal — it has no
+runtime context and only exercises the Lombok builder. The
+example projects ship with every entity tagged and the
+MapperTest suite passing GREEN; running
+`./gradlew :spring-rest-api-annotation-example:functionalTest -PincludeGeneratedTests=true --tests "*MapperTest"`
+exercises 6 builder round-trips, all GREEN.
+
+== Annotation surface
+
+[cols="1,1,3"]
+|===
+| Attribute | Default | What it does
+
+| `unit` | `true` | Emit `\{Entity}MapperTest` (Lombok builder
+   round-trip; no Spring context, no DB)
+| `integration` | `true` | Emit the `\{Entity}RepositoryIT`
+   `@DataJpaTest` persistence slice (FindById / ExistsById / Save /
+   UpdateById / DeleteById against Testcontainers Postgres). The
+   service-layer IT and the `@WebMvcTest` controller-slice IT stay
+   reserved: a service tested with mocked output ports is a unit test
+   (no Spring context), and a controller slice would need the
+   feature-variable collaborator set declared as `@MockitoBean`,
+   which the metadata-only resolver cannot enumerate — that surface
+   is covered end-to-end by `\{Entity}FT`.
+| `functional` | `true` | Emit full HTTP-stack `\{Entity}FT` against
+   Testcontainers Postgres
+| `dataBuilder` | `true` | Emit fluent `\{Entity}TestDataBuilder`
+| `performance` | `false` | Emit JMH micro-benchmarks (opt-in)
+| `frontendLogic` | `true` | Emit the `\{Entity}FrontendLogicTest`
+   no-context unit test (route, backend selection, accessor contract).
+   Only when the entity also carries `@GenerateFrontend`.
+| `frontendRender` | `true` | Emit the `\{Entity}FrontendRenderFT`
+   Vaadin browserless render test. Only when `@GenerateFrontend`
+   selects the Vaadin backend over the default in-process binding, or
+   a `@GeneratePage` targets Vaadin (`\{Page}FrontendRenderFT`).
+| `frontendFullstack` | `true` | Emit the `\{Entity}FrontendFT`
+   htmx full-stack functional test. Only when `@GenerateFrontend` is
+   present over the default in-process binding, or a `@GeneratePage`
+   targets htmx (`\{Page}FrontendFT`).
+| `profile` | `@TestProfile()` | Nested tuning knobs
+|===
+
+The three frontend tiers activate only for a `@GenerateFrontend` entity or a `@GeneratePage` declaration, and mirror the feature's logic-and-presentation split: `frontendLogic` is the no-context port test, `frontendRender` the Vaadin browserless presentation test (tagged `generated-functional`), and `frontendFullstack` the htmx end-to-end test. A client-bound frontend generates only the logic tier — its render and full-stack paths reach a remote backend the in-process test cannot stand up. The render tier needs `com.vaadin:browserless-test-spring` on the test classpath. See xref:frontend.adoc[Generated Frontend] for the views these tiers exercise.
+
+The nested `@TestProfile` carries:
+
+[cols="1,1,3"]
+|===
+| Attribute | Default | What it does
+
+| `junitTags` | `{}` | Stamp `@Tag(...)` on every generated test
+   class (filter with `./gradlew test --tests ... -PjunitTags=fast`)
+| `activeProfiles` | `{"test"}` | Stamp `@ActiveProfiles(...)` on
+   every generated test class. Defaults to `test` once a
+   `@TestProfile` is declared (on the entity or its application), so an
+   `application-test.properties` beside the test sources is picked up.
+   With no `@TestProfile` declared anywhere, nothing is stamped and a
+   profile activated outside the test (`spring.profiles.active` on the
+   test task, `SPRING_PROFILES_ACTIVE`) stays in force — `@ActiveProfiles`
+   would replace it. Name different profiles to override, or pass
+   an empty array to stamp none and run under the application's
+   default profile.
+| `parallel` | `false` | Stamp
+   `@Execution(ExecutionMode.CONCURRENT)`. Off by default —
+   Testcontainers + shared schema does not tolerate parallel FTs
+   without per-test isolation.
+| `reuseTestcontainer` | `true` | Honoured by the framework's
+   `PostgresContainerTestConfig` when
+   `testcontainers.reuse.enable=true` is set in
+   `~/.testcontainers.properties`. Saves ~3 seconds per FT class.
+| `jmhForks` | `1` | JMH fork count
+| `jmhWarmupIterations` | `3` | JMH warmup iterations
+| `jmhMeasurementIterations` | `5` | JMH measurement iterations
+|===
+
+[#settings-precedence]
+=== Application-wide settings and precedence
+
+`@GenerateTests` on the class carrying `@GenerateApplication` sets the defaults for every entity of that application — the entities nested inside it and the top-level entities compiled with it.
+An entity still opts in with its own `@GenerateTests`; what it inherits is every setting it does not write itself.
+Each attribute — every tier flag and every `@TestProfile` member — resolves on its own, in this order:
+
+. the value the entity's `@GenerateTests` writes;
+. the value the application's `@GenerateTests` writes;
+. the default in the tables above.
+
+[source,java]
+----
+@GenerateApplication
+@GenerateTests(performance = true, profile = @TestProfile(activeProfiles = "it", junitTags = "slow"))
+public final class ShopApi {
+
+    @GenerateStack
+    @GenerateTests // performance, "it" profile and "slow" tag inherited
+    public record Order(@Nullable UUID id, String reference) {}
+
+    @GenerateStack
+    @GenerateTests(profile = @TestProfile(activeProfiles = "test"))
+    public record Invoice(@Nullable UUID id, String number) {} // own profile, inherited "slow" tag and performance
+}
+----
+
+Writing a member replaces only that member: `Invoice` above names its own `activeProfiles` and keeps the application's `junitTags`.
+An explicitly empty value is a written value — `activeProfiles = {}` stamps no `@ActiveProfiles` on the entity's suites even when the application names a profile.
+When neither the entity nor its application declares a `@TestProfile`, the suites carry no `@ActiveProfiles`, so a build that activates a profile for its test task keeps it.
+
+The resolved settings reach every generated suite: unit, integration, functional (REST, messaging, command line, GraphQL, frontend) and performance.
+A generated benchmark boots the application through `SpringApplication`, which does not read `@ActiveProfiles`; the benchmark base reads the annotation on the benchmark class and activates those profiles itself, and activates `test` for a hand-written benchmark that declares none.
+
+== Surface detection — only emit what is real
+
+Detection is *structural*: a test interface is mixed in only when
+the generated controller actually exposes the corresponding method.
+That way a framework profile such as `@ReadOnlyApi`, which narrows the
+operations it carries without the record naming them, still drives
+correct test generation — and a `path` declared on a profile
+(`@CrudApi(path = "/catalogue")`) is the path the generated suites call.
+The same holds across a relationship: a suite that seeds a related row,
+calls a sub-resource or link endpoint, or asserts a relationship's
+HATEOAS `href` uses the path the related entity declares, not the one
+derived from its name.
+
+[#mirroring-contract]
+=== The generated suite mirrors the generated application
+
+The operations you request are not always the operations your application exposes.
+Two rules narrow the surface, and the generated tests apply exactly the same two rules the code generator does — both read them from a single shared resolver, so a suite can never test an endpoint the application does not serve, nor miss one it does.
+
+* **Store-free output.**
+An entity whose writes are fulfilled by a side effect — `@CallAi` with no relational store, `@CallHttp` as the output adapter, a message producer — has nothing to read back.
+Its surface narrows to the write operations, and the generated stack emits no repository.
+* **Immutability.**
+An entity marked `@Persistence(immutable = true)` cannot be updated, so its surface narrows to the read operations.
+
+The transport and the persistence backend narrow the suite the same way.
+
+* **The input transport decides whether an HTTP-driven tier is generated.**
+The functional test drives the entity through `HttpTestClient`, the framework's own view of an HTTP client, which speaks to a blocking and a reactive server alike — so a reactive entity generates a functional test that reuses the same interfaces a blocking one does.
+It asserts the surface its application actually serves: the full CRUD set including PATCH, the page envelope in both offset and cursor mode, the filtered count, the grouped aggregate and the correlation id — but not the bulk and filtered writes, HATEOAS, idempotency or caching, which the reactive stack does not publish, nor full-text querying, which a hand-written functional test covers.
+The aggregate suite seeds its four rows over HTTP too, each carrying the group and filter values the scenario expects, and waits until the aggregate itself reports every row before asserting.
+An R2DBC entity is seeded over HTTP rather than through a repository, but its table is still truncated between tests through the `R2dbcEntityTemplate` — otherwise rows would accumulate and every assertion about how many rows a page holds would be a lie.
+A message-driven entity — `@ExposeMessaging` — publishes no controller, so it generates a *messaging* functional test instead of an HTTP one: it feeds an `EventMessage` into the generated consumer through a Spring Cloud Stream `TestChannelBinder` and asserts each write against the real table, because the entity exposes no read endpoint.
+The suite covers the inbound write lifecycle — save, update and delete — and adds a partial-update suite when the entity carries the patch operation, a restore suite when it is soft-delete restorable, a bulk suite (a `saveAll` batch followed by a `deleteAllById` batch) when the entity carries `@Bulk(SAVE_ALL, DELETE_ALL_BY_ID)` over messaging, and an events suite when it carries `@Events` publishing its created, updated and deleted events — the messaging peer of the HTTP `FTEventsTest`, asserting each command publishes its event after commit through the same `FTEventRecorder`.
+Every command a messaging suite sends must also be *accepted*: the suite subscribes a `MessagingFailureRecorder` to the application's `errorChannel`, and a command whose consumer throws — a refused update, a failed state change — fails the test with the refusal's cause. Without that check a refused command looks exactly like one that changed nothing observable. Each update command carries the full model with the target id, as an `Updated` event does.
+It also adds an *action* suite for each business-action command the entity carries — a self-mutation or void action generates a consumer, so the suite seeds a row, sends the action command carrying that id, and asserts the mutation landed on the persisted row; only actions with a `String` parameter are covered, because that value gives a column-agnostic assertion.
+A link-only many-to-many `@Relationship` adds a *link* suite: it seeds the owner and the target over their own save commands, sends the link command — the owner id in the message id, the target id in the payload — asserts the join row exists, then unlinks and asserts it is gone.
+The suite covers *every* such association, because the consumer generator emits a link / unlink pair for each one.
+The link suite resolves the target entity's own consumer prefix, table and save payload from its metadata, so the two sides are seeded exactly as the application would.
+It applies to a message-driven entity backed by a relational store; a message-in / message-out processor with no database has no table to assert against, and gets the relay suite below instead.
+A **store-free messaging relay** — `@ExposeMessaging(direction = "BOTH")` with no relational store — persists nothing: its output adapter assigns the identity and publishes a `Created` / `Updated` / `Deleted` event for each command.
+Its messaging functional test therefore asserts the published event, not a row.
+For each carried command it sends the message through the test binder and asserts the matching event was published *exactly once*, carrying every field of the command's payload (both read through the application's own serializer, so the comparison does not depend on how a value is formatted) and — for update and delete — the id the command targeted.
+The events are observed by `RelayedEventRecorder`, a plain listener on the application's event publication imported through `RelayEventRecorderTestConfig`, and the test pins `ultima-nexus.events.backend=spring` so the event is delivered in-process: which broker an application forwards its events to is the publisher's concern, proven by that publisher's own tests.
+Only the commands the entity actually exposes are driven — a relay generated without `DELETE_BY_ID` gets the save and update suites alone.
+The bulk suite is never added to a relay: bulk consumers are generated only for a JPA-backed entity, so a store-free entity declaring `@Bulk` has none to drive.
+A store-free entity whose output is a side effect other than a message producer — `@CallHttp`, `@CallAi`, a notification — gets no generated messaging write suite, deliberately: it publishes nothing the test could observe, and has no row either; what it does is the downstream call, covered where that call is exposed over HTTP.
+
+A **reactive message-driven entity** — `@ExposeReactiveMessaging` over `@PersistR2dbc` — binds `Function<Flux<Message>, Mono<Void>>` functions and has no JDBC `DataSource`, so its suites read the table back through the application's own `DatabaseClient` (`ReactiveMessagingTestHarness`).
+It generates `\{Entity}MessagingFT` from the reactive peers of the blocking suites, each added when it applies:
+
+* `FTReactiveMessagingWriteTest` — a save, an update and a delete message each land in the table; it applies when the entity exposes save, update and delete.
+* `FTReactiveMessagingEventsTest` — with `@Events` publishing created, updated and deleted (the delete event needs a find-by-id surface to load the removed snapshot), each command publishes its lifecycle event after commit, observed through the same `FTEventRecorder` the blocking suite uses.
+* `FTReactiveMessagingActionTest` — for a mutating `@Action` with a `String` parameter: the save function seeds a row, each action is sent as a message carrying the seeded id and a sampled value, and the row must carry that value.
+* `FTReactiveMessagingRestoreTest` — when the entity is soft-deleting, restorable and can be deleted: the save function seeds a row, a delete message hides it (the row stays in the table), and a restore message makes it visible again. For any soft-deleting entity the generated test also counts the visible rows in the write suite's delete assertion, because a soft delete keeps the row.
+* `FTReactiveMessagingPatchTest` — when the entity exposes a patch that its messaging input carries and has a writable text column: the save function seeds a row, a patch message changes that column, and the row must carry the new value.
+* `FTReactiveMessagingBulkTest` — with `@Bulk` enabling `SAVE_ALL` and `DELETE_ALL_BY_ID` over R2DBC (and `bulkDelivery` not `NONE`): a `saveAll` message carrying a JSON array of three items lands as three rows, then a `deleteAll` message carrying their ids removes them.
+* `FTReactiveMessagingBulkUpdateTest` — with `@Bulk` enabling `UPDATE_ALL` and a writable text column: a seeded row is replaced by an `updateAll` message, and the row must carry the changed value.
+
+The suites need the entity's `save` operation to seed the row.
+A reactive function logs and skips a refused message instead of failing the sender, so a refused patch cannot be told from one that changed nothing observable; the patch and update-all suites therefore prove their command by an effect only that command produces - a text column marked as changed - and the generator and the suites decide whether a function exists with one shared predicate, so a suite is never emitted for a function the generator did not produce.
+
+Every wait is bounded at fifteen seconds.
+The benchmark drives the running application over real HTTP, which is the same wire whether the entity's REST surface is the blocking MVC controller or the non-blocking WebFlux one — so `performance = true` generates a benchmark for either. The base class supplies both the JDBC and the R2DBC connection properties at boot and reads the context path from whichever key the running stack uses (`server.servlet.context-path` or `spring.webflux.base-path`), so neither stack needs a bespoke harness.
+The persistence slice is unaffected: it exercises the store, not the transport.
+* **The persistence backend decides whether a repository slice is generated.**
+The integration slice is a `@DataJpaTest` over the generated Spring Data repository, so it applies to `@PersistJpa`.
+A `@PersistJooq` or `@PersistR2dbc` entity owns a table but reaches it through a generated output port over a `DSLContext` or a reactive client, so there is no repository to slice against.
+The slice receives its collaborators through a constructor and qualifies the repository by its Spring Data bean name, so an application that registers further repositories extending the generated one still resolves unambiguously.
+
+A command-line entity — `@ExposeCli` — likewise publishes no controller, so it generates a *command-line* functional test: it assembles the same command tree the startup runner builds, executes `\{command} save --body {...}` in-process, and asserts the exit code and the persisted row over JDBC, because the command line returns no response body.
+It applies when the save operation is carried over the command line and the entity is backed by a relational store.
+
+Both suites write as their surface's configured principal. For an entity with write-restricted `@RestrictedField` fields, the generated test grants that principal every role those fields admit — `ultima-nexus.cli.principal.roles` or `ultima-nexus.messaging.consumer.principal.roles` — and sends the full body, so the happy path is a principal allowed to write the whole row. Whether a principal without the role is refused is an application decision to prove with a hand-written test.
+
+A jOOQ-backed REST entity generates every tier except the repository slice.
+
+What follows for a **store-free** entity is not an omission but a consequence:
+
+[cols="1,3"]
+|===
+| Tier | What is generated
+
+| Unit
+| The mapper and validator tests, as for any entity.
+
+| Integration
+| Nothing. The only integration slice the framework generates is the `@DataJpaTest` persistence slice, and a store-free entity has no repository and no table to slice against.
+
+| Functional
+| A write-only suite. It autowires no repository and no `EntityManagerFactory`, overrides `cleanDatabase()` to a no-op, and seeds by naming an id rather than storing a row — because the application's `deleteById` has no store to delete from and its `updateById` forwards the id without resolving it. The missing-entity (`404`) suites, `FTUpdateByIdNotFoundTest` and `FTDeleteByIdNotFoundTest`, are not generated, since an application with no store never learns that an entity is missing.
+
+| Performance
+| Nothing. The generated JMH benchmark measures read endpoints, and a store-free entity exposes none.
+|===
+
+=== How a suite empties the store between tests
+
+`@Transactional` cannot roll back what a `RANDOM_PORT` server wrote, so every HTTP-driven suite -- the REST
+`\{Entity}FT` and the htmx `\{Entity}FrontendFT` alike -- empties the entity's store before each test, through the
+bean of the backend the entity is persisted through. It injects that bean and no other:
+
+[cols="1,2",options="header"]
+|===
+| Backend | How the store is emptied
+
+| JPA
+| The test composes `FTJpaTestBase` (module `spring-jpa-functional-test`, the only functional-test module that names a JPA type): `getEntityManagerFactory()` returns the injected `EntityManagerFactory`, and `cleanDatabase()` truncates every mapped table. `FTTestBase` itself names no JPA type, so a Spring Data JDBC, jOOQ or R2DBC test starts in an application with no JPA jar.
+
+| Spring Data JDBC
+| `cleanDatabase()` calls `JdbcAggregateTemplate.deleteAll(\{Entity}Entity.class)`.
+
+| jOOQ
+| `cleanDatabase()` runs `dsl.deleteFrom(Tables.\{ENTITY}).execute()` on the injected `DSLContext`.
+
+| R2DBC
+| `cleanDatabase()` deletes every row through the `R2dbcEntityTemplate`.
+
+| No relational store
+| `cleanDatabase()` does nothing.
+|===
+
+An application persisting only through Spring Data JDBC or jOOQ has no JPA bean at all, so its frontend suite
+starts there too, and a row one test created never trips a unique constraint in the next. The
+`example-spring-tenancy-relational` example proves it with an htmx frontend on a JDBC (`Branch`) and a jOOQ
+(`Ledger`) entity. The application-scoped `\{App}ActuatorFT` reads global endpoints and no rows, so it injects no
+store bean and empties nothing.
+
+=== How a suite writes the rows the application cannot create
+
+Most suites seed through the application's own create: the generated repository, or the output port of a JDBC or
+jOOQ entity, or a `POST` on a reactive stack. An entity whose REST surface creates no row -- a read-only entity, or
+one that only updates -- is seeded straight into its store instead, through the same bean the suite empties it
+with. Every suite part does so the same way: the find-all, filter, aggregate and full-text-search datasets, the
+by-id seed, the bulk and filtered-write rows, the many-to-many link rows and the parent of a sub-resource.
+
+[cols="1,2",options="header"]
+|===
+| Backend | How a row is written
+
+| JPA
+| Persisted through an entity manager the injected `EntityManagerFactory` opens, inside its own transaction.
+
+| Spring Data JDBC
+| Inserted through `JdbcAggregateTemplate.insert(...)`, with the random id the generated create would assign. When
+the suite runs as a tenant, the template is confined with `JdbcTenancy`, so a tenant-scoped row carries the suite's
+tenant.
+
+| jOOQ
+| Inserted through `dsl.insertInto(Tables.\{ENTITY})` with the random id the generated create would assign; a
+soft-deleting table gets the row live (`DELETED = false`), and a tenant-scoped table gets the suite's tenant in
+`TENANT_ID`.
+
+| R2DBC
+| Inserted through `R2dbcEntityTemplate.insert(...)`, with the random id the generated create would assign.
+|===
+
+So no generated suite of a Spring Data JDBC, jOOQ or R2DBC entity -- functional, frontend, performance, controller
+slice, unit -- names a JPA type or injects a JPA bean: only a JPA entity's suite injects the
+`EntityManagerFactory`, and a controller slice mocks the on-the-fly projection beans only for a JPA entity, the only
+one whose controller injects them. The `example-spring-persistence-jdbc` and `example-spring-persistence-jooq`
+applications switch the JPA auto-configurations off, so their generated suites run with no entity-manager factory
+in the context; their `Voucher` (JDBC) and `Tide` (jOOQ) entities serve no create, so their suites write every row
+they read through the store.
+
+Three relationship suites seed the owner and its related rows: the HATEOAS relationship-link suite, the
+relationship-traversal filter suites and the relationship-collection patch suite. A JPA entity is seeded as one
+object graph, persisted through the entity manager. The other relational stores keep a reference as a key or a
+join-table row that no row object writes, so each is written the way the store keeps it:
+
+[cols="1,3",options="header"]
+|===
+| Relationship | Seed
+
+| To-one reference
+| JPA: the related entity set on the builder. Spring Data JDBC: `AggregateReference.to(target.getId())` set on the
+builder. R2DBC: the stored related entity set on the builder, which derives the key column. jOOQ: the key written as an
+explicit `.set(Tables.OWNER.<FIELD>_ID, target.getId())` of the insert, because a jOOQ record maps scalar columns only.
+
+| Many-to-many
+| An `INSERT INTO <owner>_<target> (<owner>_id, <target>_id)` through the store's own SQL handle: the
+`NamedParameterJdbcOperations` of JDBC, the `DatabaseClient` of R2DBC, the `DSLContext` of jOOQ. The patch suite reads the
+links back with a `SELECT COUNT(*)` on the same table.
+
+| Inverse one-to-many
+| The child rows are written with the owning side's reference to the stored owner, as for a to-one. A Spring Data JDBC
+one-to-many is part of its aggregate and is not patched from ids, so the patch suite does not apply to it.
+|===
+
+The rows these suites seed in the related tables are emptied after the entity's own rows between tests (the
+children of an inverse collection before them), because only the entity's own table is emptied by default; the
+`example-spring-persistence-jdbc`, `example-spring-persistence-jooq` and `example-spring-reactive` applications carry
+the entities (`Pier`/`Harbor`, `Crane`/`Hoist`, `Gangway`/`Wharf`, `Derrick`/`Winch`) that prove them on each store.
+The HATEOAS relationship-link suite needs the HATEOAS classpath, which the reactive stack does not have.
+
+NOTE: The shared framework starters still put the JPA libraries on the class path of a JDBC or jOOQ application;
+only the JPA runtime is switched off. The generated suites themselves need none of it.
+
+=== How seeded rows stay distinct on unique fields
+
+Many suites store several rows of one entity: the pagination, filter, count, aggregate, search, bulk, filtered-write
+and relationship suites, the messaging batch and the GraphQL filter seeds. Every one of those rows is a row of the
+seed with its own index, built by `\{Entity}TestDataBuilder.a\{Entity}(index)` or posted as the create body of that
+same row, and row `n` carries a value of its own in every field a unique rule needs: a `@Unique` field alone or
+grouped, a `@Schema` unique constraint, a unique index and the business key, on JPA, Spring Data JDBC, jOOQ and
+R2DBC alike. A tenant-scoped entity's rules lead with the tenant column, which every row of a seed shares, so the
+same fields vary there.
+
+[cols="1,2",options="header"]
+|===
+| Field type | Value of row `n`
+| `String` | its sample followed by the index: `"Sample Code-" + n`, shortened or padded to its `@Size`, and reduced to
+letters and digits, then to the bare index, when its `@Pattern` refuses the dash or the sample
+| a number (`int`, `long`, `short`, `double`, `float`, their boxes, `BigDecimal`, `BigInteger`) | `1000 + n`,
+moved down so that every row up to the hundredth stays within its `@Max`
+| a `java.time` value | its sample moved forward by `n` days (`LocalDate`) or `n` seconds (every other type)
+| `UUID` | `new UUID(0, 1000 + n)`
+|===
+
+One field per rule is enough to make two rows distinct, so a compound rule varies one member: its last text member,
+otherwise its last member of another type above, the leading columns being its scope. The plain
+`a\{Entity}()` sample is unchanged, so a request body, a business-key lookup and the first row a test persists still
+read `"Sample Code"`; a test that persists a second row gets row `1`.
+
+A write that puts one value on several rows cannot keep a unique field distinct: the filtered update, whose
+template replaces every matching row, is not generated for an entity with a unique rule, and the filtered patch
+writes a field no unique rule constrains, or is not generated. A bulk patch writes each item its own value
+instead. The aggregate suite never groups by a field a unique rule varies, and the traversal suites never filter on a
+related entity's such field, since both scenarios need two rows sharing the value.
+
+A unique rule none of whose fields can take a value per row -- an enum, a boolean, a reference, the owner, the
+state of a state machine, or a text or number whose declared bounds leave fewer than a hundred values -- fails the
+compilation, naming the rule; add a field the rows can differ on to the rule, or turn the generated functional tests
+off with `@GenerateTests(functional = false)`.
+
+=== Outbound boundaries are provided, not removed
+
+A functional test starts the whole application, so an entity that calls a model or a downstream service would otherwise need one reachable.
+The framework provides that boundary rather than skipping the layer, exactly as `PostgresContainerTestConfig` provides the database:
+
+[cols="1,3"]
+|===
+| Adapter | Imported automatically
+
+| `@CallHttp` / `@CallHttpReactive`
+| `HttpDownstreamTestConfig`, which starts a real downstream server (`HttpDownstream`, a WireMock container) and resolves every service the application calls to it. The application's own HTTP client — `RestClient` on a blocking stack, `WebClient` on a reactive one — sends real requests, so its status handling is exercised too. When the entity's REST surface creates rows, the generated suite also mixes in `FTHttpDownstreamTest`: an accepted create reaches the service exactly once, and a create the service answers `503`, or whose connection it resets, answers `502 Bad Gateway` with a problem body.
+
+| `@CallAi`
+| `AiStubTestConfig`, which registers a `RecordingAiPort` as the primary AI completion and structured port. A `COMPLETION` directive receives a fixed completion; a `STRUCTURED` directive fails with a message naming the fix, because the stub cannot invent an application type. Every prompt is recorded.
+|===
+
+Every layer the generator emits — controller, input adapter, service weave, output port, output adapter — runs unchanged.
+Only the far side of the socket, or the model call, is supplied by the test.
+A hand-written test that only needs to observe the request a `@CallHttp` side effect built can still import `HttpClientStubTestConfig`, which replaces the port with a `RecordingHttpClientPort` — see xref:test:functional-tests.adoc[Functional Tests].
+
+[cols="2,3,3"]
+|===
+| Detected surface | FT interfaces added | FT interfaces skipped
+
+| `@GenerateStack(operations = \{FIND_BY_ID})` | `FTFindByIdTest` |
+   every writable / filter / bulk / patch interface
+| `@BusinessKey` (with a save surface, on a `String` or integral
+   field) | `FTBusinessKeyLookupTest` (persists a row through the save
+   endpoint, then asserts `GET /<resource>/by-business-key/...` returns
+   `200` for its business key and `404` for one no row carries — single
+   or compound key) |
+   the suite is skipped when the entity has no save surface or a
+   business-key component is a type the generated save body cannot
+   reproduce (a `UUID`, a temporal) — cover those with a hand-authored
+   test
+| `@CompositeKey` (2+ fields) | the by-id read / save / update / delete
+   FT suites plus offset and cursor pagination (the framework's
+   `CursorIdCodec` flattens the `@EmbeddedId` keyset into its inner
+   columns for the cursor token), with the identity bound as the
+   `\{a}:\{b}` path segment and carried as the nested `"id": {...}` request
+   body |
+   the generated-id save contract (an `@EmbeddedId` is caller-supplied)
+| `@Id(stronglyTyped = true)` / a single-component record id type | the
+   by-id read / save / update / delete FT suites plus offset and cursor
+   pagination, treating the `\{Entity}IdEmbeddable` as a single-component
+   embedded key — the id is bound as one plain path segment (`/\{uuid}`)
+   and carried as the nested `"id": {"value": ...}` request body |
+   the generated-id save contract (same as `@CompositeKey`)
+| `@Queryable(filterable = true)` | `FTFilterableFindAllTest`
+   (asserts the exact-match operator `<field>Eq` reaches the filter chain
+   and returns the expected match count, and the unknown-parameter
+   contract: a query parameter matching no component is silently ignored,
+   the typed record being the allowlist). Every further operator is its
+   own suite, mixed in only when the chosen field exposes it:
+   `FTFilterableNeqTest` (`<field>Neq`), `FTFilterableStartsWithTest`
+   (`<field>StartsWith`, and the `<field>Eq` OR `<field>StartsWith`
+   disjunction under `or=true` with the same pair's conjunction default),
+   `FTFilterableInTest` (`<field>In`), `FTFilterableCaseInsensitiveContainsTest`
+   (case-insensitive `<field>IContains`) and `FTFilterableNotContainsTest`
+   (negating `<field>NotContains`). Whenever the entity serves
+   `GET /count`, whether through `count = true` or a `COUNT` operation, and
+   on the servlet and reactive stacks alike, `FTFilterableCountTest`
+   asserts both the filtered `/count` consistency and the unfiltered
+   `GET /count` total against the seeded row count. The
+   generator picks the entity's
+   first plain-`String` filter field, seeds a deterministic
+   three-row dataset, and reads the chosen field's resolved operator
+   allowlist: an operator the field is curated away from (for example
+   under `@Filter(operators = {EQ, STARTS_WITH})`) gets no suite, so no
+   test passes on a query parameter the controller ignores. The total-count assertion follows the
+   collection wire shape automatically (`$.page.totalElements` for a
+   HATEOAS `PagedModel`, `$.totalElementsOrNull` for a raw page) |
+   the suite is skipped when the entity exposes no plain-`String`
+   filter field. An inverse-relationship traversal filter proven to run
+   as a single prepared statement on a cold cache is verified with a
+   hand-authored test, because that guarantee needs the owner and
+   related rows seeded directly through a committed-and-closed
+   persistence context rather than warmed over HTTP
+| `@Queryable(aggregate = true)` | `FTAggregateTest` (asserts the
+   `GET /aggregate` endpoint: the scalar `?aggregate=count()` returns a
+   single row with the total count, `&groupBy=<field>` over a
+   `@Groupable` column returns one row per distinct group value with
+   the buckets summing to the total; a malformed projection and a group-by path outside the `@Groupable`
+   allowlist are answered with `400` and a problem detail). When a second
+   filterable `String` scalar exists, `FTAggregateFilterCompositionTest`
+   asserts the typed filter parameters compose, so a
+   `<field>StartsWith=...` narrows the buckets to the matching subset.
+   A blocking REST entity also gets `\{Entity}AggregateControllerIT`, a
+   `@WebMvcTest` slice composing `MvcControllerAggregateTest` with every
+   controller collaborator mocked and the input adapter stubbed, which
+   asserts the endpoint binds the typed aggregate and filter records and
+   answers JSON. A WebFlux entity gets no aggregate slice and is covered by
+   the functional suite instead.
+   The generator seeds four rows spanning two distinct group values;
+   the group-by field may be a plain `String` scalar or an `enum` (its
+   first two constants anchor the two buckets) |
+   the suite is skipped when the entity exposes no group-by field the
+   generator can seed with two distinct deterministic values (a plain
+   `String` scalar or an `enum` with at least two constants). The
+   filter-composition suite is additionally not generated when the only
+   filterable scalar is the group-by field itself. Numeric aggregates
+   (`sum` / `avg` / `min` / `max` over an `@Aggregatable` field) and
+   the single-prepared-statement guarantee are verified with a
+   hand-authored test
+| `@Searchable` field(s) / `@Schema(searchable = ...)` | `FTFullTextSearchTest`
+   (asserts the PostgreSQL full-text search surface on `findAll`: the
+   `searchVectorMatches` filter component compiled to
+   `search_vector @@ plainto_tsquery('english', '<term>')`, the
+   synthetic `_searchRank` sort key compiled to
+   `ORDER BY ts_rank(...) DESC`, and the empty-page result for an
+   unmatched term). The generator seeds three rows on the resolved
+   searchable field — one single-mention, one multi-mention (the
+   relevance-ranked top row), one non-matching — and pins the term,
+   counts, and top-ranked value |
+   the suite is skipped when the entity exposes no searchable text
+   field the generator can resolve from `@Schema(searchable = {...})`
+   or a field-level `@Searchable` marker
+| `@Queryable` (any of `filterable` / `count` / `aggregate`) |
+   `FTOnTheFlyFieldsTest` (asserts the ad-hoc `?fields=` sparse-fieldset
+   surface woven into both read endpoints: `GET /\{id}?fields=id,<field>`
+   returns a single projected row with only the requested leaves,
+   `GET ?fields=<field>` returns a page of projected rows, and
+   `?fields=<field>,<unknown>` is rejected with a 400). The generator
+   seeds one row with a chosen plain-`String` scalar set to a known
+   value and projects that leaf |
+   requires both `findById` and `findAll`; the suite is skipped when the
+   entity exposes no readable, writable plain-`String` scalar leaf the
+   generator can seed and assert on (a read- or write-restricted field
+   carrying `@RestrictedField(roles = ...)` is never picked — explicit
+   restricted-field projection authorisation is an entity-specific edge
+   case verified with a hand-authored test)
+| `@Queryable(projections = {...})` | `FTNamedProjectionsTest` (asserts
+   the named-projection endpoints each projection record contributes: the
+   by-id endpoint `GET \{basePath}/\{id}/\{view}` returns the projected row
+   keyed by its id, the collection endpoint `GET \{basePath}/\{views}`
+   returns a non-empty page of projected rows, a by-id miss returns a
+   404; for a JPA-persisted entity `FTNamedProjectionStatementCountTest` also
+   asserts that the by-id query executes a single prepared statement — proving
+   no N+1 on relationship-traversed leaves, through the framework
+   Hibernate-statistics test config the generator imports automatically; an
+   R2DBC, JDBC or jOOQ entity has no Hibernate session, so that assertion is
+   left out).
+   The generator resolves the two REST path segments and the component
+   names from every projection record listed on the entity |
+   one scenario is emitted per declared projection, so a multi-projection
+   entity exercises each view in turn
+| `@Queryable` + a to-one relationship | `FTExpandTest` (asserts the
+   `?expand=` fetch-graph surface on `findAll`:
+   `GET ?expand=<relationship>` fetches the page in a single prepared
+   statement — proving the JPA fetch-graph hint eliminates the per-row
+   N+1 that lazy access would otherwise cause, asserted through the
+   framework Hibernate-statistics test config the generator imports
+   automatically — and `GET ?expand=<unknown>` is rejected with a 400.
+   The generator expands the entity's first to-one relationship) |
+   the suite is skipped when the entity exposes no to-one relationship to
+   expand; the single-statement assertion checks only the status and the
+   query count, so it is independent of the raw-page vs HAL `PagedModel`
+   body shape
+| `@Queryable(count = true)` | `FTCountQueryStatisticsTest` (asserts the
+   `GET \{basePath}/count` surface: a deterministic set of seeded rows is
+   counted in a single prepared statement — a single `SELECT COUNT`, no
+   per-row N+1 — and the returned value matches the seeded count, both
+   asserted through the framework Hibernate-statistics test config the
+   generator imports automatically, so the suite applies to a JPA entity
+   only. The generator seeds through the repository when a save surface
+   exists, otherwise through a cold `EntityManager`) | the suite is skipped when the entity does not expose
+   the count endpoint
+| `@Observed` (with `save` + `findAll`) | `FTObservabilityTest` (asserts the
+   framework Micrometer observation weave: routing `save` then `findAll`
+   through the HTTP stack records a framework observation named
+   `ultima-nexus.crud` carrying the `\{prefix}#\{operation}` span name and the
+   `entity` / `operation` / `layer` low-cardinality tags. The generator
+   imports the framework `ObservationFtTestConfig` — contributing a
+   `TestObservationRegistry` — and enables annotation-driven observations
+   via a test property; the observed prefix mirrors the service-side rule
+   (`@Observed(spanName = ...)` when set, otherwise the decapitalised entity
+   name)) | the suite is skipped when the entity is not `@Observed` or does
+   not expose both a `save` and a `findAll` that `@Observed` observes
+| any entity exposing `findAll` | `FTCorrelationIdTest` (asserts the
+   universal per-request correlation-id filter: an inbound `X-Request-ID`
+   is echoed back unchanged on the response, and one is generated when the
+   caller supplies none. The behaviour is wired by the framework's
+   `MdcCorrelationIdFilter` in any servlet application, independent of any
+   per-entity annotation) | the suite is skipped when the entity exposes no
+   `findAll` collection endpoint to probe
+| `@Relationship(... link = true)` on a `@ManyToMany` | `FTRelationshipLinkTest`
+   (asserts the link lifecycle the join sub-resource exposes under
+   `\{basePath}/\{ownerId}/\{relationship}`: `PUT /\{targetId}` links the
+   target — 204 — after which `HEAD /\{targetId}` returns 200, the
+   `/count` endpoint returns 1 and the collection endpoint returns one
+   row; `DELETE /\{targetId}` unlinks — 204 — after which `HEAD` returns
+   404 and `/count` returns 0). The generator persists an owner and a
+   target through their generated test-data builders and drives the
+   whole lifecycle over HTTP, so it generalises to any link-capable
+   relationship | the suite is skipped when the entity owns no
+   link-capable `@ManyToMany` relationship
+| `@Relationship(... generate = {LINK, FIND, COUNT})` on a `@ManyToMany` |
+   `FTRelationshipFindLinkedTest` (asserts the read sub-resources the join
+   exposes under `\{basePath}/\{ownerId}/\{relationship}`: `GET` returns the
+   paginated linked collection — framework `Page` shape `$.content[]` /
+   `$.pageRequest`, honouring `?page=&size=&cursor=` — and `GET /count`
+   returns the link total as a bare number, zero when the owner has no
+   links). The generator seeds the links through the public `PUT` link API
+   — the same path a real client uses — so it needs the link vocabulary in
+   addition to `FIND` and `COUNT` | the suite is skipped when the entity
+   owns no link-capable `@ManyToMany` that also generates the finder and
+   the count. The single-prepared-statement (no-N+1) guarantee is verified
+   by a hand-authored test that seeds the join rows directly for a
+   cold-cache read window — API-seeding warms the persistence cache, so the
+   generated suite asserts only the functional read contract
+| Reads declared on the inverse side of a link-capable `@ManyToMany`
+   (the owners a target is linked to, served as
+   `\{targets}/\{targetId}/\{owners}`) | `FTInverseLinkListTest` /
+   `FTInverseLinkCountTest` — two owners are linked to a fresh target and a
+   third to another target through the owner's public `PUT` link API; the
+   listing's total under `?total=true` and the `/count` endpoint must both
+   report exactly the two. The total is read through the generated
+   `getStoredCountPath()` hook — `$.totalElementsOrNull` on a plain page,
+   `$.page.totalElements` on a HAL page — so a `@Queryable(hateoas = true)`
+   owner is covered too | the listing suite is skipped for an owner that
+   pages by cursor, whose page carries no total
+| A to-one `@Relationship` whose parent declares `generate = CREATE_WITH_CHILDREN` on
+   its collection, on a JPA entity with a DTO topology and no other required
+   parent | `FTCreateWithChildrenTest` (a parent with three children is stored in
+   one request, answered in order with their ids, and every row is read back and
+   counted through the store) and, when the child has a field a create must
+   carry, `FTCreateWithChildrenRefusedTest` (the third of three children
+   omits it: the request is a `400` naming `<collection>[2].<field>` and neither
+   the parent nor the other children are stored). The bodies are sampled from
+   both entities' own metadata | none
+| A to-one `@Relationship` the entity serves under its parent's path
+   (`generate = SUB_RESOURCE` or a read the parent declares) on a JPA entity
+   under `@GenerateDto(mode = NONE)` | `FTToOneReferenceTest` (a create naming
+   the parent as `{"id": "..."}` is read back through the entity's own
+   endpoint with the same `$.<field>.id`), `FTToOneReferenceReplaceTest` (a
+   `PUT` naming another parent moves the row) and `FTToOneReferencePatchTest`
+   (an RFC 7396 merge patch and an RFC 6902 `replace` do the same). Each scenario
+   reads the row back, because a reference the store silently dropped would
+   still be echoed by a response built from the request. The parents are seeded
+   through the same hooks the sub-resource suites use | the replace suite
+   needs `UPDATE_BY_ID`, the patch suite `PATCH_BY_ID`, and each strategy
+   is skipped when the entity does not accept its media type
+| `@Filter(traversable = true)` on a relationship of a
+   `@Queryable(filterable = true)` entity | `FTRelationshipTraversalTest`
+   (asserts filtering an owner by a leaf reached through one of its
+   relationships: `GET ?<base>Eq=<value>` and `GET ?<base>StartsWith=<prefix>`
+   return the matching owners, where `<base>` is the camelCase-flattened
+   dotted path — `company.name` becomes `companyName`, `tags.label` becomes
+   `tagsLabel`. The generator seeds the related targets carrying the chosen
+   leaf values and the owners pointing at them, picking the seed graph by
+   shape — a single target for a one-hop singular traversal, a set of
+   targets for a collection-element traversal). For a collection-element
+   leaf the predicate compiles to an `EXISTS` subquery, so the additional
+   `IN` test, the separate `FTRelationshipTraversalCollectionTest`, asserts
+   that an owner with several matching elements appears once; it is mixed in
+   only for a collection-element traversal, since a one-hop singular
+   traversal cannot produce duplicates. The same suite also covers an
+   <em>inverse</em> traversal — a deeper scalar leaf of the target side of an
+   `@OneToMany(mappedBy = ...)` exposed via `@Filter(inverseTraversable = true)`
+   on the owning `@ManyToOne` (for example filtering `/projects?tasksDescriptionEq=...`
+   by a `Task` field). The generator seeds the inverse graph by persisting the
+   owners and the target rows that point back at them through the `mappedBy`
+   field, and treats the inverse leaf as a collection (the `EXISTS`-subquery
+   no-duplicate `IN` test applies) | the suite is skipped when the entity
+   exposes no filterable `String` leaf reached through a relationship and
+   curated with at least the `EQ` and `STARTS_WITH` operators
+| `@Relationship(patchable = true)` on a collection of an entity exposing
+   `patchById` | `FTRelationshipPatchTest` (asserts the wholesale-replace
+   the parent's `PATCH /\{id}` endpoint exposes for the relationship
+   collection: RFC 6902 `replace /<rel>` swaps the set, `remove /<rel>`
+   clears it; RFC 7396 `{"<rel>": [...]}` swaps it, `{"<rel>": null}`
+   clears it — each verified against the persisted collection size. The
+   documented rejection contracts are also asserted: a non-array value, a
+   resource-identifier object carrying any member beyond `id`, and a
+   sub-path under the collection are each rejected with 400, and an array
+   referencing an unknown id is rejected with 400 and the whole patch rolls
+   back. The generator seeds an owner linked to two targets plus one
+   standalone target; for an inverse `@OneToMany(mappedBy = ...)` the seed
+   and the applier both set the owning-side foreign key, since JPA ignores
+   inverse-side collection state) | the suite is skipped when the entity
+   owns no `@Relationship(patchable = true)` collection
+| `@Queryable(hateoas = true)` | `FTHateoasLinksTest` (asserts the
+   HAL `self` rel on a single-resource read), `FTHateoasEditLinkTest`
+   (asserts the `edit` rel is offered exactly when the caller may write:
+   present on a writable resource, absent on a read-only one or one whose
+   writes are restricted to a role the suite does not hold) and, for an
+   entity with a collection endpoint, `FTHateoasEmbeddedTest` (the
+   `_embedded` envelope) — requires a `findById` surface and the HATEOAS
+   starter on the test classpath |
+   the raw-shape `FTFindAllTest` — a HATEOAS controller returns a HAL
+   `PagedModel` (`$._embedded` / `$.page`) instead of the raw page
+   shape (`$.content` / `$.pageRequest`) the suite asserts. Richer
+   hypermedia assertions — HAL-FORMS `_templates` affordances,
+   role-gated affordance suppression, `_links.search` URI templates,
+   cursor `_links.next` / `prev` navigation — are entity-specific and
+   verified with a hand-authored subclass
+| `@Queryable(hateoas = true)` with a singular `@Relationship` whose
+   link surface advertises a `_links.<rel>` entry, where the link target
+   itself carries `@GenerateTests` | `FTHateoasRelationshipLinksTest`
+   (asserts the per-relationship HAL link: a single-resource read of an
+   owner that references a target advertises `_links.<rel>.href` ending
+   in the target id; an owner persisted without the relationship omits
+   the rel entirely — the RFC-8288 advertise-only-when-dereferenceable
+   contract). The generator seeds the target through the target's
+   `\{Target}TestDataBuilder` | the suite is skipped when the entity has
+   no singular relationship link, or its link target has no generated
+   test-data builder (no `@GenerateTests`) — in that case the
+   presence/absence contract is verified with a hand-authored test that
+   seeds the target through its Lombok builder
+| `@Secured(cors = @Cors(origins = ...))` with at least one explicit
+   non-wildcard origin | `FTCorsPreflightTest` (asserts the per-entity
+   CORS overlay woven onto the controller: an `OPTIONS` preflight from an
+   allowed origin returns 200 with `Access-Control-Allow-Origin` echoing
+   the origin and the `Allow-Methods` / `Allow-Headers` / `Max-Age`
+   headers present, while a preflight from a disallowed origin is
+   rejected with 403). The generator reads the allowed origin and method
+   from the resolved `@Cors` configuration | the suite is skipped when
+   the entity declares no per-entity `@Cors` overlay, or its overlay
+   allows every origin via `*` (no fixed origin the preflight could
+   assert against)
+| `@ApiMeta(deprecated = true, ...)` with the OpenAPI starter on the
+   test classpath | `FTOpenApiDeprecationHeadersTest` (asserts a `GET`
+   on the entity's collection path returns the RFC 9745 `Deprecation`,
+   RFC 8594 `Sunset` and RFC 8288 `Link` successor-version headers the
+   generated controller weaves onto every operation of a deprecated
+   entity) | the suite is skipped when the entity is not deprecated or
+   the OpenAPI starter is absent
+| `@ApiMeta(version = 2)` on the entity plus
+   `@ApiInfo(versioning = MEDIA_TYPE)` on the application, with the
+   OpenAPI starter on the test classpath | `FTOpenApiVaryHeaderTest`
+   (asserts a `GET` on the versioned endpoint emits `Vary: Accept`, so
+   shared caches key on the negotiated media type). The `Vary` header is
+   stamped on cached reads, so this pairs with `@Cached` on a read-only
+   versioned resource | the suite is skipped when the application does
+   not use the `MEDIA_TYPE` strategy, the entity is unversioned, or the
+   OpenAPI starter is absent
+| `@GenerateApplication` with the OpenAPI starter on the test classpath
+   (application-scoped — emitted once on `\{App}ActuatorFT`, not per
+   entity) | `FTOpenApiSpecTest` (asserts the springdoc spec endpoint
+   `/v3/api-docs` returns 200 and parses into a typed `OpenAPI` document
+   with at least one path, one schema, and a non-blank `info` title and
+   version). The generated test supplies the `parseOpenApiSpec()` hook
+   through the framework's `OpenApiSpecs`, so the application declares no
+   parser dependency of its own | the suite is skipped when the
+   OpenAPI starter is absent. Application-level spec assertions bound to
+   the application's own `@ApiInfo` document metadata, `@ApiSecurity`
+   schemes, and per-entity `@ApiMeta` operation overrides remain
+   hand-authored, since they are not derivable per entity
+| Any entity with `findById` exposed and the OpenAPI starter on the test
+   classpath | `FTOpenApiStatusMatrixTest` (parses the live `/v3/api-docs`
+   and asserts, per operation, that the documented HTTP status set
+   contains the codes the generator computes for this entity through the
+   same `DefaultResponseCodeRegistry` the controller weaver uses — `201`
+   on create, `304` on a conditional read of a versioned / auditable
+   entity, `207` on a bulk or filtered-bulk write, `415` on a body-bearing
+   write, `500` on every operation. It also asserts the framework's
+   class-level tag — the entity simple name, or the `@ApiMeta.tags`
+   override when present — groups the operations, and that a `@Secured`
+   entity carries an operation `securityRequirement` when the application
+   declares `@ApiSecurity` schemes, in the separate
+   `FTOpenApiSecurityRequirementTest`; a secured entity of an application
+   that declares none is given `FTOpenApiNoSecurityRequirementTest`, which
+   asserts its operations carry no requirement naming a scheme the document
+   does not define. The matrix is a containment contract,
+   so role / field gating that adds a `403` does not break it) | the suite
+   is skipped when the entity exposes no `findById` or the OpenAPI starter
+   is absent
+| `patchById` surface (`@GenerateStack(operations = PATCH_BY_ID)` /
+   `@GenerateApplication`) with a writable `String` field — for any DTO
+   topology, since the patch bodies anchor on a writable scalar present
+   on both the request and response shapes | `FTPatchByIdTest` — the
+   framework-typed `application/json` body, 415 on an unsupported media
+   type and 404 on a missing id; plus one suite per strategy the entity
+   serves: `FTPatchJsonPatchByIdTest` (RFC 6902
+   `application/json-patch+json`, and 400 on a malformed JSON Pointer) and
+   `FTPatchMergePatchByIdTest` (RFC 7396 `application/merge-patch+json`);
+   and, for an idempotent entity serving Merge Patch,
+   `FTPatchIdempotencyKeyTest` (422 on an `Idempotency-Key` collision). The
+   selection is curation-aware: an entity that narrows `@Patch(allowed = ...)`
+   or `@ApiMeta(consumes = ...)` away from a strategy is not given that
+   strategy's suites, and a non-idempotent entity is not given the
+   collision suite. The same entity additionally generates the RFC
+   operation matrix per detected field shape, applied through
+   `PATCH /\{id}` and read back through `GET /\{id}` via a JSON path:
+   `FTPatchScalarJsonPatchTest` / `FTPatchScalarMergePatchTest` (a scalar
+   `String` `replace`), `FTPatchEnumJsonPatchTest` /
+   `FTPatchEnumMergePatchTest` (an enum field `add` / set with string
+   coercion, only for an entity with a patchable enum) and
+   `FTPatchEmbeddableMergePatchTest` (an embeddable scalar sub-field deep
+   merge, only for an entity with a patchable embeddable). When the
+   entity carries an `@ElementCollection` scalar collection it also
+   generates `FTPatchCollectionOpsTest` — ordered `List<String>`
+   append at the RFC 6901 `-` marker, indexed replace / remove,
+   wholesale replace and wholesale remove, and strict-pointer
+   rejections, plus unordered `Set<String>` merge-replace, merge
+   explicit-`null` clear, the non-array-value rejection, and the
+   indexed-op rejection a set requires (the lazy collection is read
+   back through the find-all `?expand=<field>` projection). When the
+   entity carries an embeddable with a scalar `String` sub-field it
+   generates `FTPatchEmbeddableOpsJsonPatchTest` — JSON Patch wholesale
+   `replace` and sub-field `remove` — and `FTPatchEmbeddableOpsMergePatchTest`
+   — Merge Patch explicit-`null` clear — each for the strategy the entity
+   serves; and when that embeddable also carries a nested
+   `List<String>` `@ElementCollection`, `FTPatchNestedCollectionOpsJsonPatchTest`
+   and `FTPatchNestedCollectionOpsMergePatchTest` drive the indexed /
+   wholesale / Merge matrix on the two-segment pointer (read back through
+   `?expand=<embeddable>.<list>`, each populating the list through the
+   strategy under test).
+   When the entity carries a relationship collection it generates
+   `FTPatchRelationshipRejectionJsonPatchTest` and
+   `FTPatchRelationshipRejectionMergePatchTest` — a patch that targets the
+   relationship through the entity body is rejected under each served
+   strategy (relationship changes go through the dedicated sub-resource
+   link endpoints). For an entity serving JSON Patch it also generates
+   `FTPatchTestPreconditionTest` —
+   the RFC 6902 `op:test` precondition matrix: a matching `test` lets
+   the following `replace` apply, a mismatching `test` fails the whole
+   patch atomically (the field reads back unchanged), and a
+   root-pointer `remove` and an unknown-path `replace` are both
+   rejected; with a patchable enum, `FTPatchEnumPreconditionTest` adds
+   that an `op:test` on an in-set enum value passes while a non-existent
+   one fails. When the entity carries both a plain `String` field and an
+   embeddable with a scalar `String` sub-field it also generates
+   `FTPatchMoveCopyOpsTest` — `copy` duplicates the scalar into the
+   embeddable sub-field (the source survives) and `move` relocates a
+   populated embeddable sub-field into the scalar (emptying the
+   nullable sub-field rather than the scalar column); both operations are
+   RFC 6902, so the suite needs JSON Patch served. Each op-group is
+   gated to the field shapes the entity carries and the strategies it
+   enables | only the whole-document root-pointer `replace` and the
+   structural `op:test` cases (a `test` whose value must exactly equal
+   the seeded embeddable or collection state) stay hand-authored — they
+   require a complete entity representation the black-box generator
+   cannot synthesise, so they live as a small customized-example
+   showcase rather than in the pure-annotation tier
+| A `save` surface on a SPLIT / SINGLE DTO topology (request and
+   response shapes physically distinct) carrying a server-owned read-only
+   field (`@DtoField(readOnly = true)`) | `FTSplitDtoTest` — the two
+   contracts that distinguish a split wire shape from a SAME one: a
+   `POST` body that carries the read-only field is rejected with 400 (the
+   request shape has no such property), and a successful create echoes
+   the read-only field back on the response (populated server-side). The
+   generator resolves the read-only field from `@DtoField` and excludes
+   it from the standard create body so the write surfaces stay green | the
+   suite is skipped for a SAME-mode topology (no request / response split)
+   or when no read-only field is declared
+| `@Bulk(operations = SAVE_ALL)` on an entity with a writable
+   `String` field | `FTBulkSaveTest` — the body-driven bulk-save
+   success path (`POST /\{base}/bulk` → HTTP 200 with `successCount = N`,
+   `failureCount = 0`). The generator wraps two copies of the
+   single-resource save body in the `{"items":[...]}` envelope. The
+   `207` Multi-Status partial-failure path (`Prefer: handling=lenient`)
+   and the `Prefer: handling=strict` whole-request rejection are the
+   separate `FTBulkSavePartialFailureTest`. Its mixed body pairs a
+   valid item with one whose first mutable `String` field is past the
+   default `varchar(255)` width, and it must fail <em>deferred</em> at the
+   database, where the bulk executor catches each item on its own. The
+   generator mixes the suite in, and emits the mixed body, only when
+   nothing can reject the value earlier: the entity persists through JPA,
+   the field declares no `@Size` / `@Pattern` bound and no
+   `@Column` / `@Lob` mapping, and the domain record declares no
+   constructor of its own (an explicit or compact constructor may throw on
+   the value, surfacing a 500 before the executor runs) | DB-state
+   side-effects stay hand-authored
+| `@Bulk(operations = UPDATE_ALL)` on a SAME-mode entity with a
+   writable `String` field | `FTBulkUpdateTest` — the body-driven
+   bulk-update success path (`PUT /\{base}/bulk` with a
+   `{"items":[{id,…fields…},…]}` envelope binding each persisted id to
+   a full-update body → HTTP 200, `successCount = N`). The generator
+   persists two rows at runtime and reuses the single-resource update
+   body per item | the 207 partial-failure path is
+   `FTBulkUpdatePartialFailureTest`, generated under the same
+   deferred-to-the-database conditions as bulk-save; a SPLIT / custom request
+   DTO (no id in the body) cannot bind items to rows and stays
+   hand-authored
+| `@Bulk(operations = PATCH_ALL)` on an entity with a writable
+   `String` field | `FTBulkPatchTest` — the body-driven bulk-patch
+   success path under both wire formats (`PATCH /\{base}/bulk` with a
+   `{"items":[{"id":"…","patch":…},…]}` envelope; the `patch` member is
+   an RFC 6902 array or an RFC 7396 object → HTTP 200,
+   `successCount = N`). The generator persists two rows at runtime and
+   binds each id to a patch on the chosen `String` field | the 207
+   partial-failure path is `FTBulkPatchPartialFailureTest`, generated under
+   the same deferred-to-the-database conditions as bulk-save;
+   `clientIds` / `strategy` envelope variations
+   stay hand-authored
+| `@Bulk(operations = DELETE_ALL_BY_ID)` on a `UUID`-id entity |
+   `FTBulkDeleteByIdsTest` — the body-driven bulk-delete (`DELETE
+   /\{base}/bulk` with a `{"items":["<uuid>",...]}` envelope): the
+   success path persists two rows and deletes them (HTTP 200,
+   `successCount = 2`), the skip-on-missing semantics (an unknown id is
+   a `SKIPPED` per-item outcome, and because `SKIPPED` is a successful
+   disposition it counts toward `successCount`, not `failureCount`),
+   and the item-count safety bound (an over-cap body → HTTP 400). An
+   `@OwnedBy` entity mixes in `FTOwnedBulkDeleteByIdsTest` instead,
+   which asserts that a body naming an unknown id is refused as a whole
+   with HTTP 404 — an owned bulk delete cannot skip an unknown id
+   without telling it apart from another subject's. The
+   generator persists the valid ids through the repository at runtime |
+   the DB-state side-effect (rows actually removed) and per-id
+   `Prefer` / dry-run / idempotency variations stay hand-authored. A
+   non-`UUID` id entity is not sampled (the fixed unknown / oversized
+   id literals are UUID-shaped) and relies on a hand-written test
+| `@Bulk(operations = {UPDATE_FILTERED, PATCH_FILTERED,
+   DELETE_FILTERED})` on an entity with a `STARTS_WITH`-capable
+   `String` filter field | `FTFilteredUpdateTest` /
+   `FTFilteredPatchTest` / `FTFilteredDeleteTest` (one per surface
+   present) — each persists two prefix-matching rows, builds the
+   `<field>StartsWith=<prefix>` query, and asserts the
+   `$.affectedRows` count on the matching write and on the
+   `dryRun=true` preview (which does not commit). Filtered-patch covers
+   both the RFC 7396 Merge Patch and RFC 6902 JSON Patch wire formats.
+   The answer to a write without a filter predicate follows the
+   operation's filter-required policy. Filtered-delete defaults to
+   `ENFORCE` (an unfiltered delete is refused with 422). Filtered-update and
+   filtered-patch default to `WARN` (the unfiltered write is permitted), and
+   their answer is asserted by `FTFilteredUpdateUnfilteredTest` and
+   `FTFilteredPatchUnfilteredTest`, which the generator tells the
+   `UnfilteredWriteOutcome` to expect from the entity's resolved
+   `@Bulk(filterRequiredPolicy)`: `REFUSED` (422) for `ENFORCE`,
+   `PERMITTED` (applied to every row) for `WARN` and `OFF`, and `EITHER`
+   for an inherited policy, whose value is the application's configuration
+   (`ultima-nexus.bulk.safety.filter-required-by-op`) and so cannot be read
+   from the entity — the test then asserts what holds under every
+   configuration: the write is refused or applied to every row, never
+   half-applied. Filtered-delete additionally generates
+   the `confirmEmpty=true` escape hatch (an unfiltered delete is permitted
+   and returns the affected count), the `limit`-without-`order` rejection
+   (HTTP 400), and the ordered-`limit` delete (`order=<field>&limit=1`
+   touches exactly one row). Filtered-update generates the `Prefer:
+   missing=default` retention path (a partial template applies and the
+   absent columns are kept → HTTP 200) | the DB-state side-effects (rows
+   actually mutated / removed) stay hand-authored
+| `@Secured` | `FTSecuredAccessTest` (401 unauthenticated, 200 with the
+   correct role, Bearer-JWT acceptance), `FTBearerWriteTest` when the entity
+   saves (owner's bearer create accepted, the same create with only ambient
+   credentials refused) and, when reads are role-gated,
+   `FTSecuredReadRoleTest` (403 for an insufficient role) —
+   and the generated suite imports the turnkey JWT fixture so the CRUD /
+   read / write tests authenticate too | nothing extra
+| `@EntityConfig(versioned = true)` / `@Version` field, or
+   `@EntityConfig(auditable = true)` / `@LastModifiedDate` field
+   (with a `findById` surface) | `FTConditionalRequestTest` — the
+   validator-independent read-side RFC 7232 contract (`If-Match` is
+   ignored on a safe read) — plus one suite per validator the entity
+   carries: `FTConditionalEtagTest` (versioned: `ETag` presence,
+   `If-None-Match` → 304), `FTConditionalEtagMutationTest` (versioned and
+   not cached: the stale-after-mutation refresh) and
+   `FTConditionalLastModifiedTest` (auditable, i.e. with a modification
+   timestamp: `Last-Modified` presence, `If-Modified-Since` → 304). A
+   versioned-only entity is therefore not given the `Last-Modified`
+   suite, an auditable-only entity not the `ETag` suites, and a
+   `@Cached` entity not the back-door-mutation suite, because the
+   response cache keeps serving the prior representation until
+   eviction. A versioned entity that exposes an update endpoint and
+   carries a writable plain `String` field additionally generates
+   `FTConditionalWriteRequestTest` — the write-side RFC 7232
+   `If-Match` contract on PUT / PATCH / DELETE: a matching tag (read
+   live from a prior GET, so the test is independent of the version
+   scheme) succeeds with `Cache-Control: no-store`, a stale tag is
+   rejected with 412, and `If-Match: *` succeeds on an existing
+   resource. The DELETE / PATCH / Merge-Patch sub-tests are gated to
+   the operations and strategies the entity actually exposes | nothing
+   extra
+| `@Cached` | `FTCacheControlHeaderTest` (a positive
+   `Cache-Control: max-age` and `Vary: Accept` on cached reads, plus —
+   for a positively-cached policy — the *exact* `Cache-Control` value the
+   codegen bakes from `@Cached.ttl()` and the resolved public / private
+   scope, for example `max-age=600, public`). A `no-store` policy is given
+   `FTCacheNoStoreTest` (`Cache-Control: no-store`) instead, and an entity
+   that opts into no HTTP caching is given `FTUncachedResourceTest` (its own
+   collection carries no `max-age`), so neither needs a second resource to
+   compare against. When —
+   when a cache-statistics backend (caffeine / redis / hybrid) is
+   probed on the test classpath — `FTCacheStatisticsActuatorTest`
+   (the `/actuator/cachestats` backend map and per-backend selector,
+   with the backend name resolved from the classpath). The actuator
+   suite skips when the application does not expose the `cachestats`
+   endpoint, a run-time fact (see <<runtime-skips>>) | the cache population / eviction
+   semantics (find→cache, save / delete→evict) are
+   project-specific and stay hand-authored
+| Any un-secured entity with a `findById` surface |
+   `FTExceptionHandlerTest` (a GET against a non-existent id is mapped
+   to an RFC 9457 404 problem detail with `status` 404 / `title`
+   `not_found`). Skipped for a `@Secured` entity — the unauthenticated
+   probe is rejected with a 401 at the security filter before the
+   not-found handler runs, and that 401 is already covered by
+   `FTSecuredAccessTest` | nothing extra
+| `@GenerateStack(operations = { ... })` excluding at least one verb
+   whose path another enabled verb still registers |
+   `FTDisabledOperationTest` (the excluded verb returns `405 Method Not
+   Allowed`; an enabled verb still returns `2xx`). The disabled verb is
+   chosen on a registered path so the rejection is `405` not `404` — a
+   by-id verb (DELETE / PUT / PATCH on `/\{base}/\{id}`) when any by-id
+   operation is exposed, else POST on `/\{base}` when a collection
+   operation is. The enabled probe is a `findAll` GET (an empty list is
+   still `2xx`) or a `findById` GET against a row persisted on the fly.
+   Skipped for a full-CRUD entity (no excluded verb) | nothing extra
+| `@ApiMeta(versioning = @Versioning(idempotent = true))` on an entity
+   with a `save` (POST) surface and a writable plain `String` field |
+   `FTIdempotencyKeyTest` (per `draft-ietf-httpapi-idempotency-key-header`):
+   POSTing twice with the same `Idempotency-Key` and same body replays a
+   byte-equal response carrying `Cache-Control: no-store`; reusing the
+   key with a different body returns `422`. The generator supplies
+   per-call-unique bodies by randomising the chosen `String` field from
+   `UUID.randomUUID()` | the TTL-expiry path (the framework's 10-minute
+   default makes it slow) stays hand-authored with a lowered test-profile
+   TTL
+| `@ApiMeta(deprecation = @Deprecation(deprecated = true))` |
+   `FTOpenApiDeprecationHeadersTest` | nothing extra
+| `@ApiMeta(versioning = @Versioning(strategy = MEDIA_TYPE))` |
+   `FTOpenApiVaryHeaderTest` | nothing extra
+| OpenAPI starter on the test classpath |
+   `FTOpenApiDeprecationHeadersTest` /
+   `FTOpenApiVaryHeaderTest` mixed in when their respective
+   `@ApiMeta` flag is on | (otherwise not generated)
+| OpenAPI starter on the test classpath + `findById` exposed |
+   `FTOpenApiStatusMatrixTest` (per-operation status matrix, class-level
+   tag, secured-entity security requirement) | (otherwise not generated)
+| Row-level `@TenantScoped` with a `save` and a `findAll` surface |
+   `FTTenantIsolationTest` (creates a resource under one tenant through
+   the tenant header, then lists the collection as each tenant: the
+   owning tenant sees the row, another tenant sees none — the runtime
+   populates and filters the discriminator, so no tenant predicate appears
+   in the request, the response or any hand-written code) | a tenant-aware
+   side effect (an event recorder scoped to the active tenant, say) stays
+   hand-authored
+| Row-level `@TenantScoped` with a `findById` surface (and `updateById`,
+   `deleteById` for the write suites) |
+   `FTTenantReadIsolationTest`, `FTTenantUpdateIsolationTest`,
+   `FTTenantDeleteIsolationTest` (seeds a resource as the suite's tenant,
+   then reads, replaces or deletes it by id as another tenant: each is
+   answered `404`, and the resource still reads `200` for its own tenant
+   afterwards) | nothing extra
+| `@EntityConfig(softDelete = true)` + `@Persistence(restorable = true)`
+   with a `save`, `deleteById` and `findById` surface |
+   `FTSoftDeleteRestoreTest` (a soft-deleted resource is hidden from reads
+   (`404`), returns to the read surface after `POST \{basePath}/\{id}/restore`
+   (`204`), and restoring a never-deleted resource is `404`) | nothing extra
+| `@StoreFile` with a `save` surface |
+   `FTStoreFileTest` (a multipart upload to `POST \{basePath}/\{id}/files`
+   returns the file id, `GET \{basePath}/\{id}/files/\{fileId}` streams the
+   exact bytes back with the original filename in `Content-Disposition`,
+   and a subsequent download after `DELETE` is `404`). It exercises the
+   first attachment clients upload to whose uploads are stored as sent: the
+   suite sends content it made up, which an inspector or a derivation —
+   image renditions included — would refuse | an attachment whose uploads are
+   inspected or derived from is exercised with real content by a hand-written
+   test
+| `@Events` with a `save`, `updateById` and `deleteById` surface |
+   `FTEventsTest` (a create, update and delete each publish their matching
+   lifecycle event after their transaction commits, observed through a
+   framework-supplied after-commit recorder — no hand-written per-entity
+   listener. Covers `@Events(async = true)` alike: the recorder sees the
+   same after-commit event whichever way the application's own consumers
+   are delivered) | asserting the application's own consumer runs *off the
+   request thread* is entity-specific and stays hand-authored
+| `@BatchImport(format = CSV)` + `@BatchExport(format = CSV)` with a
+   `findAll` surface over REST |
+   `FTBatchImportExportTest` (a multipart CSV upload to
+   `POST \{basePath}/batch/\{importJob}` answers `202` with a job-status
+   `Location`, the job reaches `SUCCEEDED`, the imported rows list back
+   through the CRUD collection, and `POST \{basePath}/batch/\{exportJob}`
+   likewise reaches `SUCCEEDED`. The header row and its cells derive from
+   the entity's scalar fields in the same declaration order the generated
+   CSV reader maps) | a load / drain / custom batch job has no file
+   round-trip and is not covered; an entity with no `String` column is not
+   covered either, because the imported-row assertion matches a sampled
+   cell as a substring and no other column type identifies the row
+|===
+
+[#_suites_of_a_tenant_scoped_entity]
+== Suites of a tenant-scoped entity
+
+A `@TenantScoped` entity's rows belong to the tenant a request names. On
+Spring Data JDBC, jOOQ and R2DBC a request that names none is refused with `400`
+(`tenant_required`); on JPA it would write and read another tenant than
+the one the suite looks in. Every generated suite of such an entity
+therefore runs as one tenant, everywhere it reaches the application:
+
+[cols="1,3",options="header"]
+|===
+| Suite | How it names the tenant
+
+| REST (`\{Entity}FT`), htmx frontend (`\{Entity}FrontendFT`) |
+   every request sends the tenant header: `getClient()` returns the test
+   client with a default `ultima-nexus.tenancy.header-name` header
+   (`X-Tenant-Id` unless the application names another), so the
+   authenticated clients derived from it carry it too
+| Its own seeding and cleaning (`createAndPersistEntityReturningIdPath()`,
+   `seedEntities(...)`, the Vaadin views of `\{Entity}FrontendRenderFT`) |
+   the per-thread `TenantContext` is bound before each test, before the
+   store is cleaned, and cleared after it, so a row the suite stores
+   through a repository or an output port lands in the tenant its
+   requests name
+| GraphQL (`\{Entity}GraphQlFT`) |
+   every document sends the tenant header, beside the bearer token when
+   the application is secured, to the real server: the tenant filter reads
+   the header, and the mock transport runs no servlet filter
+| Command line (`\{Entity}CliFT`) |
+   every command passes `--tenant`, and the saved row must be recorded
+   under that tenant (`tenant_id`); for an entity declaring `@BusinessKey`
+   (a `String` or integral key) the suite also saves a row, reads it back
+   with `find-by-business-key` (exit 0, one line carrying the key) and reads
+   an absent key (exit 4, empty output, one error line)
+| Messaging (`\{Entity}MessagingFT`) |
+   every message carries the tenant in its `EventMessage.tenant`, and the
+   saved row must be recorded under that tenant; for an entity declaring
+   `@BusinessKey` the suite also asks `\{entity}FindByBusinessKey` for the saved
+   key (`FOUND`, the row, the correlation id) and for an absent one
+   (`NOT_FOUND`), on the servlet and the reactive stack
+| Benchmarks (`\{Entity}PT`) |
+   every request, the seeding included, sends the tenant header
+   (`getDefaultRequestHeaders(Environment)`)
+|===
+
+A suite that writes rows of an R2DBC entity itself inserts them through the framework's tenant-confined
+template (`R2dbcTenancy.rowLevel(tenantContext).confine(r2dbcTemplate)`), which reads the tenant of the suite
+from its thread and stamps it into the row, exactly as the JDBC and jOOQ suites do.
+
+The tenant is `test-tenant` under row-level tenancy. Under
+`ultima-nexus.tenancy.strategy = SCHEMA` a tenant names a schema, so the
+suites run as `test_tenant`, a plain lower-case schema name that is not the
+application's default schema, and call the application's
+`TenantSchemaProvisioner` bean for every tenant they name before the first
+request (see xref:multi-tenancy.adoc#_provisioning_schemas[Multi-tenancy -
+Provisioning a tenant's schema]). The strategy is read from the
+application's configuration when the suite runs.
+
+An entity that is not tenant-scoped itself still runs as a tenant when it
+references one that is, because its suite seeds the referenced row first.
+
+Tenant-scoped entities also get the two-tenant isolation suites: the list
+(`FTTenantIsolationTest`) and the by-id read, update and delete
+(`FTTenantReadIsolationTest`, `FTTenantUpdateIsolationTest`,
+`FTTenantDeleteIsolationTest`), each repeating a request as another
+tenant (`globex` unless the suite overrides `otherTenant()`) and
+expecting it to miss. A schema-routed entity gets them too: its suite
+provisions the second tenant's schema before it names the tenant.
+
+[#_suites_under_the_claim_resolver]
+=== Suites of an application reading the tenant from the token
+
+How the application resolves the tenant (`ultima-nexus.tenancy.resolver`)
+is read when it starts, which the generator cannot see. The build states
+it once, in the processor option of the same name, and the suites are
+written for it:
+
+[source,kotlin]
+----
+tasks.named<JavaCompile>("compileJava") { options.compilerArgs.add("-Aultimanexus.tenancy.resolver=CLAIM") }
+----
+
+Without the option the suites are written for `HEADER`, the runtime's
+default, as the table above describes. A value naming neither `HEADER`
+nor `CLAIM` fails the build.
+
+Under `CLAIM` the application binds only the tenant of the caller's
+validated token, and a header never stands in for it (see
+xref:multi-tenancy.adoc#_resolving_the_tenant[Resolving the tenant]). So
+every HTTP suite — REST, htmx frontend, GraphQL, page and the
+application-scoped suite — keeps the security chain on and imports
+`SecuredFtTestConfig`, even when no entity declares `@Secured`, and:
+
+* every token it mints carries the suite's tenant in the claim
+  `ultima-nexus.tenancy.claim-name` (`tenant_id` unless the application
+  names another), through `JwtTestFactory.mintWithClaims` (or
+  `mintForSubjectWithClaims` for an `@OwnedBy` entity's owning subject):
+  the behaviour client (`requestClient()`), the role clients of a
+  `@Secured` entity, the GraphQL tester. A suite of an entity outside any
+  tenant names one too, because the application refuses a token naming
+  none;
+* no request sends the tenant header: `getClient()` is the bare client,
+  and a header beside the token would only be checked against it;
+* the isolation suites act as the other tenant through a token signed for
+  it (`requestClientAsTenant(String)`), never through a header.
+
+The benchmarks (`\{Entity}PT`) send no token, under either resolver: an
+application whose security chain authenticates every request — one
+declaring `@Secured`, or one reading the tenant from the token — answers
+their requests `401`.
+
+The command-line and messaging suites are the same under both resolvers:
+a command and a message carry their tenant themselves (`--tenant`,
+`EventMessage.tenant`) and act as the principal the deployment
+configures, never through a token.
+
+Before each test every HTTP suite checks that the application resolves
+the tenant the way the build declared, and fails naming both settings
+when they differ (`TenantResolverGuard`), so a suite written for one
+resolver never runs against the other and fails on every request for a
+reason it does not say.
+
+== Write FTs — generated, with opt-in subclass extensions
+
+Every write surface is now mixed in automatically when its flag is on
+(see the surface-detection table above): the single-resource
+`FTPatchByIdTest`; the body-driven `FTBulkSaveTest` /
+`FTBulkUpdateTest` / `FTBulkPatchTest` / `FTBulkDeleteByIdsTest`; and
+the predicate-driven `FTFilteredUpdateTest` / `FTFilteredPatchTest` /
+`FTFilteredDeleteTest`. The generator persists the rows each suite
+needs at runtime and synthesises the JSON bodies from one writable
+`String` field (and, for the id-bound suites, the entity `id`).
+
+A hand-authored subclass is still needed for the cases the generator
+cannot synthesise safely: the **207 partial-failure path** of the
+body-driven bulk suites for an entity the generator cannot prove fails
+at the database (the `FTBulk*PartialFailureTest` suites are not generated — a domain record
+with its own constructor, or a field with a length bound or column
+mapping, can reject the over-width value before the bulk executor runs);
+a **SPLIT / custom request DTO** whose body carries no `id` (so
+bulk-update items cannot bind to rows); `clientIds` / `strategy` envelope
+variations, `limit` / `order` / `confirmEmpty` bounds, and DB-state
+side-effect assertions. To add any of these, write a subclass that
+supplies the JSON template methods:
+
+[source,java]
+----
+class CompanyBulkFT extends CompanyFT implements FTBulkSaveTest {
+
+    @Override
+    public String getValidBulkSaveBody() {
+
+        return """
+            [
+              {"name":"Acme"},
+              {"name":"Globex"}
+            ]
+            """;
+    }
+
+    @Override
+    public String getMixedBulkSaveBody() {
+
+        return "[{\"name\":\"Acme\"},{\"name\":\"\"}]";
+    }
+}
+----
+
+The escape-hatch detector leaves the generator's `CompanyFT`
+untouched. Run both classes via the user's existing `allTest`
+task.
+
+== Escape-hatch — hand-authored override wins
+
+Before emitting any class, the generator probes the processing
+classpath via
+`Elements.getTypeElement("\{package}.\{ClassName}")`. When a
+hand-authored class already exists at that fully-qualified name,
+the generator emits a `Diagnostic.Kind.NOTE` (lowest severity —
+not even `WARNING`):
+
+[source]
+----
+Note: Generation of CompanyFT skipped — a hand-authored class
+already exists at com.example.CompanyFT (escape-hatch detection).
+----
+
+…and writes nothing. The rest of the suite (data builder, IT
+classes, etc.) still emits.
+
+== Performance tests
+
+PT generation is opt-in (`performance = true`) because JMH suites
+are an order of magnitude slower than functional tests. The
+generated `\{Entity}PT` extends the framework's
+`AbstractPTReadableBenchmark` and supplies `getBasePath()`,
+`getSeedJson()` and `getApplicationClass()` automatically — it
+boots and benchmarks the read paths (GET find-by-id, HEAD
+exists-by-id) with no hand-authored override. When the entity is
+`@Queryable`, the benchmark additionally covers its query hot paths
+— the filtered, paginated find-all, the grouped aggregate
+(`aggregate = true`) and the filtered count (`count = true`) — using
+the same request shapes the generated functional test asserts and
+seeding a small varied dataset over HTTP so the queries match rows:
+
+[source,java]
+----
+@GenerateStack
+@GenerateTests(performance = true)
+public record Company(@Nullable UUID id, String name) {}
+----
+
+The benchmark base starts a Testcontainers PostgreSQL instance per
+JMH trial, boots the application against it, and binds an HTTP
+client to the running server (honouring `server.servlet.context-path`).
+`getApplicationClass()` resolves to the application's
+`@SpringBootApplication` class: the one generated by
+`@GenerateApplication` when the entity is part of such an
+application, or a hand-written `@SpringBootApplication` found in the
+same compilation otherwise. When no application class can be
+resolved the PT is not emitted.
+
+JMH fork / warmup / measurement counts honour the resolved
+`@TestProfile`:
+
+[source,java]
+----
+@GenerateStack
+@GenerateTests(performance = true, profile = @TestProfile(
+    jmhForks = 2,
+    jmhWarmupIterations = 5,
+    jmhMeasurementIterations = 10))
+public record Company(@Nullable UUID id, String name) {}
+----
+
+Because JMH builds its benchmark harness at compile time, the
+generated `\{Entity}PT` source (emitted into the main
+annotation-processor output) must be compiled by the
+`performanceTest` JMH annotation processor. The
+`bundle.ultima-nexus-jvm-generated-tests` plugin does this
+automatically — it routes the generated `*PT.java` into the
+`performanceTest` source set and adds the JMH annotation processor
+and performance-test base, so no per-project wiring is needed.
+
+== Benchmark regression tracking
+
+The `performanceTest` suite writes a JMH JSON result per benchmark
+class to `build/reports/jmh/`. The
+`dev.daymor.ultimanexus.jvm.gradle.test.performance-regression`
+convention plugin (applied automatically by the test bundle) turns
+those results into baseline-regression tracking with two tasks:
+
+[cols="1,3"]
+|===
+| Task | Behaviour
+
+| `benchmarkBaselineUpdate`
+| Promotes the latest `build/reports/jmh/*.json` results into the
+  committed `perf-baselines/` directory so they can be reviewed in a
+  pull request.
+
+| `benchmarkRegression`
+| Compares the latest results against `perf-baselines/`, benchmark by
+  benchmark (matched by name, on `primaryMetric.score`), and reports
+  each as improved / stable / regressed. It is wired as a finalizer of
+  `performanceTest`, so it runs automatically after a benchmark pass.
+|===
+
+A benchmark is flagged as a regression when its score moves in the
+worse direction — lower for throughput modes, higher for time-based
+modes — by more than the configured threshold (default 20%).
+
+[source,kotlin]
+----
+benchmark {
+    thresholdPercent = 20.0   // relative tolerance
+    failOnRegression = false  // advisory by default
+}
+----
+
+Because absolute JMH scores are machine-dependent, the comparison is
+*advisory by default*: regressions are logged as warnings and the
+build stays green. On a stable, dedicated benchmark host, set
+`benchmark.failOnRegression = true` (or
+`-PbenchmarkFailOnRegression=true`) to make `benchmarkRegression` fail
+the build. Establish a baseline once with:
+
+[source,bash]
+----
+./gradlew performanceTest -PincludeGeneratedTests=true
+./gradlew benchmarkBaselineUpdate   # commit perf-baselines/*.json
+----
+
+== Suite gating — what is generated when, and why
+
+A generated test is emitted only when it can run. Where a fact about the
+entity is known to the generator when it writes the suite (a field shape,
+a served strategy, a trait annotation), the suite that depends on the fact
+is a separate FT interface, mixed in only when the fact holds. The earlier
+design emitted every test and let a JUnit assumption skip it at run time
+with a stated reason; the results then listed dozens of skips that looked
+like unexplained gaps and that hid real coverage loss, and a skip report
+cannot tell "not applicable" from "applicable but broken". A skipped test
+is reported but not run, whichever mechanism skips it
+(https://docs.junit.org/current/writing-tests/conditional-test-execution.html[JUnit 6.1 user guide, conditional test execution] and
+https://docs.junit.org/current/writing-tests/assumptions.html[assumptions], checked 2026-10-23: a declarative condition or an
+assumption is evaluated per test run and is meant for "something that does not exist in the current runtime environment"),
+so the framework keeps run-time conditions for what only the running
+application can answer, and answers the rest at generation time.
+
+[cols="3,3,3",options="header"]
+|===
+| Fact about the entity | Suite generated | Not generated otherwise
+
+| Patchable enum field and JSON Patch served
+| `FTPatchEnumJsonPatchTest`, `FTPatchEnumPreconditionTest`
+| enum `add` coercion, enum `op:test`
+
+| Patchable enum field and Merge Patch served
+| `FTPatchEnumMergePatchTest`
+| enum merge-set coercion
+
+| Patchable embeddable field and Merge Patch served
+| `FTPatchEmbeddableMergePatchTest`
+| embeddable sub-field deep merge
+
+| JSON Patch served (`@Patch(allowed)` and `@ApiMeta(consumes)`)
+| `FTPatchScalarJsonPatchTest`, `FTPatchTestPreconditionTest`, `FTPatchJsonPatchByIdTest`
+| every RFC 6902 test
+
+| Merge Patch served
+| `FTPatchScalarMergePatchTest`, `FTPatchMergePatchByIdTest`
+| every RFC 7396 test
+
+| Idempotent entity (`@Versioning(idempotent = true)`) serving Merge Patch
+| `FTPatchIdempotencyKeyTest`
+| the 422 `Idempotency-Key` collision (the replay filter is not installed)
+
+| Versioned entity (`@Version`)
+| `FTConditionalEtagTest`; with no `@Cached` also `FTConditionalEtagMutationTest`
+| `ETag` tests (no validator is stamped); the back-door mutation test for a cached entity (the response cache hides the write)
+
+| Auditable entity (modification timestamp)
+| `FTConditionalLastModifiedTest`
+| `Last-Modified` tests (an entity with no modification timestamp has no validator to send)
+
+| `@Secured` with read roles
+| `FTSecuredReadRoleTest`
+| the insufficient-role 403 on a read (reads are open to any authenticated principal)
+
+| `@Secured` with `save`, any chain
+| `FTBearerWriteTest`
+| nothing: the anti-forgery property is asserted in the form that holds on every chain, see above
+
+| Entity with a `save` surface that is not backed by a store (a model, an HTTP service, a message producer)
+| neither `FTUpdateByIdNotFoundTest` nor `FTDeleteByIdNotFoundTest`
+| the missing-id `404` for update and delete (the handler never resolves the id)
+
+| `@Queryable(filterable = true)`, per operator of the chosen filter field
+| `FTFilterableNeqTest`, `FTFilterableStartsWithTest`, `FTFilterableInTest`, `FTFilterableCaseInsensitiveContainsTest`, `FTFilterableNotContainsTest`
+| the operator tests of an operator the field is curated away from
+
+| Entity the stack serves a count for (`count = true` or a `COUNT` operation)
+| `FTFilterableCountTest`
+| the standalone `/count` tests
+
+| Aggregate with a filterable scalar besides the group-by field
+| `FTAggregateFilterCompositionTest`
+| the filter-composition aggregate test
+
+| Traversal of a collection element or an inverse side
+| `FTRelationshipTraversalCollectionTest`
+| the no-duplicate `IN` test (a singular traversal cannot duplicate rows)
+
+| `@Bulk` write whose over-width value fails deferred at the database
+| `FTBulkSavePartialFailureTest`, `FTBulkUpdatePartialFailureTest`, `FTBulkPatchPartialFailureTest`
+| the `207` partial-failure and strict-rejection tests, and their mixed bodies
+
+| Filtered update or patch
+| `FTFilteredUpdateUnfilteredTest`, `FTFilteredPatchUnfilteredTest`, told the outcome the entity's policy demands
+| nothing: the test asserts the right property whichever policy applies, see above
+
+| Cached entity with a positive `Cache-Control`; with `no-store`; with no HTTP caching
+| `FTCacheControlHeaderTest`; `FTCacheNoStoreTest`; `FTUncachedResourceTest`
+| the exact-value test for a policy without one; the uncached test that needed a second resource
+
+| HAL entity; HAL entity with a collection endpoint
+| `FTHateoasEditLinkTest` (asserts the link present or absent as the caller may write); `FTHateoasEmbeddedTest`
+| the `_embedded` test of an entity with no collection
+
+| Entity with image renditions; entity with an upload on its edit page
+| `FTFrontendThumbnailTest`; `FTFrontendUploadTest`
+| the picture and upload tests of an htmx frontend
+
+| Frontend that selected only the Vaadin backend
+| no htmx suite (the browserless render test covers it)
+| the htmx tests, all of which need the htmx routes
+
+| Secured entity of an application declaring `@ApiSecurity`; of one that declares none
+| `FTOpenApiSecurityRequirementTest`; `FTOpenApiNoSecurityRequirementTest`
+| nothing: each asserts the property that holds in its case
+
+| Embeddable, nested list or relationship collection, per served PATCH strategy
+| `FTPatchEmbeddableOps{Json,Merge}PatchTest`, `FTPatchNestedCollectionOps{Json,Merge}PatchTest`, `FTPatchRelationshipRejection{Json,Merge}PatchTest`, `FTPatchMoveCopyOpsTest` (JSON Patch only)
+| the matrix of a strategy the entity does not serve (it answers `415`)
+
+| GraphQL list filter, per operator of the anchor field; published update mutation
+| `FTGraphQlFilterStartsWithTest`, `FTGraphQlFilterInTest`, `FTGraphQlFilterCaseInsensitiveTest`, `FTGraphQlFilterNeqTest`; `FTGraphQlUpdateTest`
+| the operator tests of a withheld operator; the update round trip of an entity without the mutation
+|===
+
+[[runtime-skips]]
+== What stays a run-time condition
+
+What stays a run-time condition is what only the running application
+decides and the entity does not carry. The functional tests of the
+framework make four such assumptions, in the three suites below, and
+`RuntimeAssumptionGuardTest` in `starter-spring-test-base` fails the build
+when a suite adds another, drops one of these, or declares `@Disabled` or a
+declarative condition:
+
+[cols="2,3,3",options="header"]
+|===
+| Suite | Skipped when | Why the generator cannot know it
+
+| `FTActuatorHealthTest`, `FTActuatorInfoTest`
+| `/actuator/health` or `/actuator/info` answers `404`
+| Whether an actuator endpoint is exposed is the application's `management.endpoints.web.exposure` configuration, not a property of an entity.
+
+| `FTCacheStatisticsActuatorTest`
+| `/actuator/cachestats` answers `404`, or answers a body that is not JSON
+| The same exposure configuration; a non-JSON answer means the request fell through to a front-end catch-all that serves its index for an unmapped path.
+|===
+
+Two further application facts look like run-time conditions and are not:
+whether the chain installs the CSRF filter tightens the expected status of
+the cross-site test, it never skips it, and the filter-required policy of a
+filtered update or patch that the entity does not declare is asserted as the
+property that holds under every configuration. A skipped test of the
+generated suites that is not in the table above is a defect in the
+selection, to be fixed there.
+
+The CSRF tests follow current guidance. Spring Security 7.1 keeps CSRF
+protection on by default and allows disabling it for a backend that does not
+serve browser traffic
+(https://docs.spring.io/spring-security/reference/servlet/exploits/csrf.html[Spring Security reference, CSRF], checked 2026-10-23);
+the OWASP CSRF cheat sheet frames the attack as the browser attaching
+ambient credentials (cookies) to a cross-site request, and recommends
+Fetch Metadata (`Sec-Fetch-Site`) and `Origin` verification as the
+layered defence
+(https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html[OWASP CSRF Prevention Cheat Sheet], checked 2026-10-23).
+For a stateless bearer-token API the right negative test is therefore not
+"a missing token is refused with 403" (there is no session to protect) but
+"a request carrying only ambient credentials never authenticates a write",
+with the bearer-authenticated write as the control. The security chain refuses
+with a problem document whose `code` is `authentication_required` (`401` from its
+entry point) or `access_denied` (`403` from the access-denied handler, the
+anti-forgery filter included); a CORS rejection carries no document. The
+application refuses a body, for ownership or validation, with a problem document
+of another code. The test accepts a refusal without a document or with one of the
+chain's two codes, which is what tells a refusal of the credential from a refusal
+of the content.
+
+== Suite gating — no `@Disabled` placeholders
+
+The generator never emits an `@Disabled("TODO")` class. When a
+suite has nothing meaningful to assert (for example
+`@GenerateStack(operations = {})` clears the surface), the file is
+simply not written. The user adds operations to the
+`@GenerateStack(operations = ...)` attribute, recompiles, and the
+relevant suites appear.
+
+== Layering contract
+
+`processor-java-spring-test` sits at the same tier as
+`processor-java-spring-application`. The module's
+`ProcessorLayeringTest` forbids `org.hibernate.*` and
+`io.hypersistence.*` imports (and FQN string literals) — vendor
+-specific test emission belongs in a separate
+vendor-specific module behind the same SPI seam
+the production processors use.
+
+== Hard-won knowledge
+
+* `@TestProfile` is `@Target({})` — it is nested-only. Trying to
+  put it on a class directly is a compile error.
+* The detector is structural, not annotation-name based: a custom
+  meta-annotation that bundles `@Patch` still drives `PATCH`
+  surface detection because the orchestrator asks the resolved
+  `CrudOperationSet`, not the annotation mirror set.
+* `getApplicationClass()` in the generated PT resolves to the
+  application's `@SpringBootApplication` class — the one
+  `@GenerateApplication` generates (named from `applicationName()`
+  or the holder's simple name plus an `Application` suffix), or a
+  hand-written `@SpringBootApplication` in the same compilation. JMH
+  boots the context explicitly via `SpringApplication.run(...)`, so
+  unlike the `@SpringBootTest`-driven functional tier it needs a
+  concrete class reference rather than classpath auto-discovery.
+* Every write surface is generated automatically. `FTPatchByIdTest`
+  synthesizes its bodies from one writable `String` field with
+  per-strategy gates that respect `@Patch(allowed = ...)` and
+  `@ApiMeta(consumes = ...)` curation. The four body-driven bulk suites
+  persist their rows at runtime: `FTBulkSaveTest` wraps two save bodies
+  in `{"items":[...]}`; `FTBulkUpdateTest` binds each persisted id to a
+  full-update body (`{"items":[{id,…},…]}`, SAME-mode only);
+  `FTBulkPatchTest` binds each id to an RFC 6902 / 7396 patch
+  (`{"items":[{"id":…,"patch":…},…]}`); `FTBulkDeleteByIdsTest`
+  addresses rows by `UUID` id. The filtered-write trio seeds two
+  prefix-matching rows and asserts `affectedRows` on a
+  `<field>StartsWith=<prefix>` query. The body-driven bulk 207
+  partial-failure tests run where the generated over-width value is
+  proven to fail at the database column: a JPA entity whose over-filled
+  field declares no length / pattern bound or column mapping and whose
+  domain record declares no constructor of its own. An entity with
+  domain-layer validation (a length or cross-field rule in its
+  constructor) keeps the partial-failure path hand-authored. A SPLIT / custom request
+  DTO (no `id` in the body) keeps bulk-update hand-authored.
+* The bulk filter-required policy is *per operation*: the framework
+  default is `ENFORCE` for `DELETE_FILTERED` (an unfiltered delete is
+  rejected 422) but only `WARN` for `UPDATE_FILTERED` /
+  `PATCH_FILTERED` (an unfiltered update/patch is logged and
+  permitted, returning 200). The generated filtered-update/patch
+  `Unfiltered` suites therefore expect a 422 only for an entity declaring
+  `@Bulk(filterRequiredPolicy = ENFORCE)`, expect the write applied to every
+  row for `WARN` or `OFF`, and accept either for an inherited policy.
+* `BulkResult` serialises its per-item dispositions under
+  `outcomes[]` (one `BulkItemOutcome` per submitted item, in request
+  order), not `errors[]`; the summary `successCount` / `failureCount`
+  / `affectedRows` are always present, and a filtered (predicate-driven)
+  write leaves `outcomes[]` empty.
+* `BulkItemStatus.isSuccess()` is `true` for every status except
+  `FAILED` — so a `SKIPPED` outcome (a delete of a row that no longer
+  exists, or an idempotent no-op) counts toward `successCount`, not
+  `failureCount`. A bulk-delete of unknown ids therefore returns
+  `successCount = N, failureCount = 0`, not `0 / 0`.
+* The bulk item-count safety bound (`BulkProperties.DEFAULT_MAX_ITEMS`,
+  100) is enforced by `BulkSafetyValidator`, which throws an
+  `InvalidInputException` mapped to HTTP **400** — distinct from the
+  `maxAffectedRows` / `filterRequiredPolicy` guards that yield 422.
+* The shared test-base aggregator
+  (`starter-spring-test-base`) pulls in
+  `spring-configuration-integration-test` so consumers can write
+  their own auto-config integration tests. That helper module
+  declares its DSL-JSON auto-config dependencies as `compileOnly`
+  so a Jackson-only application is never accidentally switched
+  over to DSL-JSON at runtime by simply pulling the test-base in;
+  opt in explicitly by adding `configuration-spring-dsljson-serializer`
+  (and `configuration-spring-dsljson-pagination` for paginated
+  responses) when you want DSL-JSON active in production.
+
+== See also
+
+* xref:annotations.adoc[Annotations] — the full annotation surface
+* xref:openapi.adoc[OpenAPI 3.1 Spec] — `@ApiMeta` /
+  `@ApiInfo` / `@ApiSecurity` shape the surface flags
+* xref:cache.adoc[Caching (`@Cached`)] — drives
+  `FTCacheControlHeaderTest`
+* xref:etags.adoc[Conditional Requests] — drives
+  `FTConditionalRequestTest`

@@ -1,0 +1,2 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.grpc.security.GrpcSecurityAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.grpc.security.UnenforcedProcedureSecurityGuard

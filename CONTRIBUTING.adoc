@@ -1,49 +1,181 @@
-= Contributing to Sakura Boot
+= Contributing to Ultima Nexus JVM
 
-== Find a bug?
+Contributions are welcome! This is a solo-maintained project, so any help is appreciated — whether it's bug reports, feature ideas, documentation improvements, or code contributions.
 
-If you find a bug, please open an https://github.com/daymor-dev/sakura-boot/issues[issue].
+== Reporting Bugs
 
-Please provide any information that can help resolve the problem with a short description, a stacktrace, and a minimal reproducible example if applicable.
+If you find a bug, please open a https://github.com/daymor-dev/ultima-nexus-jvm/issues[GitHub issue] using the bug report template.
 
-== Idea for improvement or question
+Include:
 
-If you have any idea that could improve this project or any question:
+* A clear description of the problem
+* Steps to reproduce the behavior
+* Expected vs actual behavior
+* Your environment (Java version, Spring Boot version, Ultima Nexus version, Gradle version)
+* A minimal reproducible example (repository link or code snippet)
 
-* Open an https://github.com/daymor-dev/sakura-boot/issues[issue]
-* Start a new https://github.com/daymor-dev/sakura-boot/discussions[discussion]
+== Suggesting Features
 
-== Contribute
+For feature requests and ideas:
 
-If you want to contribute by correcting a bug or improving this project, please follow this step:
+* Open a https://github.com/daymor-dev/ultima-nexus-jvm/issues[GitHub issue] using the feature request template
+* Start a https://github.com/daymor-dev/ultima-nexus-jvm/discussions[discussion] for broader ideas
 
-* Fork the project
-* Create a new branch
-* Apply the changes
-* Add or modify the tests
-* Update the documentation if necessary
-* Submit a pull request
+== Contributing Code
 
-Remember to:
+=== Prerequisites
 
-* Use the link:sakura-boot-checkstyle/formatter/java-formatter.xml[java formatter] and respect the
-link:sakura-boot-checkstyle/src/main/resources/checkstyle.xml[checkstyle rules]
-* Create one branch and one pull request by bug or feature
+* Java 25
+* Docker (required for integration and functional tests)
+* Gradle 9.x (wrapper included)
 
-The java formatter uses eclipse code formatter. +
-https://plugins.jetbrains.com/plugin/6546-adapter-for-eclipse-code-formatter[This plugin] helps use eclipse code formatter on intellij.
+=== Setup
 
-== Code of conduct
+[source,bash]
+----
+git clone https://github.com/daymor-dev/ultima-nexus-jvm.git
+cd ultima-nexus-jvm
+./gradlew build
+----
 
-The project follows a code of conduct, please check out this link:./CODE_OF_CONDUCT.md[code of conduct].
+=== Git Hooks
 
-== Contact Information
+The repository ships a pre-commit hook in `scripts/githooks`. It runs `scripts/pre-commit.sh`: spotless, Checkstyle and PMD of the Gradle projects that own the staged files, and blocks the commit on findings. Enable it once per clone:
 
-If you have any questions, feedback, or collaboration ideas, feel free to contact:
+[source,bash]
+----
+git config core.hooksPath scripts/githooks
+----
 
-* Email: link:mailto:sakura-boot@daymor.dev[sakura-boot@daymor.dev]
-* GitHub: https://github.com/daymor-dev/sakura-boot/discussions
+A commit that touches no Gradle project (documentation only) returns immediately.
+
+=== Build Tuning
+
+The project ships with `gradle.properties` defaults tuned for the multi-module build (60+ modules with Checkstyle, PMD, and SpotBugs running in parallel). The key settings are:
+
+[cols="2,1,3"]
+|===
+|Property |Default |Why
+
+|`org.gradle.workers.max`
+|`6`
+|Quality tools fork worker JVMs. The Gradle default (one per CPU core) can exhaust memory when dozens of modules run Checkstyle/PMD/SpotBugs concurrently.
+
+|`org.gradle.jvmargs` (heap)
+|`-Xmx2g`
+|The Gradle daemon compiles 60+ modules with annotation processing. 2 GB is sufficient -- higher values starve the parallel worker processes.
+
+|`kotlin.daemon.jvmargs` (heap)
+|`-Xmx1g`
+|Only compiles `build.gradle.kts` scripts. 1 GB is enough.
+|===
+
+If builds fail with `Unable to connect to the child process 'Gradle Worker Daemon'` or `OutOfMemoryError`, reduce `org.gradle.workers.max` (e.g., to `4`). If you have ample memory (32 GB+), you can increase it for faster builds.
+
+Override locally without editing the tracked file:
+
+[source,bash]
+----
+# In ~/.gradle/gradle.properties (user-level override)
+org.gradle.workers.max=8
+org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError
+----
+
+=== Workflow
+
+. Fork the repository
+. Create a feature branch: `feature/{issue-number}-{description}` or `fix/{issue-number}-{description}`
+. Make your changes following the coding conventions below
+. Add or update tests for your changes
+. Update documentation (Javadoc and Antora docs)
+. Run quality checks: `./gradlew qualityGate`
+. Run all tests: `./gradlew allTest`
+. Submit a pull request
+
+=== Commit Messages
+
+Write clear, descriptive commit messages. Keep commits small and atomic -- one logical change per commit.
+
+=== Pull Request Guidelines
+
+* Reference the related issue in the PR description
+* Keep PRs focused on a single concern
+* Ensure all CI checks pass before requesting review
+* Update documentation when adding or changing features
+
+== Coding Conventions
+
+=== Architecture
+
+The framework follows *hexagonal architecture*. Respect layer boundaries:
+
+* *Domain*: No framework dependencies (no Spring, no Jakarta)
+* *Application*: Only domain dependencies. Define ports (interfaces), not implementations.
+* *Adapter*: Application + domain only. Transform between external and internal formats.
+* *Infrastructure*: Implements application ports with framework-specific code (Spring, JPA, etc.)
+
+=== Code Style
+
+* *Line length*: 120 characters
+* *Indentation*: 4 spaces (no tabs)
+* *Formatting*: Run `./gradlew spotlessApply` to auto-format
+* *Nullability*: Use `@Nullable` and `@NullMarked` from JSpecify. Every package needs `package-info.java` with `@NullMarked`.
+* *Lombok*: Use `@Getter`, `@Builder(toBuilder = true)`, `@Slf4j`. Avoid `@Data` and `@Value`.
+
+=== Quality Tools
+
+All quality tools are configured via Gradle convention plugins with zero tolerance:
+
+[cols="1,2"]
+|===
+|Command |Description
+
+|`./gradlew spotlessApply`
+|Auto-format code
+
+|`./gradlew qualityCheck`
+|Run Checkstyle, PMD, SpotBugs (no tests)
+
+|`./gradlew qualityGate`
+|Auto-format + quality checks; an example with a `migrations.lock` also runs `verifyMigrationLock`
+
+|`./gradlew test`
+|Unit tests
+
+|`./gradlew integrationTest`
+|Integration tests (requires Docker)
+
+|`./gradlew functionalTest`
+|Functional tests (requires Docker)
+
+|`./gradlew allTest`
+|All test types
+
+|`./gradlew build`
+|Full build (quality + tests)
+|===
+
+=== Testing
+
+* *Naming*: `shouldExpectedBehaviorWhenStateUnderTest()`
+* *Pattern*: Arrange-Act-Assert (AAA)
+* *Mocking*: BDDMockito only (`given`/`willReturn`/`then().should()`) -- strict mode, no `lenient()`
+* *Coverage target*: 80%+ for business logic
+
+=== Documentation
+
+* All public APIs must have Javadoc with `{@snippet}` examples
+* Update Antora docs when adding features
+
+== Code of Conduct
+
+This project follows a link:CODE_OF_CONDUCT.md[Code of Conduct]. Please read it before participating.
+
+== Contact
+
+* Email: link:mailto:ultima-nexus@daymor.dev[ultima-nexus@daymor.dev]
+* GitHub Discussions: https://github.com/daymor-dev/ultima-nexus-jvm/discussions
 
 == License
 
-Sakura Boot is licensed under the https://www.apache.org/licenses/LICENSE-2.0[Apache License, Version 2.0].
+Ultima Nexus JVM is licensed under the https://www.apache.org/licenses/LICENSE-2.0[Apache License, Version 2.0].

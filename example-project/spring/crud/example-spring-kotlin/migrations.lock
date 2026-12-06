@@ -1,0 +1,6 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_voucher id uuid not null, code varchar(255) not null, percent double precision not null, active boolean not null, PRIMARY KEY (id), UNIQUE (code)
+002 create_shipment id uuid not null, shipment_type varchar(31) not null, tracking varchar(255) not null, sent_at timestamptz not null, flight_number varchar(255), PRIMARY KEY (id)
+003 create_campaign id uuid not null, name varchar(255) not null, budget double precision not null, running boolean not null, PRIMARY KEY (id)
+004 create_pallet id uuid not null, label varchar(255) not null, PRIMARY KEY (id)

@@ -1,0 +1,7 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_genre id uuid not null, name varchar(255) not null, PRIMARY KEY (id)
+002 create_shelf id uuid not null, name varchar(255) not null, PRIMARY KEY (id)
+003 create_book id uuid not null, title varchar(255) not null, shelf_id uuid, PRIMARY KEY (id), INDEX idx_book_shelf_id (shelf_id)
+004 create_book_genre book_id uuid not null, genre_id uuid not null, PRIMARY KEY (book_id, genre_id), INDEX idx_book_genre_genre_id (genre_id)
+005 add_foreign_keys fk_book_shelf_id FOREIGN KEY (shelf_id) REFERENCES shelf (id) ON DELETE SET NULL, fk_book_genre_book_id FOREIGN KEY (book_id) REFERENCES book (id) ON DELETE CASCADE, fk_book_genre_genre_id FOREIGN KEY (genre_id) REFERENCES genre (id) ON DELETE CASCADE

@@ -1,0 +1,23 @@
+services:
+  database:
+    image: 'postgres:alpine'
+    container_name: example-spring-webhooks-postgres
+    ports:
+      - '5432'
+    environment:
+      - 'POSTGRES_USER=sa'
+      - 'POSTGRES_DB=database'
+      - 'POSTGRES_PASSWORD=password'
+
+  # A stub subscriber, so `bootRun` alone is enough to see a delivery arrive: register
+  # http://localhost:9104/hooks against the generated registry and every order change is POSTed to it, and
+  # accepted, with no other process to start by hand. What it received is listed at
+  # http://localhost:9104/__admin/requests. The host port is fixed so that URL is known before startup.
+  subscriber:
+    image: 'wiremock/wiremock:3.13.1'
+    container_name: example-spring-webhooks-subscriber
+    ports:
+      - '9104:8080'
+    command: [ '--disable-banner', '--disable-http2-plain', '--verbose' ]
+    volumes:
+      - './wiremock:/home/wiremock'

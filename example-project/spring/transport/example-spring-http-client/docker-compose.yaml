@@ -1,0 +1,21 @@
+services:
+  database:
+    image: 'postgres:alpine'
+    container_name: example-spring-http-client-postgres
+    ports:
+      - '5432'
+    environment:
+      - 'POSTGRES_USER=sa'
+      - 'POSTGRES_DB=database'
+      - 'POSTGRES_PASSWORD=password'
+
+  # The downstream logistics service the Shipment writes call. Its host port is fixed because the
+  # application reaches it through the base URL configured in application.properties.
+  logistics:
+    image: 'wiremock/wiremock:3.13.1'
+    container_name: example-spring-http-client-logistics
+    command: [ '--disable-banner', '--disable-http2-plain' ]
+    ports:
+      - '9099:8080'
+    volumes:
+      - './wiremock:/home/wiremock'

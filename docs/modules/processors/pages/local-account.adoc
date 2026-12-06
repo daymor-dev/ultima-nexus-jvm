@@ -1,0 +1,619 @@
+= Local Accounts (`account` modules)
+:description: Username and password accounts with Argon2id hashing, per-account backoff, rotating refresh tokens with reuse detection, token revocation through the ver claim, step-up authentication, and the credential flows (registration, address confirmation, password reset and change, username and address change, deletion, federated linking) that do not reveal which addresses are registered, on the servlet and reactive stacks.
+
+The account modules give an application its own sign-in: a short-lived signed access token and an opaque
+rotating refresh token, issued after a username and password check. They are stack-neutral: every service takes
+and returns `java.util.concurrent.Flow.Publisher`, and the stores exist for JDBC and for R2DBC.
+
+Adding one starter gives an application the whole thing: the routes below, the stores, the claim check that revokes
+access tokens, the purge of expired tokens, the per-address rate limit and the mail transport.
+
+[source,kotlin]
+----
+dependencies {
+    // Servlet (Spring MVC and JDBC)
+    runtimeOnly("dev.daymor.ultimanexus.jvm:starter-spring-account:${version}")
+
+    // Reactive (WebFlux and R2DBC), instead of the one above
+    runtimeOnly("dev.daymor.ultimanexus.jvm:starter-spring-account-reactive:${version}")
+}
+tasks.named<JavaCompile>("compileJava") {
+    options.compilerArgs.add("-Aultimanexus.migration.frameworkTables=account")
+}
+----
+
+Both starters answer the same routes in the same way: the controllers of the two stacks share the request bodies, the
+cookies, the problem answers and the reading of the caller from the access token, which live in `web-account`. The
+servlet starter names no reactive module and the reactive one names no servlet module, so a reactive application never
+needs Spring MVC or the Servlet API on its classpath. The application supplies the data source (servlet) or the R2DBC
+connection factory (reactive) and its driver.
+
+The module's pieces are the contracts (`application-contract-account`), the services (`account-core`), the stores
+(`account-store`), the web contract shared by both stacks (`web-account`), the reactive controllers
+(`web-account-flux`), the servlet controllers (`web-account-mvc`), the configuration (`configuration-spring-account`)
+and the standard functional journeys (`spring-account-functional-test`). The `account-core` services can also be built by hand, as shown under
+<<wiring-by-hand>>, for a stack the starters do not cover.
+
+== Routes
+
+The routes sit at `ultima-nexus.account.web.path` (default `/auth`) below the API prefix (default `/api`), so
+`/api/auth/sign-in` by default. Bodies are JSON.
+
+[cols="2,1,3"]
+|===
+| Route | Access | Answer
+
+| `POST /sign-in` | public | `200` with `accessToken`, `expiresInSeconds`, `tokenType` and, for a native client, `refreshToken`; `401` for every refusal.
+| `POST /refresh` | public | A new pair. A spent token revokes its whole family. `401` for every refusal.
+| `POST /sign-out` | public | `204` whether or not the token was live.
+| `POST /sign-out-all` | bearer | `204`; every access token and refresh token of the account stops working at once.
+| `POST /reauthenticate` | bearer | `200` with a fresh access token whose `auth_time` is now.
+| `POST /register`, `/email/resend`, `/password/forgot` | public | `202` whether or not the address is known.
+| `POST /email/verify`, `/password/reset`, `/email/change/report` | public | `204`; `400` for a code that does not work, without saying why.
+| `POST /password/change/code` | bearer | `202`; mails the code that confirms a change.
+| `POST /password/change`, `/password/set` | bearer | `200` with the fresh pair of the requesting device; every other session ends.
+| `GET /account` | bearer | The profile: `id`, `username`, `email`, `emailVerified`, `passwordSet`, `roles` and, while a change of address waits for its code, `pendingEmail` (`{"address", "expiresAt"}`; omitted otherwise).
+| `GET /account/providers` | bearer | `{"providers":[{"provider","key","linkedAt","removable"}]}`: one entry per linked identity, oldest first. `removable` says whether removing that provider leaves the account another way to sign in (a password, or a link to a different provider).
+| `DELETE /account/providers/\{provider}` | bearer, recent sign-in | `204`; `404` (`provider_not_linked`) when the account has no link there; `409` (`last_sign_in_method`) when it would be left with no way to sign in; `401` with the RFC 9470 challenge when the sign-in is stale. The recent sign-in is checked first, so a stale one is told to step up before it learns whether a provider is linked.
+| `DELETE /account` | bearer, recent sign-in | `204`; `401` with the RFC 9470 challenge when the sign-in is stale; `409` under the application's own code when a guard refuses; `503` when another deletion held the lock too long.
+| `POST /username/change`, `/email/change` | bearer, recent sign-in or `currentPassword` | `204` / `202`.
+| `POST /email/change/confirm` | bearer | `204`.
+|===
+
+A refusal is an RFC 9457 problem (`application/problem+json`) whose `title` is the code. Every sign-in refusal (unknown
+name, wrong password, locked, disabled, unconfirmed) is the same `401` with the same body, and the routes that take an
+address answer the same `202` whether or not it is registered. A request that is not valid answers `400` with a
+`reasons` array; a missing or over-long field is refused before anything is hashed.
+
+A step-up refusal is
+`401` with `WWW-Authenticate: Bearer error="insufficient_user_authentication", max_age=300` (RFC 9470): the client
+calls `/reauthenticate` with the password and repeats the call with the new token.
+
+=== Native clients and browsers
+
+A call without a `Sec-Fetch-Site` header is a native client (an app, a script): both tokens travel in the body. A call
+with the header is a browser, which is served only when the value is `same-origin`; `same-site`, `cross-site` and `none`
+are answered `403` before anything is read. A browser's answer has no refresh token in the body at all. It receives
+the refresh token as a cookie:
+
+* `__Secure-refresh_token`, `HttpOnly`, `Secure`, `SameSite=Strict`, `Path` set to the account routes, so the browser
+  attaches it to a refresh or a sign-out and to no other request. (`__Host-` would force `Path=/` and widen it to the
+  whole site, so the module uses `__Secure-`.)
+* When `ultima-nexus.security.filter-chain.jwt.bearer-token-cookie` names a cookie, the access token too, scoped to the API
+  prefix, which the chain reads on safe requests only (for media elements that cannot send a header).
+
+A request without `Sec-Fetch-Site` never uses a cookie: a refresh then needs the token in the body. That is what keeps
+the cookie from being forged cross-site: the browser sets the header, a page's script cannot change it, and the module
+accepts the cookie only when it says `same-origin`. The account routes are therefore exempt from the framework's
+anti-forgery token (`CsrfExemption`), which stays on for every other route; a native client cannot hold a token, and
+a browser is already held to the stronger check.
+
+== Configuration
+
+[cols="2,1,3"]
+|===
+| Property (`ultima-nexus.account.`) | Default | Meaning
+
+| `enabled` | `true` | Switches the whole module off.
+| `web.path` | `/auth` | Where the routes are mounted, below the API prefix.
+| `web.refresh-cookie` | `__Secure-refresh_token` | The refresh cookie's name.
+| `web.secure-cookies` | `true` | `Secure` on the cookies; a `__Secure-` name requires it.
+| `web.call-timeout` | `30s` | Servlet only: the longest a request waits for a service of the module on its own thread; a call that takes longer is answered `503` and the thread is released. Must be longer than zero.
+| `web.rate-limit.limit` | `20/minute` | Per client address on every route; `web.rate-limit.enabled=false` removes it.
+| `tokens.access-lifetime` | `15m` | Access token.
+| `tokens.refresh-idle-lifetime` | `30d` | Refresh token, unused.
+| `tokens.refresh-family-lifetime` | `90d` | A sign-in ends this long after it began, whatever its activity.
+| `tokens.step-up-max-age` | `5m` | How recent a sign-in a sensitive action needs.
+| `tokens.claim-cache-ttl` | `5s` | How long a read session generation is believed; bounds how long a revoked token keeps working.
+| `backoff.free-attempts`, `.base`, `.cap` | `3`, `1s`, `15m` | The per-account lock.
+| `codes.verification`, `.password-reset`, `.password-change`, `.email-change`, `.email-change-report`, `.resend-interval` | `24h`, `30m`, `15m`, `1h`, `24h`, `1m` | Mailed codes of the module's own purposes; none may exceed 24 hours.
+| `codes.application-maximum` | `24h` | The longest a code of an application's own purpose may work (see xref:#application-codes[codes of an application's own purposes]). From 24 hours to 365 days, else start-up fails naming the setting; set `90d` for a 90-day unsubscribe link.
+| `hashing.memory-kib`, `.iterations`, `.parallelism` | `19456`, `2`, `1` | Argon2id; a lower value than the OWASP minimum is refused.
+| `policy.default-roles`, `.registration-open` | `USER`, `true` | The default `AccountPolicy`.
+| `policy.keep-one-with-role` | none | A role of which one active holder must always remain; deleting the last one is refused with `409` and the code `last_administrator`, see xref:#keeping-one-holder-of-a-role[keeping one holder of a role]. A blank value fails start-up.
+| `policy.password-min-score` | `3` | The guessability score (0 to 4) a new password must reach, see xref:#password-guessability[the password rules]; `0` switches the gate off, a value outside 0 to 4 fails start-up.
+| `policy.emailless-federated` | `false` | Opt in to xref:#emailless-accounts[emailless accounts]: a federated sign-in whose provider gives no verified address creates an account without an address instead of being refused.
+| `bootstrap.username`, `.email`, `.password`, `.roles`, `.timeout` | none, none, none, `ADMIN`, `60s` | The first administrator.
+|===
+
+The signing secret is the framework's `ultima-nexus.security.filter-chain.jwt.signing-secret`; supply it, and the
+bootstrap password, from the environment. The module writes the roles in the `roles` claim, so it refuses a chain
+configured to read another one.
+
+=== What an application replaces
+
+Each hook has a default and is replaced by declaring a bean of its type: `AccountPolicy` (open registration, role
+`USER`), `AccountMailComposer` (English, code in the body), `PasswordBlocklist` (added to the bundled list, never in
+its place), `AccountEvents` (an audit listener), `AccountErasure` (the rows the application owns; the framework's
+`@OwnedBy` erasure runs first on its own), `AccountDeletionListener` (a guard that refuses a deletion, and a hook that
+finishes it), `AccountDirectory` (the application's own account entity; the module's other
+tables are still used), and the stores, the controllers and `FederatedAccountLinker` (the module's
+`FederatedLinkPolicy`).
+
+=== Waiting on the servlet stack
+
+A servlet request holds its thread while a service of the module answers. The wait is bounded by
+`ultima-nexus.account.web.call-timeout`: when it passes, the request is answered `503` with the problem code
+`service_unavailable`, which names neither the route nor anything about the request, and the thread goes back to the
+pool. A service that fails otherwise is not wrapped: a refusal is the same problem answer as on the reactive stack, and
+anything else reaches the application's own error handling.
+
+=== Start-up checks
+
+The application does not start, and the message names what is missing and what to set, when there is no signing
+secret (`JwtEncoder`), no mail transport (`ReactiveNotificationPort` on WebFlux, `NotificationPort` on Spring MVC), no database client
+(`DatabaseClient` or `JdbcClient`), a `web.call-timeout` that is not longer than zero, no scheduling
+port, a hash cost below the OWASP minimum, an unusable rate, a roles claim other than `roles`, or a bootstrap
+administrator whose username or password breaks the rules every other account is held to (the message names the rule
+and never the password). The `ver` check is registered as a `TokenClaimCheck`, which the framework's JWT decoder
+applies to every access token.
+
+The first administrator and the purge schedules read the account tables, so they wait for the database to be
+initialized (`@DependsOnDatabaseInitialization`), like the other start-up readers; the bootstrap's wait is bounded by
+`bootstrap.timeout`.
+
+== Testing an application that adds the starter
+
+`spring-account-functional-test` ships the standard journeys as interfaces: registration and confirmation, sign-in, a
+rotated refresh token with reuse detection and exactly one winner among concurrent refreshes, sign-out everywhere, a
+reset and a change of password, a change of address with the report link, the step-up before a deletion, answers that
+reveal nothing, and the cookies and the cross-site refusal of a browser. An application implements `AccountJourneys`
+in a `@SpringBootTest(webEnvironment = RANDOM_PORT)` test, supplies its port, a `CapturedAccountMails` inbox (its
+notification port records the codes into it) and its step-up window, and runs them against its own configuration.
+The journeys find each mail by the start of its subject. They expect the module's English subjects; an
+application with its own `AccountMailComposer` overrides `subjects()` with `AccountMailSubjects.of(composer)`, which
+reads the subject of each mail from the composer under test (so it must not put the recipient in a subject), and the
+journeys follow its wording. `RateLimitJourneys` proves the per-address limit in a context configured with a low one. The examples
+`example-spring-account` (Spring MVC and JDBC; its notification port is `CapturedAccountMails.blocking()`) and
+`example-spring-account-reactive` (WebFlux and R2DBC; `CapturedAccountMails.reactive()`) run the same
+`AccountJourneys` and add a note entity owned by the account to show that deleting an account deletes what it owns.
+
+[source,java]
+----
+class AccountJourneysFT extends AccountFixture implements AccountJourneys {
+
+    @Override
+    public Duration stepUpWindow() {
+
+        return STEP_UP_WINDOW;
+    }
+
+    @Autowired
+    AccountMailComposer composer;
+
+    @Override
+    public AccountMailSubjects subjects() {
+
+        return AccountMailSubjects.of(composer); // only for an application with its own composer
+    }
+}
+----
+
+[[wiring-by-hand]]
+== Wiring by hand
+
+== Tables
+
+The tables are a framework table, selected by the id `account` in `ultimanexus.migration.frameworkTables` (see
+xref:migrations.adoc#framework-tables[Tables the framework's modules own]). One script creates `local_account`,
+`local_account_role`, `account_sign_in_state`, `account_sign_in`, `account_refresh_token`,
+`account_one_time_token`, `account_federated_link` and `account_federated_code`, every statement idempotent, so a
+database that already holds a table of the same name takes the script as a no-op. Refresh and one-time tokens are
+stored as the SHA-256 of the secret, never the secret.
+
+An application that keeps its own account entity implements `AccountDirectory` over it; the other tables are still
+used for the sign-in state, the sessions and the refresh tokens.
+
+The module never creates its tables at start-up: `AccountStoreSchema.script()` only returns the DDL text, so the
+generated migration chain (or your own migration) is the only thing that creates them. Nothing in the account core
+reads the tables while the application starts. `AccountBootstrap.run()` does read them (it counts the accounts), so
+whatever calls it at start-up must run after the database is initialized, as the other start-up readers do (see the
+start-up schema section of xref:migrations.adoc[the migrations guide]).
+
+The sign-in and session services:
+
+[source,java]
+----
+AccountSettings settings = AccountSettings.defaults();
+PasswordHashing hashing = PasswordHashing.withDefaults();
+TokenIssuer issuer = new TokenIssuer(jwtEncoder, settings, Clock.systemUTC());
+SessionGenerationCheck check = new SessionGenerationCheck(directory, states, settings);
+RefreshFamilies families = new RefreshFamilies(tokens, sessions, states, directory, issuer, check,
+    AccountEvents.NONE);
+SignInService signIn = new SignInService(directory, states, hashing, families, settings, Clock.systemUTC(),
+    AccountEvents.NONE);
+----
+
+`check` is a `TokenClaimCheck`: register it as a bean and the framework's JWT decoder compares the `ver` claim of
+every access token. The starters do all of this; build the services yourself only for a stack they do not cover.
+
+== What it decides
+
+[cols="1,3"]
+|===
+| Concern | Behaviour
+
+| Password hash | Argon2id, at least 19 MiB, 2 iterations, 1 lane; a lower configuration is refused. `\{bcrypt}` hashes verify but are replaced by Argon2id at the next successful sign-in, as are Argon2id hashes below the configured cost.
+| Password policy | 15 to 200 characters, no composition rules, a bundled blocklist, no runs, sequences or keyboard walks, nothing containing the username or address, and a guessability score of at least 3 (see xref:#password-guessability[below]). The password is judged exactly as submitted.
+| Guessing | Three free attempts, then a lock of 1 s that doubles to a cap of 15 min, counted per account and never permanent. While locked, attempts neither count nor extend the lock. `SignInService.releaseBackoff` clears it for a reset.
+| Enumeration | One `SignInRefusedException` for every cause; every attempt pays exactly one Argon2id verification, an unknown name against a dummy hash generated at start-up at the configured cost.
+| Access token | `sub` is the account id, never the username; `roles`, `preferred_username` (display only), `ver`, `auth_time` and `sid` beside it. 15 minutes by default.
+| Revocation | `SessionGenerationCheck` compares `ver` on every request, cached per account for 5 s by default. `RefreshFamilies.endAll` moves the generation and revokes every refresh token.
+| Refresh token | 256 bits, single use, rotated on every exchange; presenting a spent token revokes its family. Idle for at most 30 days and the family ends 90 days after sign-in whatever the activity. One conditional update decides which of two concurrent exchanges wins.
+| Step-up | `StepUp.require` refuses a token whose `auth_time` is older than 5 minutes with `StepUpRequiredException`, which an adapter answers with the RFC 9470 challenge. A refresh never advances `auth_time`; `StepUp.reauthenticate` does, after a password check that counts towards the same backoff.
+| First administrator | `AccountBootstrap` creates it from `AccountPolicy.bootstrapAdministrator()` only while there are no accounts; its password must meet the policy; start-up fails naming the rule and never the password.
+|===
+
+The JDBC stores run each call on the subscribing thread: use them on the servlet stack, and the R2DBC stores on the
+reactive stack.
+
+== Credential flows
+
+The services below take and return `Flow.Publisher` like the rest of the core. Each takes its collaborators in the
+constructor; `FlowSupport` groups the ones every flow shares (the one-time codes, the mailer, the background
+runner, the clock and the audit hook) and `PasswordSecurity` the password policy and hashing.
+
+[cols="1,3"]
+|===
+| Service | What it does
+
+| `AccountRegistration` | `register` creates an account that waits for its address (`PENDING`) and mails a code; `verifyEmail` redeems the code and activates the account; `resendVerification` mails a new code.
+| `PasswordRecovery` | `forgot` mails a reset code; `reset` sets the new password, ends every session of the account and signs nobody in.
+| `PasswordChanges` | `requestCode` mails the code that confirms a change; `changePassword` takes the current password, the code and the new password, ends the other sessions and answers the fresh pair of the requesting device.
+| `FirstPassword` | `add` gives an account created by a federated sign-in its first password after a recent sign-in.
+| `IdentifierChanges` | `changeUsername`; `requestEmailChange` and `confirmEmailChange` move the address with a code sent to the new one; `reportEmailChange` reverts a change the owner did not make.
+| `AccountDeletion` | `delete` proves the owner, then in one transaction locks the account, asks the application's guards, runs its `AccountErasure` hooks, removes the module's rows and the account, and runs its after hooks.
+| `FederatedLinkPolicy` | A `ReactiveFederatedAccountLinker` (and `blocking()` for the servlet stack) that decides which account a federated sign-in opens.
+| `LinkedProviders` | `of` lists the identities an account signs in with (provider, key, date, `removable`); `remove` deletes the links to one provider after a recent sign-in. The rule that an account keeps a way to sign in is applied by `FederatedLinks.unlink` in one atomic statement: of two removals racing for the last two providers of a password-less account, exactly one wins. Unlike the broker's `DELETE /oauth2/broker/connected/\{registrationId}`, which a `FederatedConnector` answers without any step-up, these routes ask for the recent sign-in.
+| `AccountProfiles` | Reads the profile of an account and the address a change of email is waiting to confirm (the latest unused, unexpired code of the change, read through `OneTimeTokens.findOpen`).
+|===
+
+[source,java]
+----
+OneTimeTokenService codes = new OneTimeTokenService(oneTimeTokens, OneTimeSettings.defaults(), clock);
+AccountMailer mailer = AccountMailer.blocking(new EnglishAccountMailComposer(), notificationPort);
+FlowSupport support = new FlowSupport(codes, mailer, BackgroundWork.detached(), clock, events);
+PasswordSecurity security = new PasswordSecurity(PasswordPolicy.withBundledBlocklist(), hashing);
+Proof proof = new Proof(families, signIn, stepUp);
+
+AccountRegistration registration = new AccountRegistration(directory, security, accountPolicy, support);
+PasswordRecovery recovery = new PasswordRecovery(directory, security, families, support);
+PasswordChanges passwordChanges = new PasswordChanges(directory, proof, security, support);
+IdentifierChanges identifierChanges = new IdentifierChanges(directory, proof, accountPolicy, support);
+AccountDeletion deletion = new AccountDeletion(directory,
+    new AccountDeletion.Leftovers(tokens, sessions, states, oneTimeTokens, links), proof,
+    new AccountDeletionParticipation(List.of(AccountErasures.ownedBy(ownedDataErasure)), List.of(guard),
+        AccountTransaction.blocking(work -> transactions.executeWithoutResult(status -> work.run()))),
+    check, support);
+----
+
+=== What a stranger cannot learn
+
+Registering with an address that already has an account, asking for a reset for an address nobody holds, and
+asking to move to an address another account has, all look the same from outside: the same result, and no work that
+depends on the answer happens before it. Once the request is valid (and, for a registration, the password hashed,
+so that every branch pays the same cost) the services return, and the lookups, the writes and the mails run
+afterwards on the `BackgroundWork` runner. A failure there is logged by class, without the address, because there
+is no caller left to tell.
+
+* An address that is taken: its *owner* is mailed that someone tried to register it, with no code.
+* A username that is taken: the *submitted* address is mailed that the name is unavailable; the reader of that mail
+  is the person who typed it.
+* A reset for an address that is unknown, unconfirmed, or belongs to a disabled account: nothing is sent.
+* A registration that never confirmed its address is replaced when the same address registers again, and its
+  username is released when its code has expired, so an address or a name cannot be held by someone who cannot read
+  the mail.
+
+What is refused openly is only what does not depend on stored state: closed registration
+(`RegistrationClosedException`), a username, address or password that breaks its rule
+(`InvalidAccountRequestException`, with the reasons), and a code that does not work (`OneTimeTokenRefusedException`,
+one refusal for unknown, expired, used, other purpose and other account).
+
+=== One-time codes
+
+A code is 256 random bits sent as text to paste (a native client has no link to open; supply your own
+`AccountMailComposer` to send a link). The store keeps only its SHA-256. It is bound to a purpose and, in the
+authenticated flows, to an account; it is redeemed by one conditional `UPDATE` so that of any number of concurrent
+requests one wins; and issuing a code consumes the earlier unused ones of that account and purpose.
+
+[cols="1,1,3"]
+|===
+| Purpose | Default lifetime | Notes
+
+| `EMAIL_VERIFICATION` | 24 hours | Bound to the address it was sent to; an address changed in between is not confirmed by it.
+| `PASSWORD_RESET` | 30 minutes | Does not sign in. Redeeming it ends every session and lifts the lock.
+| `PASSWORD_CHANGE` | 15 minutes | Needs the current password as well.
+| `EMAIL_CHANGE` | 1 hour | Sent to the *new* address.
+| `EMAIL_CHANGE_REPORT` | 24 hours | Sent to the *old* address; reverts the change and ends every session.
+|===
+
+No lifetime may exceed 24 hours (`OneTimeSettings.MAXIMUM`); a longer value is refused at construction. At most
+one code per account and purpose is mailed per `resendInterval` (one minute); a request inside it sends nothing and
+says nothing. A code that fails the password policy is not used up. An application issues codes of its own purposes
+with `OneTimeTokenService.issue`.
+
+[#application-codes]
+==== Codes of an application's own purposes
+
+`OneTimeTokenService.issue(accountId, purpose, validFor, email)` issues a code for a purpose the application names
+(an unsubscribe link, an invitation). Such a code is capped by `codes.application-maximum` (`OneTimeSettings.applicationMaximum`):
+24 hours unless the operator raises it, and never above `OneTimeSettings.APPLICATION_HARD_CAP`, 365 days, which the
+settings refuse beyond. A link in a bulk mail is read late and grants one narrow action, so a longer life is
+acceptable for it; a year is the ceiling because beyond it a mailed link is a standing credential nobody watches, and
+an application that needs more asks the person again. The longer life changes nothing else: only the SHA-256 is
+stored, the code is bound to its purpose and account, redeemed once by one conditional update, and replaced by the
+next one issued for that account and purpose. The purposes of the module itself (the table above) stay at 24 hours
+at most whatever the application asks, so naming `PASSWORD_RESET` as an application purpose does not lengthen it. The
+purge keeps a code one day past its expiry, so a 90-day code leaves the table 91 days after it was issued.
+
+[#password-guessability]
+=== The password rules and the guessability gate
+
+NIST SP 800-63B-4 (August 2025, section 3.1.1.2) requires at least 15 characters for a single-factor password, a
+blocklist of commonly used and compromised values, and no other composition rules; OWASP ASVS 5.0 (V6.2) sets 8
+characters as the floor, strongly recommends 15 and also requires a blocklist and advises against composition rules (a
+required digit or symbol accepts `Passw0rd!` and refuses a long passphrase). Checked on 2026-10-28 against
+https://pages.nist.gov/800-63-4/sp800-63b/authenticators and the ASVS 5.0 V6.2 summaries. `PasswordPolicy` therefore checks, and names each rule broken (`PasswordPolicy.Violation`):
+15 to 200 characters (`TOO_SHORT`, `TOO_LONG`), the bundled and the application's blocklist (`BLOCKED`), runs,
+repeated units (`REPEATED`), sequences and keyboard walks (`PREDICTABLE`), the username or address inside it
+(`CONTAINS_ACCOUNT_DETAIL`) and a guessability score (`TOO_GUESSABLE`).
+
+The score, `PasswordScore.of`, is an offline estimate from 0 to 4 with no dictionary and no extra dependency: length
+earns the points (11 characters 1, 15 characters 2, 18 characters 3, 22 characters 4); a second kind of character
+(lower case, upper case, digit, other) adds one below 22 characters but is never required; each letter of a script
+without case (kana, kanji, Hangul, Arabic) counts twice, since its alphabet is far larger; one unit repeated takes two
+points away; and a password of fewer than 8 different characters cannot score above 2. With the default minimum of 3,
+fifteen plain lower-case letters are refused (`TOO_GUESSABLE`, "make it longer or add a different kind of character"),
+eighteen are accepted, and fifteen with a second kind of character are accepted. The score is a floor under the
+blocklist and the pattern checks, not a replacement for a breach corpus: an application that holds one supplies a
+`PasswordBlocklist` bean.
+
+[source,properties]
+----
+# 0 switches the gate off; 4 asks for 22 characters or more; outside 0 to 4 the application does not start.
+ultima-nexus.account.policy.password-min-score = 3
+----
+
+`new PasswordPolicy(blocklist, minScore)` builds the same policy by hand; `new PasswordPolicy(blocklist)` uses
+`PasswordPolicy.DEFAULT_MIN_SCORE`. The bootstrap administrator's password is held to the same rule.
+
+=== Changing credentials ends sessions
+
+A reset, a change of password, a first password and a reported change of address bump the `ver` generation and
+revoke every family of refresh tokens. A change of password and a first password then open a fresh family for the
+device that asked, so that person stays signed in and nobody else does. Moving to a new address does not end the
+sessions, but it stops the reset and change codes already mailed to the old address. Each of these actions needs
+proof first: the current password (counted towards the backoff of the account) or an access token whose `auth_time`
+is inside the step-up window.
+
+=== Deleting an account
+
+`AccountDeletion.delete` first proves who is asking (the current password, or a sign-in recent enough). That happens
+outside the transaction, so a wrong password counts towards the backoff whatever follows. Then everything else runs in
+*one transaction*, in this order:
+
+. The account is *locked* (`AccountDirectory.lockForDeletion`): its row `FOR UPDATE`, after a transaction-scoped
+  advisory lock that every deletion takes. Deletions therefore run one after another, and what a guard reads is the
+  committed result of the deletion before it. A lock on the account alone would not do: two administrators deleted at
+  the same moment would each find the other still there, and both would go. A wait for the lock is bounded by
+  `lock_timeout` (ten seconds by default; the directory takes a `Duration`); a wait that runs out fails with
+  `AccountDeletionBusyException`, answered `503`, and changes nothing.
+. The application's *guards* (`AccountDeletionListener.beforeDelete`) are asked in bean order, each with the locked
+  account and its roles. A guard refuses by failing with `AccountDeletionRefusedException(code, message)`; the caller
+  receives `409` under that stable code, the transaction rolls back, and nothing has changed: the person is still
+  signed in, the sessions are intact, no erasure ran. The refusal is audited as `ACCOUNT_DELETION_REFUSED` with the
+  account identifier and nothing else.
+. The application's `AccountErasure` hooks run. `AccountErasures.ownedBy(...)` bridges them to the framework's
+  `OwnedDataErasure` or `ReactiveOwnedDataErasure`, which erases the rows of every `@OwnedBy` entity of an owner, so the
+  next owned entity is erased with no change here.
+. The module removes its own rows: refresh tokens, sign-in records, the sign-in state, one-time codes and federated
+  links, then the account row. Removing the account is what ends its access tokens (the `ver` claim check finds no
+  account), and the refresh tokens go with it.
+. The application's *after hooks* (`AccountDeletionListener.afterDelete`) clean up what lives outside the database.
+  A failure here rolls the whole deletion back.
+
+After the commit the cached session generation is forgotten and `ACCOUNT_DELETED` is published with the account
+identifier. A rolled-back deletion publishes no `ACCOUNT_DELETED` and ends no session.
+
+The starter wraps the deletion in the application's own transaction: a `TransactionOperations` on the servlet stack
+(`AccountTransaction.blocking`, which waits on the calling thread for at most `ultima-nexus.call.timeout`) and the
+`TransactionalOperator` on the reactive stack. The stores need that transaction to hold their locks, so a missing one
+fails start-up naming it, and `lockForDeletion` fails outside a transaction instead of taking a lock that would be
+released at once. Wiring by hand, give `AccountDeletion` an `AccountDeletionParticipation` with the erasures, the
+listeners and an `AccountTransaction`; `AccountTransaction.unmanaged()` is for in-memory stores in a test. The lock
+needs PostgreSQL (`pg_advisory_xact_lock`) and the default `READ COMMITTED` isolation, which is what lets the second
+guard see the first deletion; an application with its own directory over another database implements
+`lockForDeletion` with whatever mutual exclusion that database offers. Deletions are rare and serialized, and the lock is
+held until the commit: keep guards and erasures quick (the same `lock_timeout` also bounds every other lock wait of that
+transaction, so an erasure stuck behind another writer fails instead of hanging).
+
+[#keeping-one-holder-of-a-role]
+==== Keeping one holder of a role
+
+The rule most deployments want is built in. Name a role and the module refuses to delete the last *active* account that holds it:
+
+[source,properties]
+----
+ultima-nexus.account.policy.keep-one-with-role = ADMIN
+----
+
+The guard (`KeepOneWithRole`) runs as the first thing inside the deletion's transaction, after the account is locked, so two holders deleted at the same moment leave exactly one: the second guard runs after the first deletion committed and counts one holder fewer. It refuses with `409` and the stable code `last_administrator` (the same on both stacks); the person stays signed in and no row changes. An account that does not hold the role, or cannot sign in anyway (`PENDING` or `DISABLED`), passes without a query, and another holder who cannot sign in does not count. The setting is off when absent; a blank value fails start-up naming the property. It applies on the servlet and the reactive stack alike, counts through `AccountDirectory.countActiveWithRole`, and works with an application `AccountPolicy` bean, which only replaces the registration defaults. Wiring by hand, add `new KeepOneWithRole(directory, "ADMIN")` to the listeners of the `AccountDeletionParticipation`.
+
+Any other rule is the application's own guard. A servlet application writes it without a publisher; a reactive one returns its own:
+
+[source,java]
+----
+@Bean
+AccountDeletionListener tenantOwnerGuard(JdbcClient client) {
+
+    return AccountDeletionListeners.blocking(account -> {
+
+        if (ownsTenantWithMembers(client, account)) {
+
+            throw new AccountDeletionRefusedException("owns_tenant", "Transfer the tenant before deleting the account.");
+        }
+    });
+}
+----
+
+The examples `example-spring-account` and `example-spring-account-reactive` switch the built-in rule on with the property above and prove, with `AdministratorDeletionFT`, that the only administrator is refused and stays signed in, and that of two administrators deleting at the same moment exactly one succeeds; `KeepOneWithRoleIT` proves the same over the real tables on the JDBC and the R2DBC store. A guard must not log or return anything about other accounts: the message is shown to the caller. The privacy module's `SubjectErasureListener` is the same idea for a data subject's erasure (see xref:privacy.adoc[Privacy]).
+
+=== Federated sign-in
+
+`FederatedLinkPolicy` applies four rules in order:
+
+. An identity that is already linked opens its account and only that account, whatever address the provider now
+  reports; a disabled account stays closed.
+. A provider-*verified* address held by an active account with a *confirmed* address links to that account.
+. A provider-verified address nobody holds creates an active account with no password (if registration is open),
+  named after the local part of the address.
+. An unverified or missing address never links and never creates an account *with that address*. This is the rule
+  that stops someone who can claim an address at a provider from taking over the account of whoever owns it. By
+  default the sign-in is refused; see xref:#emailless-accounts[Emailless accounts] for the opt-in.
+
+An account that holds the address without having confirmed it is not linked to either: its address is only a
+claim of whoever registered it.
+
+When rule 2 links an identity to an existing account, the holder of the address is mailed an `AccountMailType.PROVIDER_LINKED`
+notice (no code, no provider name), sent after the sign-in so that a failing transport never undoes it. A link made
+by the signed-in owner and a newly created account send none of it.
+
+*Design: the module mails nothing for a link the signed-in owner made.* `AccountFederatedConnector` (the broker's
+connect route) publishes `FEDERATED_LINKED`, and `FEDERATED_UNLINKED` for a removal, and sends no mail: the owner
+has just done it in a session that passed the step-up check, and a mail is the application's wording and policy. An
+application that wants one mails from the `AccountEvents` listener (the event carries the account id and no provider).
+`AccountFederatedConnectorTest` pins both halves: no mail, and the event.
+
+*Who caused the event.* `FEDERATED_LINKED` and `FEDERATED_UNLINKED` carry `AccountEvent.origin()`, an
+`AccountEventOrigin`:
+
+[cols="2,1,3"]
+|===
+|Event |Origin |Caused by
+
+|`FEDERATED_LINKED` |`SIGN_IN` |a federated sign-in (the link policy: rule 2, or the link of a new account); the module mails `PROVIDER_LINKED` for rule 2
+|`FEDERATED_LINKED` |`OWNER` |the signed-in owner, through `AccountFederatedConnector.connect`; the module mails nothing
+|`FEDERATED_UNLINKED` |`OWNER` |the signed-in owner, through `AccountFederatedConnector.disconnect` or `LinkedProviders.remove`; a sign-in never unlinks
+|any other event |`null` |the type already says everything
+|===
+
+So an application that mails a "new way to sign in" notice does it only for `FEDERATED_LINKED` with origin `OWNER`;
+mailing on `SIGN_IN` as well sends the holder two mails for one link. `LinkNoticeTest` pins the sign-in origin and
+the module's `PROVIDER_LINKED`, `AccountFederatedConnectorTest` and `LinkedProvidersTest` pin the owner origin.
+The event still carries only the type, the account id, the time and the origin: no provider, subject or address.
+The constructor `new AccountEvent(type, accountId, at)` stays and sets no origin.
+
+[[emailless-accounts]]
+==== Emailless accounts (opt-in)
+
+Some providers (GitHub with a private address, for instance) return no address, or one they have not verified. With
+`ultima-nexus.account.policy.emailless-federated = true` (or an `AccountPolicy` whose `emaillessFederatedAllowed()`
+returns `true`) and registration open, such a sign-in creates an active account that has *no address*, no password
+and a generated username (`user-` and six hexadecimal characters). Without the option the sign-in is refused, as
+before.
+
+* *No takeover.* The unverified address is never looked up and never stored, so it cannot match an existing account:
+  an attacker who claims a victim's address at a provider gets a new, empty account and nothing of the victim's. The
+  identity is the pair provider and subject, as OpenID Connect Core 1.0 section 5.7 and the 2026 advisories on
+  email-based account linking require (an `email` claim identifies nobody unless `email_verified` is true). A *verified*
+  address still follows the three rules above, and a verified address held by an unconfirmed account is still refused.
+* *No mail, no reset.* Nothing is mailed to the account and `PasswordRecovery` finds no account for it. A journey that
+  needs a confirmed address, such as `PasswordChanges.requestCode`, fails with `EmailRequiredException` (`409`, problem
+  title `email_required`; the Kotlin client reports `AccountRefusal.EMAIL_REQUIRED`).
+* *Profile.* `AccountProfile.emailless()` (Kotlin `AccountProfile.emailless`) is true while `email` is `null`, so a
+  screen can offer "add an email address".
+* *Step-up to an address.* The owner adds one with the ordinary change-address journey
+  (`IdentifierChanges.requestEmailChange`, `POST` of the email change route): it needs a recent sign-in because the
+  account has no password, mails a code to the new address, and `confirmEmailChange` stores it as confirmed. From then
+  on the account is a normal one (password change, reset after setting a password). An address another account holds
+  mails that account's owner and changes nothing, as for every account.
+* *Keeping a way in.* The account has only the provider link; `LinkedProviders.remove` refuses to remove the last way
+  to sign in, so set a password (`FirstPassword`) or link another provider first. Without an address there is no
+  password reset, so an operator should expect support requests for lost provider access.
+
+[[federated-handoff]]
+=== Federated hand-off codes
+
+The federated broker (xref:federated-broker.adoc[Federated broker]) hands the client a short-lived, single-use code
+after the provider's callback; the client redeems it for the token pair. By default the broker keeps the codes in
+memory, which is right for one instance. A cluster, where the redemption may reach another instance than the callback,
+sets
+
+[source,properties]
+----
+ultima-nexus.account.federated.handoff-store = database
+----
+
+and the module declares `JdbcFederatedHandoffStore` (servlet) or `R2dbcFederatedHandoffStore` (WebFlux) over
+`account_federated_code`; an application's own `FederatedHandoffStore` or `ReactiveFederatedHandoffStore` bean still
+wins, and any other value of the property keeps the in-memory store. By hand:
+
+[source,java]
+----
+FederatedHandoffStore store = new JdbcFederatedHandoffStore(JdbcClient.create(dataSource), Clock.systemUTC());
+ReactiveFederatedHandoffStore reactive = new R2dbcFederatedHandoffStore(DatabaseClient.create(connectionFactory), clock);
+----
+
+The decisions, each of which a test pins:
+
+* *Take is one statement.* `UPDATE account_federated_code SET consumed_at = :now WHERE code_hash = :hash AND
+  consumed_at IS NULL AND expires_at > :now RETURNING ...`: of any number of concurrent takes of one code exactly one
+  sees the hand-off, with no read between the check and the write. An unknown, already taken or expired code is
+  refused the same way (`null`, or an empty publisher), so a caller cannot tell them apart. Expiry is exclusive, like
+  `FederatedHandoff.isExpiredAt`.
+* *A spent code is stamped, not deleted.* The row stays until the retention purge (one hour past its expiry, see
+  <<_retention,Retention>>), so a replay finds a spent row. The row holds the provider subject and address until then.
+* *Only the hash is stored.* The broker passes the SHA-256 of the code; the store keeps what it is given and never sees
+  the code. Saving a second hand-off under one hash fails (unique column) instead of replacing the first.
+* *There is no attempt counter.* A code cannot be guessed more than once: the first take, right or wrong in its other
+  checks (client, redirect URI, PKCE verifier), spends it, and the redemption route is rate limited per address.
+* *The provider's other claims are not kept.* The table has no column for them and no flow after the hand-off reads
+  one; a taken hand-off carries the provider, subject, address, its confirmation and the display name only.
+* *A display name over 200 characters is cut* to the column's size instead of failing a sign-in over a cosmetic
+  field. The other fields are refused when they exceed their column, because a cut subject would identify someone else.
+
+=== Retention
+
+Refresh tokens, sign-ins, one-time codes and the durable hand-off codes of the federated broker would grow without bound, so
+`AccountRetention` declares their purge the way `@Expires` does for an entity: a scheduled, bounded, keyed batch
+delete through the scheduling port, claimed by one instance of a cluster. The tables are not entities of the
+application, so the module registers them itself: `JdbcAccountRetention.register` or
+`R2dbcAccountRetention.register` takes the `ScheduledTaskPort`, the client, the clock and the `ExpiryPolicies`.
+
+[cols="2,1,2,2"]
+|===
+| Schedule name | Table | Kept past expiry | Why
+
+| `account-refresh-token-expiry` | `account_refresh_token` | 7 days | A token spent just before it expired must still be recognised as spent, or presenting it again would be refused as unknown without revoking its family.
+| `account-sign-in-expiry` | `account_sign_in` | The family lifetime (`tokens.refresh-family-lifetime`, 90 days) and 7 days, counted from the sign-in's time | A sign-in has no expiry of its own; its refresh tokens end with the family, so an older one authorises nothing, whether it ended by sign-out, revocation or age. A re-authentication moves its time forward, never past the family.
+| `account-one-time-token-expiry` | `account_one_time_token` | 1 day | Audit margin.
+| `account-federated-code-expiry` | `account_federated_code` | 1 hour | Hand-off codes are single-use and short.
+|===
+
+Each runs at the top of the hour; retune a schedule under `ultima-nexus.schedule.tasks.<name>.*` (`cron`,
+`retention`, `batch-size`, `max-batches`, `enabled`), see xref:application:expires.adoc[Row retention with
+`@Expires`].
+
+=== Mail
+
+`AccountMailComposer` words each of the eleven mails (a code mail or a notice) for a locale; the default
+`EnglishAccountMailComposer` writes plain English with the code in the body. `AccountMailer` sends through the
+framework's notification port: `new AccountMailer(composer, reactivePort)` or `AccountMailer.blocking(composer,
+port)`. A mail the transport reports as not delivered fails the flow that sent it, with the channel in the message
+and never the address.
+
+Two of the notices tell the owner about a change that is not finished or that the owner did not make by sign-in.
+`EMAIL_CHANGE_REQUESTED` goes to the address the account holds now when a change of address was requested and its
+code was mailed to the new address; it names neither the new address nor a code, so it cannot leak either to whoever
+reads the old mailbox, and it is sent only when a code was issued (an address that belongs to another account sends
+the old address nothing). `PROVIDER_LINKED` is described under the link policy. An application that words its own
+mails handles both in its `AccountMailComposer`; no `AccountEvents` listener is needed to mail them.
+
+Why these notices exist and what they leave out (checked October 2026): the OWASP Authentication Cheat Sheet and the
+OWASP Email Validation and Verification Cheat Sheet recommend, for an address change, re-authentication, a
+notification to the existing address and a confirmation to the new one; NIST SP 800-63B-4 (August 2025), section 4.6,
+requires that events such as binding an authenticator or recovering an account are notified to the subscriber's
+stored notification addresses, independently of the event itself. The notices go to the address the account already
+holds, never to an address a requester or a provider supplied. By the module's own rule they carry no code, no new
+address and no provider name: the old mailbox may be exactly what an attacker is reading or what a past owner still
+controls, so the notice says that something happened and what to do, and nothing that would help redo it.

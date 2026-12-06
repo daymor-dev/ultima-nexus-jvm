@@ -1,0 +1,16 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.openapi.security.oauth2.authorization-url",
+      "type": "java.lang.String",
+      "description": "The authorization endpoint the OpenAPI document names for an OAuth 2.0 authorization-code security scheme.",
+      "defaultValue": "https://example.com/oauth2/authorize"
+    },
+    {
+      "name": "ultima-nexus.openapi.security.oauth2.token-url",
+      "type": "java.lang.String",
+      "description": "The token endpoint the OpenAPI document names for an OAuth 2.0 security scheme.",
+      "defaultValue": "https://example.com/oauth2/token"
+    }
+  ]
+}

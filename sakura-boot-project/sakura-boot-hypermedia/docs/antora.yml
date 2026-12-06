@@ -1,5 +1,0 @@
-name: sakura-boot-hypermedia
-version: 'latest'
-title: Sakura Boot — hypermedia
-nav:
-  - modules/ROOT/nav.adoc

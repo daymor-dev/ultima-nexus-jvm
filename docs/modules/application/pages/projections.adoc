@@ -1,0 +1,273 @@
+= Projections
+:description: Read-only projection records that select a subset of an entity's columns at the JPA layer, plus an ad-hoc `?fields=` mechanism for request-time field selection.
+:toc:
+:toclevels: 3
+
+Projections let clients (and the framework) pull a narrow shape of an entity's data without loading the full row.
+Two surfaces are supported, both backed by the same Criteria-API runtime helper:
+
+* **Named projections** — user-written records listed in `@Queryable(projections = {...})`.
+Each becomes a dedicated endpoint pair (`GET /companies/summaries`, `GET /companies/\{id}/summary`) that returns the typed record directly.
+Compile-time-validated, OpenAPI-friendly, and the recommended path when the projection shape is stable.
+* **Ad-hoc `?fields=`** — request-scoped, no record needed.
+The client sends `?fields=id,name,company.name` and gets back `LinkedHashMap<String, Object>` rows whose keys preserve the request order.
+The escape hatch for "I don't want to declare a class".
+
+Both compose freely with pagination (`?page=`, `?size=`, `?sort=`, cursor `?after=`/`?before=`), filtering (`?filter=` and the typed-record query parameters), and the `?count=` total.
+
+== Named projections
+
+=== Declaring a projection
+
+A projection is a Java record that:
+
+* implements `Projection<\{Entity}Entity>` (the zero-method marker — type-tag only);
+* lists every column it wants in the canonical-constructor parameter list;
+* is referenced from `@Queryable(projections = {\{Projection}.class, ...})` on the source entity.
+
+[source,java]
+----
+@GenerateStack
+@Queryable(projections = { CompanySummary.class, CompanyDetail.class })
+public record Company(UUID id, String name, BigDecimal revenue, Address address, Country country) {}
+
+public record CompanySummary(UUID id, String name) implements Projection<CompanyEntity> {}
+
+public record CompanyDetail(UUID id, String name, BigDecimal revenue, String addressCity, String countryName)
+    implements Projection<CompanyEntity> {}
+----
+
+=== Supported stores
+
+Named projections run on two stores:
+
+* **JPA** (`@PersistJpa`) with the blocking MVC controller: they read through the JPA `EntityManager` and the Criteria API.
+* **R2DBC** (`@PersistR2dbc`) with the reactive WebFlux controller: see <<_reactive_stack_r2dbc,Reactive stack (R2DBC)>>.
+
+An entity persisted through Spring Data JDBC (`@PersistJdbc`) or jOOQ (`@PersistJooq`), or exposed reactively without R2DBC, has no projection runtime, so declaring `@Queryable(projections = ...)` on it is a compile error naming the store (`@Queryable(projections = ...) on entity Company is not supported on the Spring Data JDBC store (@PersistJdbc)`); nothing is skipped silently and no uncompilable code is generated. Persist such an entity with `@PersistJpa` or `@PersistR2dbc`, or drop the `projections` attribute and select columns with the `?fields=` surface of the regular endpoint. `StackProcessorProjectionBackendIT` pins the refusal per store.
+
+=== Component-name resolution
+
+Each canonical-constructor parameter name resolves against the entity's path catalogue, in this priority order:
+
+. **Direct scalar leaf**: `id`, `name`, `revenue` → `c.id`, `c.name`, `c.revenue` (no joins).
+. **Embeddable leaf** (camelCase-concat of the dotted path): `addressCity` → `c.address.city`. Arbitrary embeddable nesting is supported.
+. **`*ToOne` foreign-key shortcut**: `companyId` → `c.company.id` (resolved through the foreign-key column, no join needed).
+. **Convention one-hop traversal**: `companyName` → `company.name` with one `LEFT JOIN c.company company`. Works on any `*ToOne` relationship even without a `@Filter(traversable = true)` opt-in.
+. **Multi-hop traversal** (when `@Filter(traversable = true)` is set on each hop): `companyHeadquartersName` → `company.headquarters.name` with `LEFT JOIN c.company company` and `LEFT JOIN company.headquarters headquarters`. The same opt-in governs both the filter and projection surfaces, so they stay in sync depth-wise.
+
+A component name that doesn't resolve produces a clear compile-time error listing the available leaves.
+
+=== Endpoint convention
+
+Each named projection gets a dedicated endpoint pair, derived from the record's simple name with the entity prefix stripped:
+
+[cols="1,2,2"]
+|===
+| Projection record | Collection endpoint | By-id endpoint
+
+| `CompanySummary` | `GET /companies/summaries` | `GET /companies/\{id}/summary`
+| `CompanyDetail` | `GET /companies/details` | `GET /companies/\{id}/detail`
+| `DepartmentWithCompany` | `GET /departments/with-companies` | `GET /departments/\{id}/with-company`
+|===
+
+Pluralisation handles `-y` → `-ies`, `-s`/`-x`/`-ch`/`-sh` → `+es`, default `+s`.
+Two projections that collide on a path segment produce a compile-time error — rename one.
+
+=== Filtering, pagination, cursor scrolling
+
+Named projections compose with all the framework's read-side knobs:
+
+[source,http]
+----
+GET /companies/summaries?page=1&size=20&sort=name,asc&filter=revenueGt=1000000
+GET /companies/details?after={cursor}&size=10&companyNameContains=Tech
+----
+
+When the source entity is `@Queryable(filterable = true)`, the projection endpoint binds the typed `\{Entity}FilterRequest` record from query parameters and applies it as a `Specification<E>` on the underlying Criteria query — same operator coverage, same multi-hop traversal, same inverse-`EXISTS` subqueries the regular `findAll` endpoint uses.
+
+== Ad-hoc `?fields=`
+
+`?fields=` is the escape-hatch surface for one-off field selection. No record needed; the response is a `LinkedHashMap<String, Object>` keyed by the request-supplied field names.
+
+The generated `\{Entity}Controller` exposes `?fields=` automatically — declaring `@Queryable` on the entity (with or without `projections = {...}`) is enough.
+Adding `?fields=` to any `findAll` / `findById` URL routes Spring MVC to a separate handler that returns map rows; omitting the parameter keeps the existing full-entity behaviour.
+
+=== Wire format
+
+Two equivalent shapes the resolver accepts:
+
+* **CSV**: `?fields=id,name,company.name`
+* **Repeated**: `?fields=id&fields=name&fields=company.name`
+
+Whitespace around each name is trimmed; empty entries (`?fields=id,,name`) are dropped silently.
+
+Each field name uses one of two equivalent spellings:
+
+* **Dotted form** (URL-idiomatic): `company.headquarters.name`.
+* **camelCase-concat** (matches the named-projection record-component spelling): `companyHeadquartersName`.
+
+Both resolve to the same registry entry — clients can swap freely.
+
+=== Endpoints
+
+For an entity declared `@Queryable` (and assuming the regular CRUD generation is on), `?fields=` is wired into:
+
+[source,http]
+----
+GET /companies/{id}?fields=id,name,company.name
+GET /companies?fields=id,name&page=1&size=20&sort=name,asc
+GET /companies?fields=id,name,revenue&filter=revenueGt=1000000   // when filterable = true
+----
+
+Field names that don't resolve produce HTTP 400 with the available leaves listed in the error body.
+The single-row endpoint returns one `Map<String, Object>`; the collection endpoint returns the standard `Page<Map<String, Object>>` envelope (paginated, with sort and filter applied as usual).
+
+=== `?fields=` and `?expand=`
+
+Mutually exclusive — sending both produces HTTP 400.
+When `?fields=` is present, the projection *is* the fetch plan: a relationship-prefixed field name like `company.headquarters.name` implies the `LEFT JOIN`s the projection needs.
+Adding `?expand=` would silently load relationships that the response doesn't return, defeating the over-fetch-avoidance goal.
+Use the field list to control what loads.
+
+=== Result-shape tradeoff
+
+Each row is a `LinkedHashMap<String, Object>` keyed by the request-supplied field name (camelCase or dotted, whichever the request sent), preserving request column order:
+
+[source,json]
+----
+{
+  "content": [
+    { "id": "...", "name": "Acme", "company.name": "Globex" },
+    { "id": "...", "name": "TechStart", "company.name": "Initech" }
+  ]
+}
+----
+
+Map rows trade static typing on the wire for flexibility — there is no per-request DTO class to generate or document.
+Clients that want a stable typed response shape should declare a named projection record.
+
+=== Multiplatform client
+
+An entity with `@GenerateClient` and a multiplatform client module gets `findAll<Projection>` and `find<Projection>ById` on its generated Kotlin client. The client decodes the answer into a `@Serializable` data class the processor writes for the projection record, under the record's own qualified name (the Java record lives in the server module, which the client never compiles against). Every component is nullable with a default, so a field the server did not send still decodes, and its type is mapped as the entity's body is. `example-spring-multiplatform` declares `TicketSummary`; `TicketProjectionClientTest` decodes a page and one row through the generated `TicketClient`, and `KmpProjectionGeneratorTest` pins the peer.
+
+[#_reactive_stack_r2dbc]
+== Reactive stack (R2DBC)
+
+An entity persisted with `@PersistR2dbc` and served by `@ExposeReactiveRest` gets the same two endpoints (`GET /\{base}/\{collection-segment}` and `GET /\{base}/\{id}/\{by-id-segment}`), with the same filter, offset and cursor pagination, as a reactive stack: a generated `\{Projection}Repository`, `\{Projection}Service` and `\{Projection}Controller`.
+
+* **Columns.** The repository reads through `R2dbcProjectionReader`, which has Spring Data R2DBC read the rows as the projection record, so only the columns the record's components name are selected. A field outside the projection is never read from the table, and so cannot reach the response.
+* **Own row only.** A component must be a column of the entity's own row: a scalar property, or the id of a to-one relationship (`companyId`). A value reached through an embeddable (`addressCity`) or across a relationship (`companyName`) is a compile error on `@PersistR2dbc`, because the reactive store reads one table row per projection; use the regular endpoint with `?expand=` for those.
+* **Owner scope.** On an `@OwnedBy` entity the repository composes the scope the controller resolved from the request (`ReactiveOwnedController`) with `R2dbcOwnershipResolver`, exactly as the entity's own persistence adapter does, into the lookup by id, the page, its total and every cursor page; an entity owned through a parent (`@OwnedThrough`) goes through its parent reach. A request filter can only narrow it. A row of another owner answers `404` like an absent id. The scope reaches the repository as an argument, because the Reactor context does not cross the `Flow.Publisher` ports.
+* **Soft delete.** The visibility of a soft-deleted entity is a standing criteria of the reader, so deleted rows are in no projection.
+* **Cursor paging.** A cursor carries the sort keys and the id of its row, read from the projection record. A cursor request against a projection that does not declare every sort key and `id` is refused with `400` instead of answering cursors that skip or repeat rows, so declare `id` (and the properties clients sort by) in a projection meant to be scrolled.
+* **Caching.** The read cache policy of the entity (private by default for owned rows) applies to the projection responses.
+* **Not served.** The ad-hoc `?fields=` surface is blocking-only.
+
+The `example-spring-reactive` example declares `LockerSummary` on its owned `Locker` and proves the page, the total, the cursor walk, the lookup by id, the absent fields and the `401` and `403` answers with two couriers (`LockerProjectionFT`); `R2dbcProjectionReaderIT` proves the selected columns against PostgreSQL.
+
+Reactive module map: the ports are `ReactiveOutputPortFindByIdProjected`, `ReactiveOutputPortFindAllProjected` and `ReactiveOutputPortFindAllFilteredProjected` (with the `ReactiveInputPort...Projected` peers) in `application-port-output-projection` and `application-port-input-projection`; the controller mixins are `ReactiveControllerFindByIdProjected`, `ReactiveControllerFindAllProjected` and `ReactiveControllerFindAllFilteredProjected` in `spring-webflux-rest`; the runtime is `R2dbcProjectionReader` in `r2dbc-persistence`.
+
+== Module map
+
+[cols="1,3"]
+|===
+| Module | Purpose
+
+| `application-contract-projection`
+| `Projection<S>` zero-method marker interface — type tag only.
+
+| `application-port-{input,output}-projection`
+| Input / output ports for `findByIdProjected` / `findAllProjected` / `findAllFilteredProjected`.
+
+| `application-contract-projection`
+| The `Projection` marker and the registry types of the `?fields=` leaves (`ProjectionLeafRegistry`, `ProjectionLeafRegistryHolder`, `ProjectionLeafRegistries`). They carry no JPA type, so the generated registry of an entity kept by Spring Data JDBC, jOOQ or R2DBC compiles against the base starter.
+
+| `adapter-{input,output}-projection`
+| Thin adapter shells — projection records are already the wire shape, no `Adaptable` pipeline.
+
+| `spring-data-projection`
+| `ProjectionCriteriaSupport` (typed-projection runtime), `OnTheFlyProjectionResolver` (`?fields=` runtime), `ProjectionPlan`, `KeysetExtractor`.
+
+| `spring-service-projection`
+| `@Transactional(readOnly = true)` service-layer interfaces.
+
+| `spring-web-mvc-projection`
+| Base interfaces the generated controllers implement: `MvcControllerFindByIdProjected`, `MvcControllerFindAllProjected`, `MvcControllerFindAllFilteredProjected` (named projections) and `MvcControllerFindByIdOnTheFlyProjected`, `MvcControllerFindAllOnTheFlyProjected`, `MvcControllerFindAllFilteredOnTheFlyProjected` (`?fields=`). Plus `FieldsParam` + `FieldsParamArgumentResolver` for the `?fields=` query parameter and the `OnTheFlyFilterSpecBuilder<E>` SAM that bridges vendor-neutral `FilterRequest` to a JPA `Specification<E>` without dragging `spring-data-filter` into the MVC layer.
+
+| `configuration-spring-projection`
+| Spring Boot auto-configuration registering `FieldsParamArgumentResolver`, `OnTheFlyProjectionResolver`, and `ProjectionLeafRegistries` beans.
+|===
+
+== Generated code per `@Queryable` entity
+
+When the source entity is annotated with `@Queryable`, the processor emits:
+
+* One `\{Entity}ProjectionLeafRegistry` class with the `INSTANCE` constant (the registry of supported `?fields=` values, both spellings).
+* One `\{Entity}ProjectionLeafRegistryConfig` `@Configuration` class exposing a `@Bean ProjectionLeafRegistryHolder<\{Entity}Entity>` method — Spring picks it up automatically; `ProjectionLeafRegistries` collects every holder it finds.
+* When `@Queryable(filterable = true)`, one `\{Entity}OnTheFlyFilterSpecBuilderConfig` `@Configuration` class exposing a `@Bean OnTheFlyFilterSpecBuilder<\{Entity}Entity>` method that translates a vendor-neutral `FilterRequest` into a JPA `Specification` via the entity's inverse registry.
+* For each named projection record listed in `@Queryable.projections()`: a five-file stack — `\{Proj}Repository` (Spring Data marker interface), `\{Proj}RepositoryImpl` (Criteria-driven implementation), `\{Proj}Service`, `\{Proj}InputAdapter`, `\{Proj}Controller`.
+
+Generated controllers expose the named-projection endpoints (`GET /companies/summaries`, `GET /companies/\{id}/summary`).
+The regular `\{Entity}Controller` (the one generated for `findAll` / `findById` / `save` / etc.) gains the `?fields=` branch as `@GetMapping(params = "fields")` overloads on `findById` and `findAll` — requests without `?fields=` keep the existing full-entity behaviour, requests with it route to the on-the-fly handlers.
+
+== Internals — Criteria-based execution
+
+Both surfaces share the same query mechanism:
+
+. The resolver builds `CriteriaQuery<P>` (named projection) or `CriteriaQuery<Tuple>` (`?fields=`) rooted at the entity.
+. For each leaf, it opens one `LEFT JOIN` per dotted prefix in the leaf's `joinPaths()` set (sorted shortest-first so parent joins always exist before their children). `LEFT JOIN` (not implicit `Path.get(...)` chaining) preserves rows whose nullable `*ToOne` target is `null`.
+. It composes the row-wise projection via `cb.construct(P.class, ...)` (typed) or `cb.tuple(...)` (ad-hoc) so only the requested columns are selected — no entity over-fetch.
+. When a `Specification<E>` is supplied (filter), it composes it via `spec.toPredicate(root, cq, cb)` — same call site `RepositoryFindAllFiltered.findAll(...)` uses, so filtering parity is exact.
+. Offset pagination runs a sibling `SELECT count(*)` Criteria query when totals are requested.
+. Cursor pagination layers Spring Data 4's `KeysetScrollSpecification` (no hand-built keyset) and reads each row's keyset via a `KeysetExtractor` — `forRecord()` for typed projections, `forMap()` for tuple rows.
+
+== Owned entities
+
+Both surfaces read the table directly, past the service and the persistence adapter that narrow an `@OwnedBy` entity's other reads, so the generated code joins the entity's read predicate (`\{Entity}OwnershipSpec.requireReadable()`) to every query itself:
+
+* **`?fields=`**: the controller of an owned entity hands the projection the predicate, which is joined to the query, to the lookup by id and to any request filter.
+* **Named projections** (`@Queryable(projections = ...)`): the generated `\{Projection}RepositoryImpl` passes the predicate to `ProjectionCriteriaSupport`, which joins it to the lookup by id, to the page, to the page's `SELECT count(*)` total and to every cursor page. A request filter can only narrow it further, never widen it.
+
+A row of another owner answers `404`, as an absent id does, and is absent from every page and total. When the ownership bean has not started the request is refused with a `503` and the code `ownership_unavailable` (naming the entity and nothing about the cause), never read unnarrowed and never answered as an internal error. An entity that is not owned has no predicate and the projection reads its rows as it always did. The `example-spring-owned-by` example declares `NoteSummary` on its owned `Note` and proves the page, the total, the cursor walk and the lookup by id with two callers (`NoteNamedProjectionOwnershipFT`).
+
+See xref:processors:security.adoc#row-ownership[Row-level ownership].
+
+== Role-restricted entities
+
+The generated projection endpoints carry no method-level authorisation. The gate is the entity's generated `EntitySecurityContribution`, which registers its read roles on `\{basePath}/**` for every read verb, so `GET \{base}/summaries`, `GET \{base}/\{id}/summary` and the `?fields=` reads are covered by the same rule as the regular reads: an anonymous caller is answered `401`, an authenticated caller without a read role `403`. `NoteProjectionAuthorisationFT` proves all four reads on the role-restricted `Note` of `example-spring-owned-by`, together with a caller holding the role being served.
+
+== Behavior under each DTO mode
+
+Projections are an explicit alternative wire shape, so they intentionally bypass the `@GenerateDto` topology — the projected response is the user's projection type (or the requested `?fields=` tuple), never the entity's response DTO. Two consequences:
+
+[cols="1,3"]
+|===
+| DTO mode | Projection behavior
+
+| `NONE`
+| Named projections + `?fields=` return their projection shape directly. The default `findAll` endpoint returns the domain type. Behavior matches the SAME-typology baseline.
+
+| `SINGLE`
+| Named projections + `?fields=` return their projection shape directly — the unified `\{Entity}Dto` is not involved. The default `findAll` endpoint returns `\{Entity}Dto`. The two endpoints sit side by side: clients pick the projection endpoint for narrow shapes and the default endpoint for the full DTO surface.
+
+| `SPLIT` (default)
+| Identical to SINGLE: projections short-circuit DTO assembly. The default `findAll` returns `\{Entity}Response`; projections return their declared type. Useful when the response DTO carries server-only fields a client never needs — the projection endpoint reads only what's requested, no over-fetch and no over-serialization.
+|===
+
+The `?fields=` on-the-fly endpoint binds its `M` slot to the entity type (because the JPA criteria registry is keyed there); the regular `findAll` endpoint binds `M` to the domain type. The two surfaces are compatible on the same controller: both accept the same typed `\{Entity}FilterRequest`, because `TypedFilterRequest` carries no entity type that could disagree between the two slots. `?fields=` therefore works under every DTO topology (`NONE` / `SINGLE` / `SPLIT`).
+
+== Composition with `@Secured(fieldAccess = true)`
+
+When the entity carries `@Secured(fieldAccess = true)` and one or more components are annotated `@RestrictedField(onRead = true)`, the on-the-fly `?fields=` resolver enforces the read gate **before** the criteria query runs. A request that explicitly names a restricted component the current principal lacks the role for receives `HTTP 403 Forbidden` with an RFC 9457 `ProblemDetail` body (`code = "restricted_field_read"`) — the restricted column is never selected, never read from the database, and never serialised. Mirrors the write-side guard: explicit asks for restricted data are auditable failures, not silent drops or masked values.
+
+Un-restricted fields stay accessible: a USER-role request for `?fields=name` on an entity that gates `salary` to ADMIN returns `{name: "..."}` with HTTP 200 — only the explicit ask for the gated field is rejected. Named projection records carry their compile-time field set, so the gate has no opportunity to fire on the named-projection path; the read mask still applies via the registered Jackson / DSL-JSON serializer modifier when the projection emits a restricted column.
+
+See xref:processors:security.adoc[Security] for the full `@Secured` + `@RestrictedField` annotation reference.
+
+== See also
+
+* xref:filtering.adoc[Filtering] — `?filter=` mechanics and the `@Filter(traversable = true)` opt-in that governs multi-hop projection leaves.
+* xref:fetch-graph.adoc[FetchPlan / `?expand=`] — eager-fetch for the regular `findAll` endpoint (mutually exclusive with `?fields=`).
+* xref:count.adoc[Count].
+* xref:processors:security.adoc[Security] — `@Secured(fieldAccess = true)` + `@RestrictedField` enforcement on `?fields=`.

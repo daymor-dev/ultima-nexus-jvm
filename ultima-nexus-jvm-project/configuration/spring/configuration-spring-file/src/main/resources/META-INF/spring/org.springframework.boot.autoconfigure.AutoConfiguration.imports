@@ -1,0 +1,8 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.file.FileStorageAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.file.S3FileStorageAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.file.ReactiveFileStorageAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.file.ReactiveS3FileStorageAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.file.FfmpegImageRenditionAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.file.FileReconcileAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.file.FfmpegAudioRenditionAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.file.DerivationJobTuningAutoConfig

@@ -1,0 +1,157 @@
+= Fetch graph (N+1 prevention)
+:description: Per-request `?expand=` and per-entity `defaultExpand` baseline for eager relationship fetching.
+:toc:
+:toclevels: 3
+
+The fetch-graph feature gives every paginated read endpoint a uniform, declarative way to eagerly fetch related entities the response actually needs, without N+1 queries and without hand-written `@EntityGraph` annotations on every repository method.
+Filtering is the first beneficiary -- traversed-relationship predicates like `?companyNameEq=Acme` join through `dept.company` for the `WHERE` clause but leave the relationship lazy unless callers opt in.
+
+== Wire-form contract
+
+Read endpoints accept a repeatable `?expand=` query parameter listing the dotted relationship paths to fetch:
+
+[cols="1,2"]
+|===
+| Query | Effect
+
+| `?expand=company`
+| Fetch the singular `company` relationship eagerly.
+
+| `?expand=company.address`
+| Nested path -- fetch `company` AND its `address` (relationship-of-relationship or relationship-of-embeddable).
+
+| `?expand=tags`
+| Fetch a `*ToMany` collection.
+
+| `?expand=company&expand=tags`
+| Repeated form -- two paths.
+
+| `?expand=company,tags`
+| Comma-separated form -- equivalent to repeated form.
+|===
+
+When `?expand=` is omitted the request resolves to the empty fetch plan and relationships stay `LAZY`, preserving the framework's zero-cost default page.
+
+== Per-entity baseline (`defaultExpand`)
+
+When an entity is virtually always serialized with a specific relationship, declare a per-entity baseline that is unioned into every paginated read regardless of `?expand=`:
+
+[source,java]
+----
+@GenerateStack
+@Queryable(filterable = true, defaultExpand = { "address" })
+public record Company(
+    @Nullable UUID id,
+    String name,
+    @Nullable AddressEmbeddable address) {}
+----
+
+Per-request `?expand=` paths are *additive* with the baseline -- they do not override it. So `?expand=tags` against the example above resolves to `address`+`tags`.
+
+== Multiple-bag-fetch guard
+
+Combining more than one `*ToMany` top-level path on the same entity (`?expand=tags&expand=departments`) is rejected at request time with `400 Bad Request`.
+Hibernate would otherwise raise `MultipleBagFetchException` (or silently merge results in memory with quadratic cost).
+The user-facing remedy is to issue separate requests, one per collection.
+
+The single-collection case (`?expand=tags`) and any number of singular relationships (`?expand=company&expand=author`) are always allowed.
+
+== Programmatic fetch plans
+
+The vendor-neutral `FetchPlan` record from `application-contract-pagination` lets non-HTTP callers (background jobs, application-layer composition, tests) pass fetch plans directly:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.application.contract.pagination.FetchPlan;
+import dev.daymor.ultimanexus.jvm.application.contract.pagination.FindAllQuery;
+
+FetchPlan plan = FetchPlan.of("company", "company.address");
+
+FindAllQuery<Company> query = new FindAllQuery<>(PageRequest.ofSize(20), Order.unsorted(), plan);
+
+Page<Company> page = service.findAll(filter, query);
+----
+
+For convenience, `FindAllQuery.of(request, order)` returns a query with `FetchPlan.empty()` so existing callers compose unchanged.
+
+== Generated `\{Entity}FetchPaths` constants
+
+When `@Queryable(filterable = true)` is enabled, the processor generates a `\{Entity}FetchPaths` utility class alongside `\{Entity}FilterRequest`, `\{Entity}Specifications`, and `\{Entity}Paths`:
+
+[source,java]
+----
+public final class CompanyFetchPaths {
+
+    public static final String TAGS = "tags";
+    public static final String ADDRESS = "address";
+    public static final String COMPANY = "company";
+
+    private CompanyFetchPaths() { /* Not instantiable */ }
+}
+----
+
+Each constant is a `String` matching a dotted relationship path the entity exposes -- a `COLLECTION_ATTRIBUTE` property or a first-segment of a dotted scalar / collection-element path.
+Use the constants in `customSpec` beans, programmatic `FetchPlan` construction, and `@Queryable(defaultExpand = { CompanyFetchPaths.ADDRESS })` declarations to avoid stringly-typed paths.
+
+== How it works
+
+The persistence layer routes the resolved fetch plan through Spring Data 4's `FetchableFluentQuery#project(Collection<String>)` callback, which translates the dotted paths into a JPA `EntityGraph` hint on the underlying `TypedQuery`.
+Validation runs once per request:
+
+* The plan is checked against the entity's JPA metamodel; an unknown attribute raises `400 Bad Request` with a clear message.
+* The multiple-bag-fetch guard rejects multi-collection plans before the query is built.
+* When the plan resolves to an empty set (no `?expand=`, no `defaultExpand`), the persistence layer takes the no-fetch code path so unrelated reads pay nothing.
+
+Both offset and cursor pagination modes apply the fetch graph identically through the same `findBy(spec, fluentQuery -> fluentQuery.project(properties)...)` mechanism.
+The cursor-mode keyset comparison is unaffected because `EntityGraph` is a JPA hint -- not a `JOIN` rewrite.
+This unification covers every paginated read endpoint: filtered (`@Queryable(filterable = true)` repositories), unfiltered (plain `@GenerateStack` paginated reads), and programmatic callers (custom services that build a `FindAllQuery` and call the repository or service directly without going through HTTP).
+
+== Programmatic usage (no HTTP endpoint required)
+
+Every layer accepts a single `FindAllQuery` carrier — controller, input adapter, input port, output port, and repository.
+Custom services that bypass the generated controller and call the repository or input port directly get the same fetch-graph semantics:
+
+[source,java]
+----
+import dev.daymor.ultimanexus.jvm.application.contract.pagination.FetchPlan;
+import dev.daymor.ultimanexus.jvm.application.contract.pagination.FindAllQuery;
+import dev.daymor.ultimanexus.jvm.application.contract.pagination.Order;
+import dev.daymor.ultimanexus.jvm.application.contract.pagination.PageRequest;
+
+@Service
+@RequiredArgsConstructor
+public class CompanyExportService {
+
+    private final CompanyRepository companyRepository;
+
+    public Page<CompanyEntity> exportWithAddresses() {
+
+        final FindAllQuery<CompanyEntity> query = new FindAllQuery<>(
+            PageRequest.ofPage(1, 500, false),
+            Order.unsorted(),
+            FetchPlan.of(CompanyFetchPaths.ADDRESS));
+        return companyRepository.findAll(query);
+    }
+}
+----
+
+The fetch plan is honoured exactly as if it were supplied via `?expand=address` over HTTP — same `MultipleBagFetchException` guard, same unknown-attribute rejection, same offset/cursor parity.
+
+== Disabling fetch-graph resolution
+
+Generated repositories override `entityClass()` (and when `defaultExpand` is non-empty, `defaultFetchPlan()`) on `RepositoryFindAll` and `RepositoryFindAllFiltered`.
+The framework auto-config wires the resolver in once per Spring context after the JPA `EntityManagerFactory` is registered.
+Hand-written repositories that want to opt out leave `entityClass()` returning `null` -- fetch plans are then silently ignored and lazy loading remains the default.
+
+== M2M find-linked endpoints
+
+Generated `GET /\{owner}/\{id}/\{collection}` find-linked endpoints (e.g. `GET /companies/\{id}/tags`) route through the target entity's filtered repository using an inline `linkedTo(ownerId)` `Specification` that compiles to an `EXISTS` subquery against the generated join entity.
+The same fluent-query mechanism that powers the regular paginated read endpoint applies, so find-linked supports the full query surface uniformly:
+
+* `?page=&size=&sort=` — offset pagination + ordering.
+* `?cursor=true&after=&before=` — cursor-mode pagination (keyset scrolling).
+* `?expand=...` — per-request fetch plan, validated against the **target** entity's JPA metamodel (e.g. `?expand=address` on `GET /companies/\{id}/tags` resolves against `TagEntity`).
+* `?total=true` — totals on demand.
+* Any `defaultExpand` baseline declared on the target entity via `@Queryable(defaultExpand = {...})` is added automatically.
+
+Programmatic callers that hold the M2M output port can pass any `FindAllQuery<TargetEntity>` (including a non-empty `FetchPlan`) and the same EXISTS-subquery routing is honoured: no separate code path or pagination bridge is involved.

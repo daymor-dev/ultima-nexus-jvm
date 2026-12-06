@@ -1,0 +1,256 @@
+= Managed Webhooks (`@WebhookSubscribable`)
+:description: Let external systems subscribe to your events. One annotation generates the registry consumers register a URL with, and the pipeline that delivers every matching change as a signed, retried HTTP POST.
+:toc:
+:toclevels: 3
+
+Sooner or later an integrator asks to be told when something changes, rather than polling for it. Doing that properly is more work than it sounds: you need somewhere to keep their URL, a way for them to prove a delivery really came from you, retries for the times their server is down, and somewhere for the events to wait while it is.
+
+`@WebhookSubscribable` generates all of it. You say which entity's changes are on offer; consumers register their own endpoints, and every matching change is delivered to them as a signed POST.
+
+== One annotation, a subscription product
+
+Annotate an entity that already publishes domain events:
+
+[source,java]
+----
+@GenerateStack
+@PersistJpa
+@Events
+@WebhookSubscribable(eventTypes = { "Order.CREATED", "Order.UPDATED" })
+public record Order(@Nullable UUID id, String reference, String status) {}
+----
+
+This generates a self-service registry under the entity's own path. The path is derived the way the entity's REST path is: kebab-case and plural, so a `TrackProcessing` entity gets its registry under `/track-processings/webhooks/subscriptions`, and a path declared on its `@GenerateStack` is used instead. The blocking and the reactive registry resolve it identically; set `@WebhookSubscribable(path = ...)` only to serve the registry somewhere else.
+
+[cols="1,3"]
+|===
+| Endpoint | Does
+
+| `POST /orders/webhooks/subscriptions`
+| Registers an endpoint and returns its signing secret — once.
+
+| `GET /orders/webhooks/subscriptions`
+| Lists the endpoints the caller has registered.
+
+| `DELETE /orders/webhooks/subscriptions/\{id}`
+| Revokes a subscription, ending its deliveries.
+
+| `POST /orders/webhooks/subscriptions/\{id}/rotate-secret`
+| Replaces a signing secret the consumer has lost and returns the new one, `{"secret": "..."}` — once.
+
+| `GET /orders/webhooks/subscriptions/\{id}/deliveries`
+| Shows how that endpoint's deliveries have gone.
+
+| `POST /orders/webhooks/deliveries/\{id}/replay`
+| Makes an abandoned delivery due again.
+|===
+
+`@Events` is required. Without it the entity publishes nothing, so the registry would accept subscriptions that stay permanently silent — a failure with no symptom until an integrator asks why they never hear from you. Annotating an entity that publishes no events is a compile error instead.
+
+== Deliveries are signed
+
+Every delivery carries three headers, following the https://www.standardwebhooks.com/[Standard Webhooks] specification:
+
+[cols="1,3"]
+|===
+| Header | Carries
+
+| `webhook-id`
+| The event's identifier — the same value on every retry.
+
+| `webhook-timestamp`
+| When the delivery was sent, as epoch seconds.
+
+| `webhook-signature`
+| `v1,` followed by the base64 HMAC-SHA256 of `id.timestamp.body`.
+|===
+
+Because the specification is public, a consumer verifies with an off-the-shelf library in whatever language they use rather than code written against your application in particular.
+
+Signing the id and timestamp along with the body is what makes a captured delivery useless to replay: a receiver rejects one whose timestamp falls outside its tolerance (five minutes is the specification's recommendation), and the timestamp cannot be edited without invalidating the signature.
+
+=== The secret is shown once
+
+Registration and rotation are the only responses that ever contain the signing secret: registration returns the first one, a rotation returns the one that replaces it. No read of the registry returns a secret. A secret that can be re-read is a secret anyone with read access can take, so a consumer who loses theirs rotates it rather than retrieving it, and stores the new one from the rotation's answer.
+
+Neither the registration nor the rotation value prints its secret: `WebhookRegistration`, `WebhookSecret` and their multiplatform peers leave it out of their text form, so logging one does not leak the credential.
+
+Each subscription gets its own secret. One consumer's leaked secret therefore cannot be used to forge deliveries to another.
+
+== Delivery survives a broken endpoint
+
+Publishing an event only records what is owed. A separate poll then attempts the deliveries that have come due, so a subscriber that is down slows nobody: the event is written down, and the delivery is retried later.
+
+A failed delivery waits, then is tried again, with the wait growing each time and capped so an event that could still be useful is not delayed for days. When the attempt budget is spent the delivery is *dead-lettered* — kept, but no longer retried on its own, so a permanently broken endpoint cannot consume delivery capacity forever. Once the endpoint is fixed an operator replays it.
+
+Delivery is at-least-once. A crash between sending and recording the outcome leaves the delivery due, so it is sent again — which is why every delivery carries the event's identifier, and why a consumer should deduplicate on it.
+
+[source,properties]
+----
+ultima-nexus.webhook.max-attempts = 6
+ultima-nexus.webhook.initial-delay = 30s
+ultima-nexus.webhook.multiplier = 3.0
+ultima-nexus.webhook.max-delay = 2h
+ultima-nexus.webhook.request-timeout = 10s
+ultima-nexus.webhook.batch-size = 100
+ultima-nexus.webhook.poll-interval = PT5S
+ultima-nexus.webhook.claim-lease = 2m
+----
+
+Scheduling must be enabled for the poll to run — add `@EnableScheduling` to the application class.
+
+The dispatcher's `RestClient` is built like the framework's other outbound HTTP clients. It starts from the request factory Spring Boot creates from `spring.http.clients.*`, so the connect timeout and SSL bundle apply to deliveries just as they apply to the application's other outbound calls (the redirect policy and the address filter are the endpoint policy's, below), and `ultima-nexus.webhook.request-timeout` bounds how long each attempt waits for the subscriber to answer. When no connect timeout is set, the request timeout bounds the connection too.
+
+[source,properties]
+----
+ultima-nexus.http.connect-timeout = 2s
+ultima-nexus.http.redirects = dont-follow
+ultima-nexus.http.ssl-bundle = webhook-client
+----
+
+On the JDK HTTP client, a delivery to an `http://` endpoint is sent over HTTP/1.1. An `https://` endpoint gets HTTP/2 when the subscriber offers it through ALPN. Otherwise the client would open a cleartext delivery with the `Upgrade: h2c` handshake, which RFC 9113 deprecates and many receivers reject.
+
+Every `RestClientCustomizer` bean is then applied in order: Spring Boot's own first, then yours. A customizer therefore has the last word over webhook deliveries too. It can add an interceptor, set another request factory, or bind a `MockRestServiceServer` in a test:
+
+[source,java]
+----
+@Bean
+RestClientCustomizer webhookAudit(DeliveryAudit audit) {
+    return builder -> builder.requestInterceptor((request, body, execution) -> {
+        audit.record(request.getURI());
+        return execution.execute(request, body);
+    });
+}
+----
+
+The body is sent as the exact bytes the signature covers. It never passes through a message converter, so a customizer that changes how JSON is rendered cannot break a consumer's signature check.
+
+Running several instances is safe. A drainer claims each due delivery before attempting it: the statement that selects the delivery (`FOR UPDATE SKIP LOCKED`) also stamps it with a claim token and a lease, so two instances draining at once take disjoint deliveries and never send one delivery twice. Only the holder of the current claim can record how the attempt went. If an instance stops mid-attempt, its claim lapses when the lease ends, and another instance picks the delivery up. The lapsed claim counts as an attempt, so a delivery that keeps stopping its drainer is eventually dead-lettered instead of being retried forever.
+
+The lease, `ultima-nexus.webhook.claim-lease`, must be longer than `ultima-nexus.webhook.request-timeout`; startup fails otherwise, because a claim that lapsed while its attempt was still running would let a second instance send the same delivery. The blocking pipeline claims one delivery at a time, so the lease only has to cover a single attempt.
+
+=== Following a delivery in the logs
+
+The pipeline reports what it does on the `dev.daymor.ultimanexus.jvm.infrastructure.spring.webhook.WebhookDeliveryLog` logger, on both stacks:
+
+* at `INFO`, an event recorded for its subscribers (event type, event id, subscription count), each drain pass that claimed deliveries (how many), and each attempt's outcome (delivery id, status, attempt count, last HTTP status);
+* at `WARN`, a delivery dead-lettered, or an outcome not recorded because its claim lapsed and another instance took the delivery over;
+* at `DEBUG`, an event no subscription wants, and a drain pass that found nothing due.
+
+No line carries a signing secret or a delivered body.
+
+== Which endpoints a subscription may name
+
+The subscriber chooses the endpoint, so an unchecked registration is a server-side request forgery: it would make your server call the loopback interface, your private network or the cloud metadata service (`169.254.169.254`) on the subscriber's behalf. The endpoint policy is therefore on by default, on the blocking and the reactive stack alike, and needs no configuration to be safe.
+
+By default an endpoint is accepted only when:
+
+* its scheme is `https`;
+* it names a host and carries no credentials in the URL;
+* every address its host resolves to is a globally routable unicast one. Loopback, unspecified, link-local (the metadata service), private (`10/8`, `172.16/12`, `192.168/16`), shared carrier-grade NAT (`100.64/10`), unique-local (`fc00::/7`), multicast, reserved, documentation and benchmarking ranges are all refused, for IPv4 and IPv6. An IPv6 address embedding an IPv4 one (IPv4-mapped `::ffff:127.0.0.1`, IPv4-compatible, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is judged by the address it embeds. Spellings such as `2130706433` or `127.1` end up as the address they mean after resolution and are refused with it.
+
+The check runs twice. At registration a refused endpoint is answered `400` and nothing is stored. At *delivery* the host is resolved again, because a name that was public when registered can resolve to a private address later (DNS rebinding): a delivery whose host now resolves to a refused address, or no longer resolves, is not sent and is recorded as a failed attempt whose error says the endpoint was refused. The HTTP client is also given the policy as Spring Boot's connect-time `InetAddressFilter`, so the address the connection is actually made to is checked as well. The reactive client (Reactor Netty, or Apache, Jetty) and the blocking Apache HttpClient and Jetty clients filter the address inside their own resolver, so there is no window between the check and the connect. The blocking JDK `HttpClient` filters in its proxy selector, immediately before it resolves the host itself; the JVM's address cache (30 seconds by default) makes both lookups see the same answer, so the window is closed unless the cache is switched off with `networkaddress.cache.ttl=0`. The plain `HttpURLConnection` factory cannot filter, and delivery then fails at startup instead of running unprotected. Redirects are not followed, since the location a redirect names is checked by nothing.
+
+[source,properties]
+----
+ultima-nexus.webhook.endpoint.allowed-schemes = https
+ultima-nexus.webhook.endpoint.allow-private-addresses = false
+ultima-nexus.webhook.endpoint.follow-redirects = false
+----
+
+A deployment whose subscribers live on its own network opts in, explicitly, to what it needs: `allowed-schemes = https,http` for plain HTTP, `allow-private-addresses = true` for internal receivers (this switches the address checks off, so keep registration admin-only), `follow-redirects = true` to follow redirects. To change the rules beyond these properties, publish a `WebhookEndpointPolicy` bean (its constructor takes the schemes, the two switches and the host resolver); the registration check and the delivery check both use it.
+
+Registration remains a privileged operation. Restrict the subscription routes with `@Secured` roles as for any endpoint that can make the server send requests; the policy is defence in depth, not a replacement for that.
+
+== Each tenant sees only their own
+
+In a multi-tenant application every registry operation is scoped to the caller's tenant. One consumer cannot see, modify, or receive deliveries for another's endpoints, and an event raised in one tenant is never offered to another tenant's subscribers.
+
+A single-tenant application needs no configuration for this — the whole registry is simply unscoped.
+
+== Which events are offered
+
+`eventTypes` names what is on offer. Leaving it empty offers everything the entity publishes.
+
+Naming them explicitly is usually what you want: it makes the offered surface a deliberate decision, so adding an internal event later does not silently widen what external systems receive. Only entities you annotate are offered at all — an event from any other entity never leaves the application.
+
+Set `selfService = false` to keep the delivery pipeline while making the registry read-only, for applications that provision subscriptions themselves rather than letting consumers create them.
+
+== Reactive
+
+A reactive application gets the same registry at the same paths, backed by R2DBC and a non-blocking dispatcher. Fan-out is where that earns its keep: one event owed to many endpoints can be in flight at once without holding a thread per subscriber.
+
+Behaviour is identical — same event types and bodies, same signature, same tenant scoping, same retry schedule, same dead-lettering — because those belong to the feature rather than to the stack it runs on. The two tables are provisioned from the same script, and the stores run the same statements, over the reactive connection factory. Only that connection factory is needed, so the reactive stores are wired even when Spring Data R2DBC is not on the classpath.
+
+A reactive transaction lives in the subscriber context rather than on a thread, so the bridge cannot record a delivery inside it. It records once the change commits instead: a change that rolls back is never announced to a subscriber. A change made outside any transaction is recorded straight away.
+
+The poll that attempts due deliveries is non-blocking as well, and it too needs `@EnableScheduling` on the application class:
+
+[source,java]
+----
+@GenerateStack
+@Events
+@WebhookSubscribable(eventTypes = { "Invoice.CREATED", "Invoice.UPDATED" })
+public record Invoice(@Nullable UUID id, String reference, String status) {}
+----
+
+The entity needs no `@PersistR2dbc` or `@ExposeReactiveRest`: the registry controller follows the stack's default persistence, so on the reactive-backend archetype it is the WebFlux one. Naming the annotations on the entity gives the same result.
+
+The non-blocking dispatcher's `WebClient` is built like the framework's reactive HTTP client. It starts from the connector Spring Boot registered, or one created from `spring.http.clients.*` (with the reactive connector chosen by `spring.http.clients.reactive.connector`). On the JDK connector an `http://` delivery is sent over HTTP/1.1 rather than attempting the `h2c` upgrade. Every `WebClientCustomizer` bean is then applied in order: Spring Boot's codecs and observation, and your own. A customizer that sets another connector or exchange function therefore has the last word:
+
+[source,java]
+----
+@Bean
+WebClientCustomizer webhookProxy(ClientHttpConnector proxiedConnector) {
+    return builder -> builder.clientConnector(proxiedConnector);
+}
+----
+
+== Frontend
+
+A generated management page lets a tenant administrator see their registered endpoints, inspect how deliveries have gone, and replay one that was abandoned. It renders on both Vaadin and htmx.
+
+The page never shows a signing secret. It is a management surface, not a way to recover a lost credential.
+
+== Typed client
+
+The generated client gains methods for the registry, so a consumer that already uses it subscribes without hand-writing HTTP calls:
+
+[source,java]
+----
+WebhookRegistration registration = client.registerWebhookSubscription(
+    new SubscriptionRequest(URI.create("https://consumer.example.com/hooks"), List.of("Order.CREATED"), null));
+
+List<WebhookDelivery> attempts = client.listWebhookDeliveries(registration.subscription().id());
+
+WebhookSecret rotated = client.rotateWebhookSecret(registration.subscription().id());
+String newSigningSecret = rotated.secret();
+----
+
+`rotateWebhookSecret` returns the new secret as a `WebhookSecret` (the multiplatform client returns a `KmpWebhookSecret`). It is the only time that secret is disclosed, so store it from this answer.
+
+When `selfService = false`, the registration and revocation methods are not generated — but the read and replay methods still are, because inspecting deliveries stays useful even when a consumer cannot create the endpoint.
+
+== Storage
+
+Two tables are provisioned at startup, both idempotently, so an application that manages its own schema keeps its definition:
+
+[cols="1,3"]
+|===
+| Table | Holds
+
+| `webhook_subscription`
+| The endpoints consumers registered, and their signing secrets.
+
+| `webhook_delivery`
+| What each event is owed to whom, and how each attempt went.
+|===
+
+An application whose schema is managed by migrations takes both from the generated chain instead (`webhooks` in `ultimanexus.migration.frameworkTables`, see xref:processors:migrations.adoc#framework-tables[Tables the framework's modules own]).
+
+Deliveries are stored rather than held in memory, which is what lets the pipeline survive a restart: an attempt in flight when the process dies is still owed when it comes back.
+
+== See also
+
+* xref:events.adoc[Domain Events (`@Events`)] — what there is to deliver.
+* xref:multi-tenancy.adoc[Multi-Tenancy (`@TenantScoped`)] — how the isolation boundary is resolved.

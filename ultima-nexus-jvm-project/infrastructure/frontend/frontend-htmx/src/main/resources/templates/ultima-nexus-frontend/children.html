@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<body>
+<section class="un-children" th:fragment="children" th:id="'un-children-' + ${unChildren.name}">
+    <form class="un-form" method="post" th:action="@{${unChildren.path}}"
+          th:attr="hx-post=@{${unChildren.path}},hx-target='#un-children-' + ${unChildren.name}"
+          hx-swap="outerHTML">
+        <h2 th:text="${unChildren.label}">Children</h2>
+        <p class="un-notice" role="status" th:if="${unChildren.saved}" th:text="#{ultima-nexus.ui.children.saved}">Saved</p>
+        <ol class="un-children-rows">
+            <li class="un-children-row" th:each="row, state : ${unChildren.rows}">
+                <input type="hidden" th:name="'row[' + ${state.index} + '].id'" th:value="${row.id}"/>
+                <div class="un-field" th:each="field : ${unChildren.fields}">
+                    <label th:for="'un-child-' + ${unChildren.name} + '-' + ${state.index} + '-' + ${field.name}"
+                           th:text="${field.label}">Field</label>
+                    <input type="text"
+                           th:id="'un-child-' + ${unChildren.name} + '-' + ${state.index} + '-' + ${field.name}"
+                           th:name="'row[' + ${state.index} + '].' + ${field.name}"
+                           th:value="${row.text(field.name)}" th:required="${field.required}"/>
+                </div>
+                <div class="un-actions">
+                    <button class="un-button" type="submit" formnovalidate name="un-action"
+                            th:value="'up:' + ${state.index}" th:disabled="${state.first}"
+                            th:id="'un-child-' + ${unChildren.name} + '-' + ${state.index} + '-up'"
+                            th:text="#{ultima-nexus.ui.move.up}">Move up</button>
+                    <button class="un-button" type="submit" formnovalidate name="un-action"
+                            th:value="'down:' + ${state.index}" th:disabled="${state.last}"
+                            th:id="'un-child-' + ${unChildren.name} + '-' + ${state.index} + '-down'"
+                            th:text="#{ultima-nexus.ui.move.down}">Move down</button>
+                    <button class="un-button" type="submit" formnovalidate name="un-action"
+                            th:value="'remove:' + ${state.index}"
+                            th:id="'un-child-' + ${unChildren.name} + '-' + ${state.index} + '-remove'"
+                            th:text="#{ultima-nexus.ui.remove}">Remove</button>
+                </div>
+            </li>
+        </ol>
+        <div class="un-actions">
+            <button class="un-button" type="submit" formnovalidate name="un-action" value="add"
+                    th:id="'un-child-' + ${unChildren.name} + '-add'"
+                    th:text="#{ultima-nexus.ui.add}">Add</button>
+            <button class="un-button" type="submit" name="un-action" value="save"
+                    th:id="'un-child-' + ${unChildren.name} + '-save'"
+                    th:text="#{ultima-nexus.ui.save}">Save</button>
+        </div>
+    </form>
+</section>
+</body>
+</html>

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::dashboardContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">Dashboard</h1>
+</th:block>
+<th:block th:fragment="dashboardContent">
+    <section class="un-content" th:if="${not #lists.isEmpty(blocks)}">
+        <th:block th:each="block : ${blocks}">
+            <h2 class="un-heading" th:if="${block.kind == 'HEADING'}" th:text="${block.text}">Heading</h2>
+            <p class="un-paragraph" th:if="${block.kind == 'PARAGRAPH'}" th:text="${block.text}">Paragraph</p>
+            <div class="un-html" th:if="${block.kind == 'HTML'}" th:utext="${block.text}"></div>
+        </th:block>
+    </section>
+    <section class="un-dashboard">
+        <article class="un-dashboard-section" th:each="section : ${sections}">
+            <h2 class="un-dashboard-title" th:text="${section.title}">Entity</h2>
+            <a class="un-button un-dashboard-open" th:href="@{${section.basePath}}" th:text="#{ultima-nexus.ui.open}">Open</a>
+            <table class="un-table">
+                <thead>
+                <tr>
+                    <th th:each="header : ${section.headers}" th:text="${header}">Column</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr th:each="row : ${section.rows}">
+                    <td th:each="cell : ${row.cells}" th:text="${cell}">value</td>
+                </tr>
+                </tbody>
+            </table>
+        </article>
+    </section>
+</th:block>
+</body>
+</html>

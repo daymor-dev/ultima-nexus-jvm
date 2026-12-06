@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.history.initialize-schema",
+      "type": "java.lang.Boolean",
+      "description": "Whether the audit-trail table is created at startup when missing. Set to false when the generated migration chain (entity-history) owns the table.",
+      "defaultValue": true
+    }
+  ]
+}

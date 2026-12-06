@@ -1,0 +1,15 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.observability.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Whether the framework records an observation for each generated CRUD operation.",
+      "defaultValue": true
+    },
+    {
+      "name": "ultima-nexus.observability.operations",
+      "type": "java.util.List<java.lang.String>",
+      "description": "The operations observed, by name (for example save, deleteById); every operation when unset."
+    }
+  ]
+}

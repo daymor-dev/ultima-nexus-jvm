@@ -1,0 +1,36 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.logging.format.console",
+      "type": "java.lang.String",
+      "description": "Structured format of the console log: ecs, logstash, gelf, or the class name of a custom StructuredLogFormatter. Written to logging.structured.format.console unless that is set explicitly.",
+      "defaultValue": "ecs",
+      "sourceType": "dev.daymor.ultimanexus.jvm.starter.spring.jsonlogging.JsonLoggingEnvironmentPostProcessor"
+    },
+    {
+      "name": "ultima-nexus.logging.format.file",
+      "type": "java.lang.String",
+      "description": "Structured format of the file log: ecs, logstash, gelf or a custom StructuredLogFormatter class name, or off to leave logging.structured.format.file unset. Defaults to the console format.",
+      "sourceType": "dev.daymor.ultimanexus.jvm.starter.spring.jsonlogging.JsonLoggingEnvironmentPostProcessor"
+    }
+  ],
+  "hints": [
+    {
+      "name": "ultima-nexus.logging.format.console",
+      "values": [
+        { "value": "ecs", "description": "Elastic Common Schema." },
+        { "value": "logstash", "description": "Logstash JSON." },
+        { "value": "gelf", "description": "Graylog Extended Log Format." }
+      ]
+    },
+    {
+      "name": "ultima-nexus.logging.format.file",
+      "values": [
+        { "value": "ecs", "description": "Elastic Common Schema." },
+        { "value": "logstash", "description": "Logstash JSON." },
+        { "value": "gelf", "description": "Graylog Extended Log Format." },
+        { "value": "off", "description": "Leave the file format unset." }
+      ]
+    }
+  ]
+}

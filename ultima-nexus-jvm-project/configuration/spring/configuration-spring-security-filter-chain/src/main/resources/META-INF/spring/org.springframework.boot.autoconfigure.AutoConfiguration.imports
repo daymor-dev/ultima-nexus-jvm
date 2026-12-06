@@ -1,0 +1,10 @@
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.JwtSigningKeyConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.FederatedLoginConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.ReactiveFederatedLoginConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.FederatedBrokerPropertiesConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.FederatedBrokerConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.ReactiveFederatedBrokerConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.ActuatorHealthAccessConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.SecurityFilterChainAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.ReactiveSecurityFilterChainAutoConfig
+dev.daymor.ultimanexus.jvm.configuration.spring.security.filterchain.UnenforcedSecurityGuard

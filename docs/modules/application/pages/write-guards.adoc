@@ -1,0 +1,157 @@
+= Write guards
+:description: Refuse a generated write with a rule that spans rows, on every transport and both stacks.
+:toc:
+:toclevels: 2
+
+A declarative constraint — `@Unique`, `@Index`, `@Check`, row ownership — covers a rule that one row, or one
+table, can answer. Some rules need to look further: _a listener may not put a personal tag on a track that
+already carries a shared tag of the same name_ reads the link table and two rows of the tag table. A *write
+guard* is where such a rule lives. It is a bean; the generated services consult it inside the write's
+transaction, before the row reaches the store, whichever transport the write came in through.
+
+== Declaring a guard
+
+Implement the guard for the entity's identifier and the model its service writes, and register it as a bean.
+The attempt is a sealed type, so a `switch` over it is exhaustive:
+
+[source,java]
+----
+@Component
+class ShadowedTagGuard implements WriteGuard<UUID, Tag> {
+
+    private final TagRepository tags;
+
+    ShadowedTagGuard(final TagRepository tags) {
+
+        this.tags = tags;
+    }
+
+    @Override
+    public void check(final WriteAttempt<UUID, Tag> attempt) {
+
+        switch (attempt) {
+            case WriteAttempt.Create(Tag tag) -> refuseShadowed(tag);
+            case WriteAttempt.Update(Tag tag) -> refuseShadowed(tag);
+            case WriteAttempt.Delete<UUID, Tag> _ -> {
+                // a tag may always be deleted
+            }
+        }
+    }
+
+    private void refuseShadowed(final Tag tag) {
+
+        if (tag.owner() != null && tags.existsSharedNamed(tag.name())) {
+
+            throw new DomainInvariantException("A shared tag is already named " + tag.name());
+        }
+    }
+}
+----
+
+[cols="1,3"]
+|===
+| Attempt | What the guard receives
+
+| `Create`
+| The row as it will be inserted — on an owned entity, with its owner already stamped.
+
+| `Update`
+| The whole row as it will replace the stored one. A patch is merged first, so the guard sees the result,
+never the patch document.
+
+| `Delete`
+| The identifier of the row about to be removed.
+|===
+
+A guard refuses by throwing. `DomainInvariantException` is the natural choice: it answers
+`422 Unprocessable Content` with the message as the problem detail on REST, `FAILED_PRECONDITION` on gRPC,
+and the matching error type on GraphQL. Any other framework exception keeps its own mapping. The write's
+transaction rolls back, so nothing the write had already done stays behind.
+
+Several guards for one entity run in their `@Order`; the first refusal wins and the rest do not run.
+
+== Links
+
+A many-to-many relationship is guarded the same way, by its join key, which names both ends:
+
+[source,java]
+----
+@Component
+class TrackTagGuard implements LinkGuard<TrackTagId> {
+
+    @Override
+    public void check(final LinkAttempt<TrackTagId> attempt) {
+
+        if (attempt instanceof LinkAttempt.Link(TrackTagId key) && shadowed(key.trackId(), key.tagId())) {
+
+            throw new DomainInvariantException("The track already carries a shared tag with that name");
+        }
+    }
+}
+----
+
+`LinkAttempt.Unlink` reaches the guard too, for rules about what may be removed.
+
+== Reactive
+
+The reactive services consult `ReactiveWriteGuard` and `ReactiveLinkGuard` instead. The method returns a
+`Flow.Publisher<Void>` that completes empty to allow the write, or errors to refuse it, so the rule can read
+the store without blocking:
+
+[source,java]
+----
+@Component
+class TrackTagGuard implements ReactiveLinkGuard<TrackTagId> {
+
+    private final DatabaseClient database;
+
+    @Override
+    public Flow.Publisher<Void> check(final LinkAttempt<TrackTagId> attempt) {
+
+        if (!(attempt instanceof LinkAttempt.Link(TrackTagId key))) {
+
+            return ReactorFlow.toFlow(Mono.empty());
+        }
+        return ReactorFlow.toFlow(shadowed(key).flatMap(taken -> taken
+            ? Mono.error(new DomainInvariantException("The track already carries a shared tag with that name"))
+            : Mono.empty()));
+    }
+}
+----
+
+The guard is subscribed on the write's own chain, inside the transaction the service opens, and the write is
+subscribed only once every guard has completed. Convert with `ReactorFlow`, not Reactor's `JdkFlowAdapter`:
+only `ReactorFlow` keeps the subscriber context, and with it the transaction the guard's reads should join.
+
+== What is guarded
+
+[cols="2,1,1"]
+|===
+| Write | Blocking | Reactive
+
+| Create, owned or not | ✓ | ✓
+| Replace by id, owned or not | ✓ | ✓
+| Patch by id, owned or not | ✓ | ✓
+| Delete by id, owned or not | ✓ | ✓
+| Bulk create, replace, patch and delete — each item | ✓ | —
+| Link and unlink, owned target or not | ✓ | ✓
+|===
+
+Every transport reaches these writes through the same services — REST, messaging, gRPC, GraphQL, the CLI,
+the typed client and the generated frontends — so a guard declared once holds on all of them. The frontends
+show a refusal as they show any other rejected write, with the problem detail's message.
+
+A bulk request reports a refused item as that item's failure, under the request's strategy: the whole batch
+rolls back under `ATOMIC`, only that item fails under `PARTIAL`.
+
+Not guarded, deliberately:
+
+* *Filter-scoped writes* (`PATCH` / `DELETE` with a filter) run as one set-based statement; guarding them
+  would mean loading every matched row, which is the cost the feature exists to avoid. Where a rule must hold,
+  do not expose the filtered write for that entity.
+* *Restore* of a soft-deleted row puts back a row that was guarded when it was written.
+* *Actions and state-machine transitions* are your own methods; enforce the rule in the method, or in the
+  transition's guard predicate.
+
+A hand-written service implementing the framework's service interfaces consults no guard until it overrides
+`getWriteGuards()` (or `getReactiveWriteGuards()`, `getLinkGuards()`, `getReactiveLinkGuards()`).

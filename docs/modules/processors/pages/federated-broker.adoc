@@ -1,0 +1,500 @@
+= Federated Sign-In For Installed Apps — Broker Mode
+:description: Provider sign-in for desktop, mobile and single-page clients: the provider flow ends in a one-time code redeemed with PKCE for the application's own credential, on the servlet and reactive stacks.
+
+Federated sign-in normally ends in a browser session: the provider sends the person back, the
+application links them to an account, and the browser carries a session cookie from then on (see
+xref:security.adoc[the security guide's federated sign-in section]). That is right for a web page the
+server renders, and wrong for an installed app — a desktop program, a phone app, a single-page
+application — which never holds this server's cookie and authenticates every call with a token.
+
+**Broker mode** ends the provider flow in a one-time code instead. The app opens the start address in
+the system browser, the browser goes through the provider and back, and the application sends it on to
+the app's redirect URI with the code. The app redeems the code with its PKCE verifier and receives the
+application's own credential. This is the flow RFC 8252 (OAuth 2.0 for Native Apps) prescribes, with
+the application acting as the authorization server towards its apps and as a client towards the
+provider.
+
+== Switching it on
+
+[source,properties]
+----
+# Broker mode rather than the default session mode.
+ultima-nexus.security.federated.mode = broker
+
+# The apps allowed to start a sign-in, and the redirect URIs each may receive a code on.
+ultima-nexus.security.federated.broker.clients.desktop.redirect-uris = http://127.0.0.1/callback
+ultima-nexus.security.federated.broker.clients.mobile.redirect-uris = https://notes.example.com/callback
+# A single-page app is a browser client, matched exactly (see Redirect URIs).
+ultima-nexus.security.federated.broker.clients.web.kind = browser
+ultima-nexus.security.federated.broker.clients.web.redirect-uris = https://notes.example.com/oauth2-callback.html
+
+# Lets the framework issue its own signed bearer tokens, so no code is needed beyond the account link.
+ultima-nexus.security.filter-chain.jwt.signing-secret = ${JWT_SIGNING_SECRET}
+----
+
+Providers are registered exactly as for session mode, through Spring Boot's own
+`spring.security.oauth2.client.registration.*` properties, and the application supplies the same
+`FederatedAccountLinker` (or, on WebFlux, `ReactiveFederatedAccountLinker`). Nothing else is required:
+with a signing secret configured, the framework issues a bearer token naming the linked account.
+
+Startup fails, naming the missing piece, when broker mode is selected with no registered client, with
+no account link, or with nothing to issue the credential (neither a hook nor a signing secret). The
+two modes are exclusive: `mode = session` (the default) installs the browser-session flow, `mode =
+broker` installs this one.
+
+== The flow
+
+[cols="1,3"]
+|===
+| Step | What happens
+
+| 1. Start
+| The app opens `GET /oauth2/broker/authorize/\{registrationId}` in the system browser with `client_id`,
+`redirect_uri`, `state`, `code_challenge` and `code_challenge_method=S256` (plus `intent=connect` to
+attach a provider to a signed-in account). A client or redirect URI that is not registered is answered
+`400` with no redirect — sending a browser to an unvalidated address would make the server an open
+redirector. Anything else wrong is reported to the validated redirect URI as `error=invalid_request`.
+
+| 2. Provider
+| The request is kept in the browser's session for the round trip, and the browser goes on through
+Spring Security's own authorization request — with its own `state`, nonce and PKCE towards the
+provider.
+
+| 3. Callback
+| What the provider vouched for is kept behind a new one-time code, and the browser is sent to
+`redirect_uri?code=…&state=…`. The browser's session ends here: the browser that went to the provider
+is left holding nothing of this application's. A person who declines at the provider is reported as
+`error=access_denied`; any other failure as `error=server_error`.
+
+| 4. Redemption
+| The app posts `grant_type=authorization_code`, `code`, `client_id`, the same `redirect_uri` and its
+`code_verifier` as a form to `POST /oauth2/broker/token`. Only now is the account resolved, and the
+answer is an OAuth 2.0 token response — `access_token`, `token_type`, `expires_in`, and anything the
+application adds — marked `Cache-Control: no-store`.
+|===
+
+**No account is looked up, created or linked until the verifier is proved.** A code intercepted on its
+way to the app — by another app claiming the same scheme, a process on the same loopback port, a
+browser extension — opens nothing without the verifier, and an app that creates accounts on first
+sign-in never creates one for a request that cannot finish.
+
+Every refusal of a redemption is the same `400 {"error":"invalid_grant"}`: an unknown code, a spent
+one, an expired one, one issued to another client or redirect URI or intent, a wrong verifier, and an
+account link that refused the person. Telling them apart would tell a caller whether an account exists.
+
+=== What a code is bound to
+
+* **Single use.** The first redemption spends the code, whatever it then decides — a wrong verifier
+  spends it too, so it cannot be guessed at.
+* **Short-lived.** One minute unless `ultima-nexus.security.federated.broker.code-lifetime` says
+  otherwise.
+* **The client and its exact redirect URI** — including the loopback port the app listened on.
+* **The PKCE challenge** — `S256` only; `plain` proves nothing and is refused.
+* **The intent** — a code issued to connect a provider cannot be spent to sign in, and the reverse.
+
+The store holds only a hash of each code, never the code itself.
+
+== Redirect URIs
+
+Each app registers the redirect URIs it may receive a code on. Three shapes are accepted, following
+RFC 8252, and a registration the RFC advises against fails startup:
+
+[cols="1,2,2"]
+|===
+| Shape | Example | Matched
+
+| Claimed `https` link (Android App Link, iOS Universal Link)
+| `https://notes.example.com/callback`
+| Exactly. The operating system guarantees which app receives it, which makes it the best choice on a
+phone.
+
+| Private-use scheme, reverse-domain form (§7.1)
+| `com.example.notes:/callback`
+| Exactly. Any app can claim a scheme; PKCE is what keeps an intercepted code useless.
+
+| Loopback interface by address (§7.3)
+| `http://127.0.0.1/callback`, `http://[::1]/callback`
+| On any port — registered without one, because the app listens on whichever port the operating
+system gives it. `localhost` is refused (§8.3: the name need not resolve to the loopback interface).
+|===
+
+A browser client — a single-page app, `kind = browser` — has no loopback listener whose port the operating
+system picks, so it follows RFC 9700 instead: every redirect URI matches exactly, port included, and nothing
+else is accepted:
+
+[cols="1,2,2"]
+|===
+| Shape | Example | Matched
+
+| `https` URI
+| `https://notes.example.com/oauth2-callback.html`
+| Exactly.
+
+| Plain `http` on `localhost` or a loopback address, for development
+| `http://localhost:8081/oauth2-callback.html`
+| Exactly, port included — the origin the app is served from while it is developed.
+|===
+
+A private-use scheme, or plain `http` on any other host, fails startup for a browser client.
+
+== Issuing the application's own credential
+
+With a signing secret configured and no hook of its own, the application gets the framework's: a
+bearer token signed with the chain's key — so the chain accepts it like any other bearer token — whose
+subject is the linked account's id, whose roles claim carries the account's roles, whose audience is
+the client that redeemed the code, and which lasts fifteen minutes
+(`ultima-nexus.security.federated.broker.token-lifetime`). No refresh token is issued; when the token
+expires, the app signs in again, which through a provider it already trusts is one tap.
+
+An application with its own session service — refresh tokens, device lists, revocation — supplies a
+`FederatedBrokerHook` instead, and is handed the linked account and the redeemed hand-off (provider
+identity, client, redirect URI, intent).
+
+A hook that needs the broker's own configuration — which clients are browser apps, for instance —
+injects `FederatedBrokerProperties`. It is bound whenever `ultima-nexus.security.federated.mode` is
+`broker`, even before any provider is registered, so the hook can always be built; the broker's routes
+themselves are installed only once a provider exists.
+
+The linked account is a `LinkedAccount`: exactly what the account link returned. Its `principal()` is
+what the framework authenticates — the id names the account, the roles are what `@Secured` matches.
+Beside it, the link may attach the application's own account object — the entity or record it already
+read to build that principal — with `LinkedAccount.of(principal, account)`; the hook reads it back
+with `account(Type.class)`, which is empty when nothing, or something of another type, is attached. The
+hook opens the session on the object it is handed and never reads the account a second time:
+
+[source,java]
+----
+@Bean
+FederatedAccountLinker accountLinker(AccountRepository accounts) {
+
+    return identity -> accounts.findByFederatedKey(identity.key())
+        .map(account -> LinkedAccount.of(account.toPrincipal(), account))
+        .orElse(null);
+}
+
+@Bean
+FederatedBrokerHook brokerHook(SessionService sessions) {
+
+    return (linked, handoff) -> linked.account(Account.class)
+        .map(account -> sessions.open(account, handoff.clientId()))
+        .map(pair -> FederatedCredential.bearer(pair.access(), pair.lifetime()).withRefreshToken(pair.refresh()))
+        .orElse(null);
+}
+----
+
+A link with nothing to attach answers `LinkedAccount.of(principal)`. The framework's own hook reads
+only the principal, so it works with either.
+
+Returning `null` refuses the redemption. On WebFlux a `ReactiveFederatedBrokerHook` answering with a
+`java.util.concurrent.Flow.Publisher` is preferred; a blocking hook is run off the event loop.
+
+=== Cookies on the token response
+
+The token response carries the credential in its body, where the client's script reads it. A credential
+that script must *not* read — the one a browser's media elements and downloads present on their own
+requests, which offer no place for a header — reaches the browser as a cookie set on that same
+response. A hook attaches it with `FederatedCredential.withCookie`, and the broker writes each cookie as
+a `Set-Cookie` header on both stacks:
+
+[source,java]
+----
+return FederatedCredential.bearer(pair.access(), pair.lifetime())
+    .withRefreshToken(pair.refresh())
+    .withCookie(FederatedCookie.of("media_access", pair.access(), pair.lifetime()).withPath("/api/media"));
+----
+
+Every such cookie is `Secure` — it carries a credential, and browsers accept a `Secure` cookie from
+`http://localhost`, so development needs no weaker variant. `FederatedCookie.of` starts at the strict end
+for the rest too — `HttpOnly`, `SameSite=Strict`, path `/`, no `Domain` — and `withPath`, `withDomain` and
+`withSameSite` loosen it deliberately. The attributes are checked as RFC 6265bis requires: a token name, a
+value of cookie-octets, and the `__Host-` prefix's rules. A credential may not set two cookies with
+the same name, path and domain.
+
+The framework's own hook does this for you: when the chain accepts a bearer-token cookie
+(`ultima-nexus.security.filter-chain.jwt.bearer-token-cookie`), a `browser` client's token response
+also sets that cookie, holding the same token and living as long. A native client has no cookie jar
+and receives none. The chain reads the cookie on safe requests only, so it authenticates navigations
+and media fetches but never a change.
+
+== The providers on offer
+
+`GET /oauth2/broker/providers` answers the configured registration ids, in configuration order, so a
+signed-out app knows which buttons to draw:
+
+[source,json]
+----
+{"providers":["google","github"]}
+----
+
+The route is open to anyone and answered `Cache-Control: no-store`, like every broker answer. It reads
+the in-memory registration repository Spring Boot builds from `spring.security.oauth2.client.registration.*`;
+a repository the application replaced with one that cannot be enumerated answers an empty list.
+
+== Managing the providers of a signed-in account
+
+With a `FederatedConnector` bean (or `ReactiveFederatedConnector`), a signed-in app manages the
+provider identities that open its own account on three routes, each authenticated by the bearer token
+it already holds. The account is always the authentication's name — never anything in the request — so
+nothing has to be matched on an email address. Without a connector bean none of the three is installed,
+and a start asking to connect is refused.
+
+[cols="2,3,2"]
+|===
+| Route | What it does | Answers
+
+| `POST /oauth2/broker/connect`
+| Redeems a code from a round trip started with `intent=connect`, attaching the provider to the
+account (`connect`).
+| `204` connected, `409` the provider account already opens another account (or the account already
+has one there), `400` refused
+
+| `GET /oauth2/broker/connected`
+| Lists the identities that open the account (`connected`), in the order the connector gives them.
+| `200` with the list below
+
+| `DELETE /oauth2/broker/connected/\{registrationId}`
+| Removes the account's identity at that provider (`disconnect`).
+| `204` removed (`DISCONNECTED`), `404` none there (`NOT_CONNECTED`), `409` kept (`REFUSED`) —
+typically because it is the account's only way to sign in
+|===
+
+A caller without a valid token is answered `401` by all three. The list carries, per identity, the
+provider and its subject, plus the address and the date the identity was attached when the application
+kept them — members it did not keep are left out, and the date is ISO-8601 in UTC:
+
+[source,json]
+----
+{"connected":[{"provider":"github","subject":"583231","email":"alice@example.com","connectedAt":"2026-09-27T10:00:00Z"}]}
+----
+
+The connector answers all three questions, because only the application knows its accounts:
+
+[source,java]
+----
+@Bean
+FederatedConnector connector(FederatedLinks links) {
+
+    return new FederatedConnector() {
+
+        @Override
+        public FederatedConnectOutcome connect(String accountId, FederatedIdentity identity) {
+
+            return links.attach(accountId, identity) ? FederatedConnectOutcome.CONNECTED
+                : FederatedConnectOutcome.TAKEN;
+        }
+
+        @Override
+        public List<ConnectedIdentity> connected(String accountId) {
+
+            return links.of(accountId).stream()
+                .map(link -> new ConnectedIdentity(link.provider(), link.subject(), link.email(), link.createdAt()))
+                .toList();
+        }
+
+        @Override
+        public FederatedDisconnectOutcome disconnect(String accountId, String provider) {
+
+            if (!links.has(accountId, provider)) {
+                return FederatedDisconnectOutcome.NOT_CONNECTED;
+            }
+            if (links.count(accountId) == 1 && !accounts.hasPassword(accountId)) {
+                return FederatedDisconnectOutcome.REFUSED;
+            }
+            links.detach(accountId, provider);
+            return FederatedDisconnectOutcome.DISCONNECTED;
+        }
+    };
+}
+----
+
+`ReactiveFederatedConnector` is the non-blocking peer, over `java.util.concurrent.Flow.Publisher`:
+`connected` emits each identity, and a `disconnect` that completes empty is answered as
+`NOT_CONNECTED` (a `connect` that completes empty as refused). On WebFlux a blocking
+`FederatedConnector` works as well — all three methods run on a scheduler meant for blocking work,
+never on the event loop.
+
+== Several instances
+
+Codes are kept in memory by default, bounded, which is right for one instance: a code lives a minute.
+Behind a load balancer the redemption may reach another instance than the callback, so supply a
+shared `FederatedHandoffStore` (or `ReactiveFederatedHandoffStore`) — a table or a cache keyed by the
+code's hash, whose `take` removes the entry atomically. An application that uses the local account module
+(xref:local-account.adoc#federated-handoff[Federated hand-off codes]) switches on its table-backed store with
+`ultima-nexus.account.federated.handoff-store = database` and writes none.
+
+== Rate limit
+
+Every broker route is rate limited per client address when the framework's rate-limit starter is on
+the classpath — `starter-spring-api-rate-limit` for a servlet application,
+`starter-spring-api-rate-limit-reactive` for a WebFlux one (the reactive archetypes include it): twenty
+requests a minute by default. A start
+opens a browser session and a redemption may create an account, both for a caller nobody has
+authenticated yet, so the routes are bounded before anyone signs in.
+
+The routes are served by filters inside the security chain, never by a controller, so `@RateLimit`
+cannot reach them. The broker contributes a xref:rate-limiting.adoc#_limiting_routes_by_path[route limit]
+named `federated-broker` on `/oauth2/broker/**` instead, which the rate-limit module checks ahead of the
+security chain on both web stacks. The client address follows the rate-limit module's shared
+trusted-proxy rule: `X-Forwarded-For` is believed only from an address listed in
+`ultima-nexus.rate-limit.trusted-proxies`, so a caller cannot escape the limit by forging the header.
+
+[source,properties]
+----
+# Tune the limit...
+ultima-nexus.security.federated.broker.rate-limit.limit = 30/minute
+ultima-nexus.security.federated.broker.rate-limit.burst = 10
+# ...or switch it off.
+ultima-nexus.security.federated.broker.rate-limit.enabled = false
+----
+
+A route named `federated-broker` declared under `ultima-nexus.rate-limit.routes` replaces the broker's
+own limit, for an application that wants to manage every route limit in one place. An exhausted client
+is answered `429 Too Many Requests` with `Retry-After`, the IETF `RateLimit-*` headers and an RFC 9457
+body. Without the rate-limit starter, nothing is limited and nothing else changes.
+
+== Anti-forgery protection
+
+The redemption is exempted from the anti-forgery token through a `CsrfExemption`: it is proved by the
+code and its verifier, which another site never holds, and the app posting it has no page to carry a
+token in. The connect and removal routes present a bearer token, which the chain already exempts. All
+keep working with `ultima-nexus.security.filter-chain.csrf = ENABLED`.
+
+== The client side
+
+The Kotlin Multiplatform client ships the other half — `BrokerFederatedSignIn` and a browser helper
+per platform — see xref:ROOT:multiplatform-frontend.adoc#_signing_in_from_an_installed_app[Signing In
+From An Installed App]. Any OAuth 2.0 library for native apps works too: the parameters are the
+standard ones.
+
+The credential the client redeems is handed to a `FederatedTokenAdoption`, and what it returns is the
+sign-in's outcome. `FederatedTokenAdoption.storingIn(store)` keeps it where the generated clients read
+their token and reports success; an app that owns its session adopts it itself, and answers
+`FederatedSignInResult.Failed` when it cannot keep it — the device could not persist the refresh token,
+the response carried none, the app declines the account — so the screen reports a failed sign-in
+rather than moving into an app with no session.
+
+== Surfaces
+
+[cols="1,3"]
+|===
+| Surface | Status
+
+| Servlet and WebFlux
+| Both, with the same routes, the same rules and the same answers.
+
+| Kotlin Multiplatform client
+| `BrokerFederatedSignIn` plus browser helpers for Android, iOS, desktop and the web, for the round
+trips that need a browser (sign-in and connect). The provider list and the connected-identity routes
+are plain JSON over HTTP with no browser step; an app calls them with its own HTTP client.
+
+| Generated Vaadin and htmx frontends
+| Served by session mode rather than this one: they are pages the server renders, so a browser session
+is their natural credential.
+
+| REST, GraphQL, gRPC and other transports
+| The issued token is an ordinary bearer token, accepted on every transport the chain protects.
+
+| Mixing session and broker mode in one application
+| Not offered: session mode links the account in the provider callback and keeps a session, broker mode
+does neither until the redemption, and one callback cannot do both. A single-page web client uses
+broker mode too, through the popup helper.
+|===
+
+== Testing it end to end
+
+`FederatedBrokerClient` (in `spring-security-functional-test`) plays the installed app against the
+`StubIdentityProvider`: it makes the verifier and `state`, drives a `FederatedSignInBrowser` through the
+round trip, stops at the redirect URI, and redeems the code without a cookie. `FederatedAccountClient`
+plays the same app once signed in, presenting what the redemption handed out:
+
+[source,java]
+----
+FederatedBrokerClient desktop = new FederatedBrokerClient(port, "desktop", "http://127.0.0.1:53817/callback");
+FederatedAccountClient account = new FederatedAccountClient(port);
+FederatedBrokerClient.Redemption redeemed = desktop.redeem(desktop.returnFromProvider(browser, "google"));
+
+assertThat(account.fetchWithToken("/api/notes", redeemed.accessToken())).isEqualTo(200);
+assertThat(redeemed.claim("sub")).isEqualTo("google:104397823409128374");
+----
+
+`Redemption.setCookies()` holds the `Set-Cookie` headers the token response carried, and
+`cookieHeader(name)` the one for a named cookie; `FederatedAccountClient.fetchWithCookie` presents it as a
+browser would:
+
+[source,java]
+----
+String cookie = redeemed.cookieHeader("access_token");
+
+assertThat(cookie).contains("HttpOnly").contains("SameSite=Strict");
+assertThat(account.fetchWithCookie("/api/notes", cookie)).isEqualTo(200);
+----
+
+Connecting a provider to an account the caller is already signed in to is the same round trip started
+with `intent=connect`, redeemed at the connect route with the caller's bearer token:
+
+[source,java]
+----
+URI redirect = desktop.returnFromProviderToConnect(browser, "google");
+
+assertThat(desktop.connect(redirect, redeemed.accessToken())).isEqualTo(204);
+----
+
+The account routes have helpers on `FederatedAccountClient`, each answering a
+`FederatedAccountClient.Answer` with the status, the `Cache-Control` header and the body:
+
+[source,java]
+----
+assertThat(account.providers().body()).isEqualTo("{\"providers\":[\"google\"]}");
+assertThat(account.connected(accessToken).body()).contains("\"provider\":\"github\"");
+assertThat(account.disconnect("github", accessToken).status()).isEqualTo(204);
+----
+
+A hand-off that fails after the provider's return — a claim the identity cannot be built from, a store
+that cannot save — sends the client to its redirect URI with `error=server_error`, as RFC 6749 §4.1.2.1
+defines, rather than leaving it waiting on an error page.
+
+== Configuration reference
+
+[cols="2,1,3"]
+|===
+| Property | Default | Meaning
+
+| `ultima-nexus.security.federated.mode`
+| `session`
+| `broker` selects this mode.
+
+| `ultima-nexus.security.federated.broker.clients.<id>.redirect-uris`
+| —
+| The redirect URIs the client `<id>` may receive a code on.
+
+| `ultima-nexus.security.federated.broker.clients.<id>.kind`
+| `native`
+| `native` for an installed app (RFC 8252 rules), `browser` for a single-page app (exact matching, plain
+`http` only on `localhost` or a loopback address).
+
+| `ultima-nexus.security.federated.broker.code-lifetime`
+| `1m`
+| How long a one-time code may be redeemed.
+
+| `ultima-nexus.security.federated.broker.token-lifetime`
+| `15m`
+| How long the framework's default bearer token lasts.
+
+| `ultima-nexus.security.federated.broker.rate-limit.enabled`
+| `true`
+| Whether the broker's routes are rate limited per client address. Takes effect only with the rate-limit
+starter on the classpath.
+
+| `ultima-nexus.security.federated.broker.rate-limit.limit`
+| `20/minute`
+| The broker's rate per client address, as `<count>/<window>` (`second`, `minute`, `hour` or `day`).
+
+| `ultima-nexus.security.federated.broker.rate-limit.burst`
+| `0`
+| Extra requests above the rate a client may make at once.
+
+| `ultima-nexus.security.filter-chain.jwt.bearer-token-cookie`
+| —
+| When set, the framework's default hook also sets the token in this cookie on a `browser` client's
+token response, and the chain accepts it on safe requests.
+|===

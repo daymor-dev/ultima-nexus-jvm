@@ -1,0 +1,112 @@
+= Declaration Checks
+:description: Every entity declaration passes one set of compile-time checks before code is generated from it, whichever processor reads it: the Java and Kotlin @GenerateStack processors, the @GenerateApplication emitter, and the client-only and schema-only paths. This page lists every check and which front end runs it.
+:toc:
+:toclevels: 2
+
+A declaration the generated code would accept and never apply is refused at compile time: a row owner no store narrows, a field restriction a transport would disclose, a lookup a store does not generate. These checks live in one pipeline, and every processor that turns an entity declaration into code runs it over the same language-neutral entity model. A Kotlin entity, an entity nested in `@GenerateApplication` and a top-level Java record are refused for the same reasons, with the same messages.
+
+== The checks
+
+Each check judges one of three scopes:
+
+* *Declaration* -- the declaration itself: its attribute values, its relationships, its DTO and cache configuration.
+* *Store* -- whether the entity's store honours what the declaration asks: tenant confinement, row ownership, the reactive capabilities, a business-key lookup, a store-only entity.
+* *Stack* -- whether the generated server stack (transports, services, adapters) honours the declaration.
+
+[cols="2,1,5",options="header"]
+|===
+| Check | Scope | Refuses (error) or reports (note)
+
+| `@Queryable(pagination = ...)`
+| Declaration
+| Error: a pagination mode other than `OFFSET` or `CURSOR`.
+
+| `@Persistence` configuration
+| Declaration
+| Error: `restorable = true` without `@EntityConfig(softDelete = true)`; an `@InSecondaryTable` naming an undeclared table; a unique constraint or index whose fields are stored in different tables, including a unique on a secondary-table field of a row-level `@TenantScoped` entity, whose tenant column is in the owner table.
+
+| Writes on a read-only entity
+| Declaration
+| Note: `@GenerateStack(operations = ...)` lists a write on an entity mapped `@Persistence(immutable = true)`; the write is not generated.
+
+| Relationship declarations
+| Declaration
+| Note: a relationship feature that generates nothing where it is declared (`LINK` off a many-to-many, a collection read no owning side serves, `patchable` on a to-one).
+
+| `@GenerateDto` mappers
+| Declaration
+| Note: `mapper` set together with `dtoMapper` or `entityMapper`; the combined mapper wins.
+
+| Cache and principal
+| Declaration
+| Error: `@Cached` in front of per-principal `@PreAuth` SpEL, where a cache hit would serve one caller's row to another; and a `public` HTTP `Cache-Control` on `@OwnedBy` or `@TenantScoped` rows, which a shared cache would serve to the next caller or tenant. The service tier itself caches owned and tenant-scoped rows safely: it asks the persistence layer whether the caller may read the row on every by-id read and serves only the payload from the cache.
+
+| Indexed PATCH order
+| Declaration
+| Note: an `@ElementCollection` list without `@OrderColumn` that JSON Patch or Merge Patch addresses by index.
+
+| Honoured capabilities
+| Store
+| Error: `@TenantScoped` on an entity that keeps no rows in a store that confines them by tenant; a blocking-only capability on a reactive entity (see xref:multi-tenancy.adoc[Multi-Tenancy] and xref:reactive.adoc[Reactive Stack]).
+
+| Declared ownership
+| Store
+| Error: `@OwnedBy` or `@OwnedThrough` that names no property, or that the metadata reader resolves no ownership for: the declaration would narrow nothing and every caller would reach every other caller's rows.
+
+| Business-key lookup
+| Store
+| Error: `@BusinessKey` on an entity that has no row to look the key up in: one whose output is messaging, an HTTP client or an AI model, or a JPA entity under a reactive controller. Every relational store (JPA, Spring Data JDBC, jOOQ, R2DBC) generates the lookup, on every transport: REST, GraphQL, gRPC, the command line and messaging.
+
+| `@PersistOnly`
+| Store
+| Error: `@PersistOnly` on an entity that also names a transport.
+
+| Stack preconditions
+| Stack
+| Error: every declaration the server stack would not honour -- relationship filters and projections, the messaging, HTTP, AI and jOOQ output adapters, soft delete on a flag store, reactive and blocking consistency, state machines, batch records, `@ExposeStream` with `@Secured(fieldAccess = true)` (each event would carry `@RestrictedField` values unmasked), gRPC and GraphQL exposure, DSL-JSON types, attachments, derivations, dedupe, required references, patchable collections (a one-to-many of a Spring Data JDBC entity, whose children belong to the owner's aggregate, or members the patched model cannot rebuild from an id), reactive actions, the `@OwnedBy`/`@OwnedThrough` store shapes, internal saves and reactive bulk operations.
+|===
+
+Every check runs before the verdict, so one compilation reports every refusal of a declaration at once. A note never fails a build compiled with `-Werror`.
+
+== The front ends
+
+[cols="3,1,1,1,4",options="header"]
+|===
+| Front end | Declaration | Store | Stack | Why a scope is skipped
+
+| `@GenerateStack`, Java
+| yes | yes | yes
+|
+
+| `@GenerateStack`, Kotlin
+| yes | yes | yes
+|
+
+| `@GenerateApplication` nested entity, Java and Kotlin
+| yes | yes | yes
+|
+
+| `@GenerateStack`, migrations-only compile (`ultimanexus.persist.phase=migrations`)
+| yes | yes | no
+| The pass generates the tables and the `.proto` before the jOOQ code generation the stack is compiled against; the full compile of the same sources runs the stack checks before it generates the stack.
+
+| `@GenerateClient` / `@GenerateFrontend` without `@GenerateStack`
+| yes | no | no
+| A client-only entity has no store and no server stack; the backend deployable that declares the entity with `@GenerateStack` runs those checks.
+
+| `@GenerateEntity` alone (its migration table)
+| yes | no | no
+| The persistent entity alone is generated, which no store adapter, ownership or tenant filter reads; its own processor validates the mapping.
+|===
+
+== One reader for every front end
+
+The checks judge what the declaration means, so every front end must read the declaration to the same meaning. The Java and Kotlin `@GenerateStack` processors, the `@GenerateApplication` emitter, and the client-only and schema-only paths therefore read entity metadata through one reader, `EntityMetadataReader`: identifiers (single, composite and strongly typed), properties, value objects, embeddables, the parent of an inheritance hierarchy, tenant scope, row ownership, the DTO topology, the adapter plan, the query-independent surfaces and the lifecycle are read in one place. A front end supplies only what surrounds the type -- the generated names, the package, the REST path, the table, and the defaults an application declares for its nested entities -- never a second interpretation of an annotation. An entity nested in `@GenerateApplication` therefore honours `@OwnedBy`, `@TenantScoped`, composite and strongly typed identifiers, value objects and explicitly embedded types exactly like a top-level `@GenerateStack` entity.
+
+The compiler option `-Aultimanexus.metadata.report=true` (the KSP option of the same name for Kotlin) prints one note per entity listing what the reader resolved, facet by facet (identifier, properties, operations, capabilities, inheritance, adapters, DTO topology). The same declaration compiled through two front ends must print the same facets; the framework's own parity tests assert it.
+
+The suites generated by `@GenerateTests` read a test view of the entity (they also need the constants of its enums and the request-side shape of the body they post), which shares the readers of the operations, the capabilities and the adapter plan; the layer annotations (`@GenerateRepository`, `@GenerateController`, ...) accept only their own `operations`, `packageName` and `entity` attributes and read nothing else.
+
+== Identifier shapes
+
+A Java `@GenerateStack` record that supplies no identifier at all is refused while it is read, before the checks run: `Identifiable` defines `id()` and `getId()` in terms of each other, and a record with neither would recurse at runtime. The Kotlin reader refuses an entity whose identifier it cannot resolve, and a type nested in `@GenerateApplication` without one is a value type rather than an entity.

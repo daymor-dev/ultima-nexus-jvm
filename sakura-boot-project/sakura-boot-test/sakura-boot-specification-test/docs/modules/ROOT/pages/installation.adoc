@@ -1,5 +1,0 @@
-= Installation
-Malcolm Rozé <sakura-boot@daymor.dev>
-:description: Sakura Boot — specification test module — installation page documentation
-
-The installation documentation will be updated soon.

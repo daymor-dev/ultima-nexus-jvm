@@ -1,0 +1,181 @@
+= Input Adapters
+:description: Input adapters that transform external requests into application commands.
+:toc:
+:toclevels: 3
+
+Input adapters receive requests from external sources (HTTP, CLI, message queues) and translate them into calls to application input ports.
+They use `Adaptable` pipelines for type-safe conversion of both incoming data and outgoing results.
+
+== Modules
+
+* `adapter-input-readable` -- Read-side adapters (find by ID, exists by ID)
+* `adapter-input-writable` -- Write-side adapters (save, update, partial update, delete)
+
+== Readable Input Adapters
+
+=== InputAdapterFindById
+
+Retrieves an entity by its identifier.
+Converts the incoming ID (e.g., a `String` from a URL path) into the domain ID type, delegates to `InputPortFindById`, and converts the domain model into the output representation.
+
+[source,java]
+----
+public interface InputAdapterFindById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    M extends Identifiable<I_ADAPTED>,
+    OUT> {
+
+    InputPortFindById<I_ADAPTED, M> getInputPortFindById();
+    Adaptable<I, I_ADAPTED, OUT> findByIdInputAdapters();
+    Adaptable<M, OUT, OUT> findByIdOutputAdapters();
+    default OUT findById(I id);
+}
+----
+
+=== InputAdapterExistsById
+
+Checks whether an entity exists by its identifier.
+Returns a boolean result adapted into the output type (e.g., a `ResponseEntity` with 200 or 404 status).
+
+[source,java]
+----
+public interface InputAdapterExistsById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    OUT> {
+
+    InputPortExistsById<I_ADAPTED> getInputPortExistsById();
+    Adaptable<I, I_ADAPTED, OUT> existsByIdInputAdapters();
+    Adaptable<Boolean, OUT, OUT> existsByIdOutputAdapters();
+    default OUT existsById(I id);
+}
+----
+
+== Writable Input Adapters
+
+=== InputAdapterSave
+
+Saves a new entity.
+Converts the incoming object into the domain model, delegates to `InputPortSave`, and converts the saved model into the output representation.
+
+[source,java]
+----
+public interface InputAdapterSave<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    IN, M extends Identifiable<I_ADAPTED>, OUT> {
+
+    InputPortSave<I_ADAPTED, M> getInputPortSave();
+    Adaptable<IN, M, OUT> saveInputAdapters();
+    Adaptable<M, OUT, OUT> saveOutputAdapters();
+    default OUT save(IN object);
+}
+----
+
+=== InputAdapterUpdateById
+
+Fully updates an existing entity (PUT semantics).
+Uses `BiAdaptable` pipelines to convert both the incoming ID and the input object, then delegates to `InputPortUpdateById`.
+
+[source,java]
+----
+public interface InputAdapterUpdateById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    IN, M extends Identifiable<I_ADAPTED>, OUT> {
+
+    InputPortUpdateById<I_ADAPTED, M> getInputPortUpdateById();
+    BiAdaptable<I, IN, I_ADAPTED, M, OUT> updateByIdInputAdapters();
+    Adaptable<M, OUT, OUT> updateByIdOutputAdapters();
+    default OUT updateById(I id, IN object);
+}
+----
+
+=== InputAdapterPatchById
+
+Partially updates an existing entity (PATCH semantics) under any of the three RFC-anchored wire formats. Unlike the read / update / delete adapters, the PATCH input adapter takes a parsed `Patch` carrier (already produced by the parser dispatch in the controller layer) and a per-entity `PatchApplier`. The adapter delegates to `InputPortApplyPatchById`, which executes load + apply + persist inside a single read-write transaction.
+
+[source,java]
+----
+public interface InputAdapterPatchById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    M extends Identifiable<I_ADAPTED>, OUT> {
+
+    InputPortApplyPatchById<I_ADAPTED, M> getInputPortApplyPatchById();
+    PatchApplier<M> getPatchApplier();
+    Adaptable<I, I_ADAPTED, OUT> patchByIdInputAdapters();
+    Adaptable<M, OUT, OUT> patchByIdOutputAdapters();
+
+    default OUT patchById(I id, Patch patch);
+    default OUT patchById(I id, Patch patch, Predicate<M> precondition);
+}
+----
+
+The `Predicate<M>` overload is the integration seam for RFC 7232 conditional updates: the controller layer parses `If-Match` / `If-Unmodified-Since` headers into a predicate compared against the loaded entity's `@Version` or last-modified timestamp; failure raises `PreconditionFailedException` (HTTP 412).
+
+=== InputAdapterDeleteById
+
+Deletes an entity by its identifier.
+Converts the incoming ID, delegates to `InputPortDeleteById`, and adapts the void result into the output type.
+
+[source,java]
+----
+public interface InputAdapterDeleteById<
+    I extends Comparable<? super I> & Serializable,
+    I_ADAPTED extends Comparable<? super I_ADAPTED> & Serializable,
+    OUT> {
+
+    InputPortDeleteById<I_ADAPTED> getInputPortDeleteById();
+    Adaptable<I, I_ADAPTED, OUT> deleteByIdInputAdapters();
+    Adaptable<Void, OUT, OUT> deleteByIdOutputAdapters();
+    default OUT deleteById(I id);
+}
+----
+
+== Usage Example
+
+A controller implements the input adapter interfaces it needs and provides adapter pipelines for type conversion.
+The MVC controller interfaces (from the infrastructure layer) call these input adapters in their default methods, so you write no request-handling code.
+
+[source,java]
+----
+@RestController
+@RequestMapping("/companies")
+public class CompanyController
+    implements MvcControllerFindById<UUID, UUID, Company>,
+               MvcControllerSave<UUID, UUID, Company, Company>,
+               MvcControllerDeleteById<UUID, UUID, Company, Company> {
+
+    private final CompanyInputAdapter inputAdapter;
+
+    // The MVC controller interfaces delegate to the input adapter.
+    // For example, MvcControllerFindById calls
+    // getInputAdapterFindById().findById(id).
+
+    @Override
+    public InputAdapterFindById<UUID, UUID, Company, ResponseEntity<?>>
+        getInputAdapterFindById() {
+        return inputAdapter;
+    }
+
+    @Override
+    public InputAdapterSave<UUID, UUID, Company, Company, ResponseEntity<?>>
+        getInputAdapterSave() {
+        return inputAdapter;
+    }
+
+    @Override
+    public InputAdapterDeleteById<UUID, UUID, ResponseEntity<?>>
+        getInputAdapterDeleteById() {
+        return inputAdapter;
+    }
+}
+----
+
+== What Does NOT Belong Here
+
+* Business logic -- delegate to application ports
+* Database access -- that is infrastructure
+* Complex validation -- use domain or application exceptions

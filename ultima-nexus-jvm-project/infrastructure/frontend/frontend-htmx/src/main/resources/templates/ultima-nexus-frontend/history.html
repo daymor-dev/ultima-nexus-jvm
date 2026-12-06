@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{ultima-nexus-frontend/layout :: layout(~{::header}, ~{::historyContent})}">
+<body>
+<th:block th:fragment="header">
+    <h1 th:text="${title}">History</h1>
+    <a class="un-button" th:href="@{${basePath}}" th:text="#{ultima-nexus.ui.back}">Back</a>
+</th:block>
+<th:block th:fragment="historyContent">
+    <table class="un-table" th:fragment="history"
+           th:attr="hx-ext=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'sse' : null,
+                    sse-connect=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? @{${liveStreamPath}} : null,
+                    hx-trigger=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'sse:created,sse:updated,sse:deleted' : null,
+                    hx-get=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? @{${basePath}} + '/history' : null,
+                    hx-select=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'table.un-table' : null,
+                    hx-target=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'this' : null,
+                    hx-swap=${liveStreamPath != null and !liveStreamPath.isEmpty()} ? 'outerHTML' : null">
+        <thead>
+        <tr>
+            <th th:text="#{ultima-nexus.ui.revision}">Revision</th>
+            <th th:text="#{ultima-nexus.ui.change}">Change</th>
+            <th>By</th>
+            <th th:text="#{ultima-nexus.ui.when}">When</th>
+            <th th:text="#{ultima-nexus.ui.state}">State</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="row : ${rows}">
+            <td th:text="${row.revision}">1</td>
+            <td th:text="${row.kind}">UPDATED</td>
+            <td th:text="${row.changedBy}">system</td>
+            <td th:text="${row.changedAt}">when</td>
+            <td th:text="${row.state}">state</td>
+        </tr>
+        </tbody>
+    </table>
+</th:block>
+</body>
+</html>

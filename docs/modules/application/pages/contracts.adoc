@@ -1,0 +1,180 @@
+= Contracts
+:description: DTOs and data transfer patterns in the Ultima Nexus application layer.
+:toc:
+:toclevels: 3
+
+Contracts define how data flows between layers without exposing domain internals.
+They are the abstract interfaces that input ports extend, specifying the shape of each use case operation (find, save, update, patch, delete).
+
+== Overview
+
+Contracts live in two modules:
+
+* `application-contract-readable` -- Read-side contracts (`Readable`, `Existable`)
+* `application-contract-writable` -- Write-side contracts (`Creatable`, `Updatable`, `Deletable`)
+* `application-contract-patch` -- PATCH carrier types (`Patch` sealed interface, `MergeDtoPatch`, `MergePatch`, `JsonPatch`) and the `PatchApplicable` contract
+
+Each contract is a small, focused interface with a single method.
+Input ports extend these contracts and add default implementations with validation logic.
+Your service classes then implement the input ports, inheriting both the contract and its behavior.
+
+== Readable Contracts
+
+=== Readable
+
+The `Readable` contract defines a find-by-ID operation.
+The output type `OUT` can differ from the domain model, allowing you to return DTOs, projections, or any other representation.
+
+[source,java]
+----
+public interface Readable<
+    I extends Comparable<? super I> & Serializable,
+    OUT> {
+
+    OUT findById(I id);
+}
+----
+
+The `InputPortFindById` interface extends `Readable` and provides a default implementation that delegates to an output port and throws `NotFoundException` when the entity is not found.
+
+[source,java]
+----
+// Your service inherits the Readable contract through InputPortFindById
+@Service
+public class CompanyService implements InputPortFindById<UUID, Company> {
+    // findById(UUID id) is already implemented via default method
+}
+----
+
+=== Existable
+
+The `Existable` contract defines an existence-check operation.
+It is useful for guard-clause validations -- for example, verifying that an entity exists before attempting an update or delete.
+
+[source,java]
+----
+public interface Existable<I extends Comparable<? super I> & Serializable> {
+
+    boolean existsById(I id);
+}
+----
+
+`InputPortExistsById` extends `Existable` and delegates to `OutputPortExistsById`.
+
+== Writable Contracts
+
+=== Creatable
+
+The `Creatable` contract defines a save (create) operation.
+The input type `IN` and output type `OUT` may differ, allowing you to accept a creation request DTO and return a persisted representation.
+
+[source,java]
+----
+public interface Creatable<IN, OUT> {
+
+    OUT save(IN object);
+}
+----
+
+`InputPortSave` extends `Creatable<M, M>` (both input and output are the domain model) and adds a validation that rejects entities that already have an ID.
+
+=== Updatable
+
+The `Updatable` contract defines a full-update operation (PUT semantics).
+The entire entity is replaced with the provided input.
+
+[source,java]
+----
+public interface Updatable<
+    I extends Comparable<? super I> & Serializable,
+    IN,
+    OUT> {
+
+    OUT updateById(I id, IN object);
+}
+----
+
+`InputPortUpdateById` extends `Updatable<I, M, M>` and adds validation for ID presence, ID matching, and entity existence.
+
+=== PatchApplicable
+
+The `PatchApplicable` contract (in the `application-contract-patch` module) defines PATCH semantics as a single load + apply + persist operation. The contract takes a parsed `Patch` carrier (one of `MergeDtoPatch`, `MergePatch`, or `JsonPatch`) and a per-entity `PatchApplier` that knows how to merge each carrier shape into the loaded target.
+
+[source,java]
+----
+public interface PatchApplicable<
+    I extends Comparable<? super I> & Serializable,
+    M extends Identifiable<I>> {
+
+    M applyPatchById(I id, Patch patch, PatchApplier<M> applier);
+
+    M applyPatchById(I id, Patch patch, PatchApplier<M> applier, Predicate<M> precondition);
+}
+----
+
+`InputPortApplyPatchById` extends `PatchApplicable` and is bound to a single read-write transaction by `ServicePatchById` -- the load, dispatch, and persist all execute inside the same transaction so lazy JPA collections stay attached while the per-entity applier traverses them.
+
+The `Predicate<M>` overload is the integration seam for RFC 7232 conditional updates: the controller layer parses `If-Match` / `If-Unmodified-Since` headers into a predicate compared against the loaded entity's `@Version` or last-modified timestamp; failure raises `PreconditionFailedException` (HTTP 412).
+
+=== Deletable
+
+The `Deletable` contract defines a delete-by-ID operation.
+
+[source,java]
+----
+public interface Deletable<I extends Comparable<? super I> & Serializable> {
+
+    void deleteById(I id);
+}
+----
+
+`InputPortDeleteById` extends `Deletable` and checks entity existence before performing the deletion.
+
+== Contract-to-Port Relationship
+
+Each contract is extended by exactly one input port, which adds behavior on top:
+
+[cols="2,2,3"]
+|===
+| Contract | Input Port | Added Behavior
+
+| `Readable<I, OUT>`
+| `InputPortFindById<I, M>`
+| Throws `NotFoundException` when entity is absent
+
+| `Existable<I>`
+| `InputPortExistsById<I>`
+| Direct delegation to output port
+
+| `Creatable<IN, OUT>`
+| `InputPortSave<I, M>`
+| Rejects entities that already carry an ID
+
+| `Updatable<I, IN, OUT>`
+| `InputPortUpdateById<I, M>`
+| Validates ID presence, ID match, and entity existence
+
+| `PatchApplicable<I, M>`
+| `InputPortApplyPatchById<I, M>`
+| Loads the target by ID, evaluates the optional precondition, applies the parsed `Patch` via the per-entity `PatchApplier`, and persists the merged result inside a single read-write transaction
+
+| `Deletable<I>`
+| `InputPortDeleteById<I>`
+| Checks existence before deleting
+|===
+
+== Combining Multiple Contracts
+
+A single service class can implement multiple contracts by implementing several input ports.
+Each service composes exactly the set of capabilities it needs, with all validation and transaction management handled automatically by the framework.
+
+For a full example of a service implementing all six contracts, see xref:infrastructure:spring-services.adoc#combining-multiple-services[Combining Multiple Services].
+
+== Design Rationale
+
+Separating contracts from input ports serves two purposes:
+
+1. **Reuse** -- A contract can be extended by different input ports in the future (e.g., a batch-find port could also extend `Readable`).
+2. **Clarity** -- The contract expresses the operation signature, while the input port adds framework-specific behavior (validation, exception throwing).
+
+Because contracts live in the application layer and have no infrastructure dependencies, they can be shared across different adapter implementations without pulling in Spring or any other framework.

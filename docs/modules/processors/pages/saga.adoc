@@ -1,0 +1,188 @@
+= Distributed Transactions (`@Saga` / `@SagaStep`)
+:description: A @Saga class declares a multi-step business transaction that spans services and undoes itself by compensation rather than by rollback. The framework generates the coordinator, records each step durably so an interrupted saga can resume, and stops the unwind at the pivot — the point past which the transaction is driven forward instead.
+:toc:
+:toclevels: 3
+
+A transaction that reaches beyond one database has no rollback. Once a step has charged a card or reserved stock in another service, the only way back is a business action that reverses it. `@Saga` turns a class of ordinary methods into that transaction: the steps run in order, and if one fails the ones that already committed are undone in reverse.
+
+== When to use it
+
+Reach for a saga when a single business outcome depends on work in more than one service or more than one database, and a half-applied result would be wrong. A transaction contained in one database does not need this — `@Transactional` already gives it atomicity, and a saga would only add moving parts.
+
+== Declaring a saga
+
+Each step is an ordinary method, and the compensation is another one you name:
+
+[source,java]
+----
+@Saga
+@Component
+public class PlaceOrder {
+
+    @SagaStep(compensate = "releaseStock")
+    public String reserveStock(String sku) {
+
+        return inventory.reserve(sku);
+    }
+
+    public void releaseStock(String reserveStock) {
+
+        inventory.release(reserveStock);
+    }
+
+    @SagaStep(kind = SagaStepKind.PIVOT)
+    public String capturePayment(String amount) {
+
+        return payments.capture(amount);
+    }
+
+    @SagaStep(kind = SagaStepKind.RETRIABLE)
+    public void scheduleShipping(String capturePayment) {
+
+        shipping.schedule(capturePayment);
+    }
+}
+----
+
+The compensation is named rather than inferred because undoing is a business decision, not a mechanical inverse — releasing a reservation, refunding a charge, and cancelling a shipment look nothing alike, and guessing one from the other would be guessing at the domain.
+
+== The three kinds of step
+
+A saga is not uniformly reversible, and treating it as though it were is the usual way a distributed transaction ends up half-applied.
+
+`COMPENSATABLE` (the default):: The step can be undone, and will be if a later one fails. Reserving stock or placing a hold on funds belongs here.
+
+`PIVOT`:: The point of no return. Once it commits, the steps before it are never undone and the steps after it are retried until they succeed. Capturing a payment is the canonical example — the money has moved, and the rest of the transaction has to catch up rather than unwind. A saga declares at most one. If the pivot itself fails, everything before it compensates as usual, because the crossing never happened.
+
+`RETRIABLE`:: Runs after the pivot and must eventually succeed. It is retried rather than compensated, because there is nothing left to unwind.
+
+== How values move between steps
+
+A step reads what earlier steps produced by naming a parameter after the step that produced it, and publishes its own result under its own name:
+
+[source,java]
+----
+// scheduleShipping(String capturePayment) receives what capturePayment returned
+----
+
+That is also how a compensation finds what it needs to undo: `releaseStock(String reserveStock)` is handed the reservation id its own action returned. Because the context is immutable, a compensation always sees exactly the value its action recorded, even if later steps published under the same name.
+
+== What is refused at compile time
+
+A saga that cannot unwind is refused before it can commit anything, because discovering mid-transaction that a compensation does not exist means the work is already done in another service:
+
+* a compensatable step that names no compensation, or names a method the class does not declare;
+* a pivot or retriable step that names a compensation, which would never run;
+* two steps sharing a log name, which would make a resumed saga ambiguous about what already ran;
+* more than one pivot, since there cannot be two points of no return.
+
+== Recovery
+
+Progress is written to a durable log before each step, so a process that dies mid-transaction leaves an accurate record of which steps took effect. A restarted application asks the log which sagas never finished and resumes them:
+
+[source,java]
+----
+for (SagaRecord interrupted : log.findRunning()) {
+
+    coordinator.resume(definition, interrupted.sagaId());
+}
+----
+
+An application with a data source gets the relational log and its tables provisioned automatically. Without one, the in-memory log is used instead: honest for a test or a single instance, but it loses its records with the process, so an interrupted saga is lost rather than resumed. Adding a data source is what turns recovery on.
+
+Each log write runs in its own transaction, deliberately. A step usually runs inside a business transaction of its own, and if the log write joined it then a rollback would erase the record of the very step whose effects reached another service and cannot be rolled back with it.
+
+== Reading the outcome
+
+A failed saga is returned rather than thrown, because a saga that compensated cleanly is a normal business outcome — the order was not placed because the payment declined — not an exceptional one:
+
+[source,java]
+----
+SagaResult result = coordinator.run(definition, SagaContext.of("sku", sku));
+
+if (result.isSuccessful()) {
+
+    String receipt = result.context().require("capture-payment", String.class);
+} else if (!result.isConsistent()) {
+
+    alerting.raise("Saga left partial state", result.record());
+}
+----
+
+`isConsistent()` is the distinction worth acting on. A saga that completed and one that undid itself cleanly are both consistent and need no attention; only a saga whose *compensation* failed left effects standing that were meant to be reversed. The log records exactly which step that was.
+
+== Orchestration, not choreography
+
+The generated coordinator drives the sequence from one place, rather than each service reacting to the last one's event. Orchestration keeps the whole transaction inspectable, which is what makes a stuck saga diagnosable. Choreography remains available by composing xref:events.adoc[`@Events`] with messaging, and is the better fit when no service should know the others exist — but the framework does not generate it, because a transaction with no central record is one nothing can answer questions about.
+
+== Reactive
+
+A saga spends most of its life waiting on other services, which is exactly the work a reactive stack does without holding a thread per transaction. `ReactiveSagaCoordinatorPort` runs the whole saga — every step and every compensation — inside the reactive chain:
+
+[source,java]
+----
+Flow.Publisher<SagaResult> result = coordinator.run(definition, SagaContext.of("sku", sku));
+----
+
+Nothing runs until the publisher is subscribed to, so assembling a saga never commits anything. The ordering, pivot, and durable-log guarantees are identical to the blocking coordinator; only the execution model differs.
+
+== Framework-agnostic design
+
+The core depends on nothing but the JDK. The coordinator, the steps, the context, and the log are all plain Java:
+
+[source,java]
+----
+public interface SagaCoordinatorPort {
+    SagaResult run(SagaDefinition definition, SagaContext context);
+    SagaResult resume(SagaDefinition definition, String sagaId);
+}
+----
+
+An application that already runs a workflow engine implements `SagaCoordinatorPort` over that engine, and its steps do not change. An application on a different JVM stack builds a `SagaDefinition` by hand and gets the same behaviour with no Spring involved.
+
+== Observability
+
+Where the application already records metrics, saga counters come for free — committed, failed, and compensated steps, plus a separate `saga.compensation.failed` counter. That last one is the metric worth alerting on: it means a step's effect stands that was meant to be undone, which is the only saga outcome that needs a human. Everything routes through the framework's neutral metrics port, so the saga stays free of any metrics library.
+
+A `SagaListener` bean replaces the default and is the seam for tracing:
+
+[source,java]
+----
+public interface SagaListener {
+    default void onStepCommitted(SagaRecord record, String stepName) { }
+    default void onCompensationFailed(SagaRecord record, String stepName, Throwable cause) { }
+    // ...
+}
+----
+
+A listener must not throw: the coordinator is running a business transaction, and a monitoring failure that interrupted an unwind would make observability the cause of the inconsistency it exists to report.
+
+== Saga-status admin page
+
+When a business transaction did not take effect, the questions are always the same — which sagas ran, which step stopped them, and whether anything was left half-applied. The framework ships a read-only page answering all three, rendered on both frontend backends from one neutral `SagaStatusView` snapshot.
+
+The snapshot is taken per request rather than cached: a page whose whole purpose is showing what is happening right now would be actively misleading if it answered from a stale copy.
+
+== Testing
+
+Steps stay ordinary methods, so a unit test calls them directly with no saga involved. What is worth testing through the coordinator is the orchestration itself:
+
+[source,java]
+----
+@Test
+void shouldReleaseTheReservationWhenThePaymentIsDeclined() {
+
+    SagaResult result = coordinator.run(definition, SagaContext.of("amount", "DECLINE"));
+
+    assertThat(result.status()).isEqualTo(SagaStatus.COMPENSATED);
+    assertThat(placeOrder.heldReservations()).isEmpty();
+}
+----
+
+Assert against the coordinator the application actually wired rather than a mock: generated code that reads correctly still proves nothing until it has run.
+
+== See also
+
+* xref:statemachine.adoc[Lifecycle State Machine (`@StateMachine` / `@Transition`)]
+* xref:service-discovery.adoc[Service Discovery & API Gateway (`@GenerateGateway`)]
+* xref:resilience.adoc[Inbound Resilience (`@Resilience`)]

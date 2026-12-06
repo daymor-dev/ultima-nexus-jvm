@@ -1,0 +1,21 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.security.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Deprecated all-or-nothing switch. false now means filter-chain.mode=permit-all and method-security.enabled=false; it no longer removes any bean or excludes any Spring Security auto-configuration.",
+      "defaultValue": true,
+      "deprecation": {
+        "level": "warning",
+        "reason": "Replaced by the per-concern switches; the data-layer security beans are always on.",
+        "replacement": "ultima-nexus.security.filter-chain.mode"
+      }
+    },
+    {
+      "name": "ultima-nexus.security.method-security.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Whether method security (@PreAuthorize and friends) is switched on by the framework, on the servlet and the reactive stack. Independent of the filter chain mode: with permit-all an anonymous call to a guarded method is still refused while this is true.",
+      "defaultValue": true
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+<aside class="toc sidebar" data-title="{{{or page.attributes.toctitle 'Contents'}}}" data-levels="{{{or page.attributes.toclevels 2}}}">
+  <div class="toc-sticky">
+    <div class="toc-progress-track"><div class="toc-progress-fill"></div></div>
+    <div class="toc-menu"></div>
+    <div class="toc-back-to-top">
+      <span class="toc-progress-percent">0%</span>
+      <a href="#" aria-label="Back to top">&#8593; Back to top</a>
+    </div>
+    <div class="toc-related">
+{{#if (or page.previous page.next)}}
+      <div class="toc-related-nav">
+        <h3>Navigate</h3>
+        <ul>
+        {{#with page.previous}}
+          <li class="toc-related-prev"><a href="{{{relativize ./url}}}"><span class="toc-related-dir">&#8592;</span> {{{./content}}}</a></li>
+        {{/with}}
+        {{#with page.next}}
+          <li class="toc-related-next"><a href="{{{relativize ./url}}}">{{{./content}}} <span class="toc-related-dir">&#8594;</span></a></li>
+        {{/with}}
+        </ul>
+      </div>
+{{/if}}
+      <div class="toc-related-seealso"></div>
+    </div>
+  </div>
+</aside>

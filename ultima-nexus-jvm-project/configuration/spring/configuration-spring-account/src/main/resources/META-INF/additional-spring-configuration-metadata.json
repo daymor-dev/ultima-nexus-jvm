@@ -1,0 +1,19 @@
+{
+  "properties": [
+    {
+      "name": "ultima-nexus.account.federated.handoff-store",
+      "type": "java.lang.String",
+      "description": "Where the federated broker keeps its single-use hand-off codes. 'database' keeps them (hashed) in the account_federated_code table so every instance of a cluster can redeem a code another one issued; anything else keeps the broker's in-memory store.",
+      "defaultValue": "memory"
+    }
+  ],
+  "hints": [
+    {
+      "name": "ultima-nexus.account.federated.handoff-store",
+      "values": [
+        { "value": "memory", "description": "Keep the codes in the instance's memory (the broker's default)." },
+        { "value": "database", "description": "Keep the codes in the account_federated_code table." }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_report id uuid not null, title varchar not null, PRIMARY KEY (id)
+002 create_label id uuid not null, text varchar not null, "owner" varchar, PRIMARY KEY (id)

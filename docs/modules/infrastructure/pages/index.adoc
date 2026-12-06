@@ -1,0 +1,41 @@
+= Infrastructure Layer
+:description: Technical implementations with Spring Data, services, and MVC controllers.
+
+The infrastructure layer provides **concrete implementations** of application ports using Spring Framework.
+
+== Role
+
+This is where framework-specific code lives:
+
+* Spring Data JPA repositories (implement output ports)
+* Service implementations (implement input ports)
+* MVC controllers (expose REST endpoints)
+* Serializer implementations
+
+== Dependency Rule
+
+[cols="1,1"]
+|===
+| Allowed imports | Application, Domain, Spring, Jakarta
+| Forbidden imports | Adapter layer
+|===
+
+== Modules
+
+=== Data Access
+* `spring-data-readable` — JPA repositories for read operations
+* `spring-data-writable` — JPA repositories for write operations
+
+=== Business Logic
+* `spring-service-readable` — Service implementations for read use cases
+* `spring-service-writable` — Service implementations for write use cases
+
+=== Web
+* `spring-web-mvc-readable` — MVC controllers for GET endpoints
+* `spring-web-mvc-writable` — MVC controllers for POST/PUT/PATCH/DELETE endpoints
+* `spring-web-mvc-exception` — Global exception handler
+* `spring-web-adapter` — Response entity adapters
+
+=== Serialization
+* `dsljson-serializer` — DSL-JSON implementation
+* `jackson-serializer` — Jackson implementation

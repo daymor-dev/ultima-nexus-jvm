@@ -1,0 +1,408 @@
+= Typed Client (`@GenerateClient`)
+:description: @GenerateClient generates a type-safe HTTP client for an entity's own REST API from the same internal model that emits the controllers. The generated client depends only on a vendor-neutral ClientTransport, so it runs against Spring RestClient in a monorepo and the JDK HttpClient in a standalone consumer alike.
+:toc:
+:toclevels: 3
+
+`@GenerateClient` turns an entity's generated REST API into a type-safe Java client. The framework already knows every endpoint, request body, and response body it generates for a `@GenerateStack` entity — that is how it emits the controllers. `@GenerateClient` emits a `\{Entity}Client` from that same internal model, so a consumer calls the API without hand-writing HTTP plumbing or drifting from the contract, and a change to the entity regenerates the client in lock-step.
+
+This is the model-driven, code-first approach: the client is generated from the authoritative internal model, not by re-parsing a downstream OpenAPI document — so it generates even with the OpenAPI feature turned off entirely.
+
+== When to use it
+
+Use `@GenerateClient` when another module or service needs to call this entity's REST API in a type-safe way: a fullstack frontend module binding to the backend, another JVM service consuming the API, or a standalone client library. The generated client takes and returns the entity's generated request and response DTOs, so the call site is compile-time safe.
+
+[source,java]
+----
+@GenerateStack
+@GenerateClient(service = "companies")
+public record Company(@Nullable UUID id, @Nullable String name) {}
+----
+
+Generating `Company` now emits, alongside the full CRUD stack, a `CompanyClient` in the `company.client` sub-package with one method per generated endpoint.
+
+== What is generated
+
+The client exposes one method per generated CRUD endpoint, each taking and returning the entity's generated boundary types:
+
+[cols="1m,1,3",options="header"]
+|===
+| Method | HTTP | Behaviour
+
+| save
+| POST /
+| Sends the request DTO, returns the created response DTO.
+
+| findById
+| GET /\{id}
+| Returns the response DTO for the id.
+
+| findByBusinessKey
+| GET /by-business-key/\{value} (one `\{property}` segment per key property of a compound key)
+| Returns the response DTO of the row holding the business key, for an entity declaring `@BusinessKey`; one parameter per key property. The multiplatform client offers the same call.
+
+| findAll
+| GET /
+| Returns a typed `ClientPage` of response DTOs, taking the entity's generated typed filter plus `page` / `size` / `sort`.
+
+| count
+| GET /count
+| Returns the filtered row count, taking the entity's generated typed filter.
+
+| existsById
+| HEAD /\{id}
+| Returns whether the id exists.
+
+| updateById
+| PUT /\{id}
+| Sends the request DTO, returns the updated response DTO.
+
+| patchById
+| PATCH /\{id}
+| Sends the patch-request DTO, returns the patched response DTO.
+
+| deleteById
+| DELETE /\{id}
+| Removes the entity.
+|===
+
+Only the operations the entity actually enables are generated — an entity with a read-only API generates only the read methods.
+
+[source,java]
+----
+// The generated client, injected with a transport
+CompanyClient client = new CompanyClient(transport);
+
+CompanyResponse created = client.save(new CompanyRequest("Acme"));
+CompanyResponse fetched = client.findById(created.id());
+ClientPage<CompanyResponse> page = client.findAll(new CompanyFilterRequest("Acme", null), 1, 20, "name,asc");
+----
+
+The typed filter is flattened into individual query parameters in the form-style shape the server's parameter binding consumes, so a filter component such as `nameEq` is sent as `?nameEq=Acme`. The paged response — the framework's HAL envelope — is decoded into a neutral `ClientPage` carrying the content and page metadata.
+
+The client also tolerates the hypermedia envelope a HATEOAS-enabled entity adds to its representations: `_links` on a single resource (and on each embedded page element) is ignored when decoding the typed response record, so a client of a `@Queryable(hateoas = true)` entity decodes cleanly without modelling the links.
+
+== Business actions and lifecycle transitions
+
+When the entity declares business `@Action` methods or a `@StateMachine`, the client emits one method per action and per lifecycle endpoint, mirroring the generated controllers exactly:
+
+[cols="1m,1,3",options="header"]
+|===
+| Method | HTTP | Behaviour
+
+| _actionName_
+| POST /\{id}/_action_
+| An instance action — takes the id and, when the action has parameters, the generated `\{Entity}\{Verb}Command` body; returns the action's declared result (the response DTO for a self-mutation, the computed value for a query, nothing for a `void` action). A static or bulk action targets the collection-level `/_action_` instead, and a bulk action carries the entity's typed filter as query parameters.
+
+| availableTransitions
+| GET /\{id}/transitions
+| Returns the `List<String>` of event names legal from the entity's current state.
+
+| _event_
+| POST /\{id}/_event_
+| Fires a lifecycle transition. A pure (type-level) transition is a bodyless call returning the transitioned response DTO; a transition whose effect is a business method is emitted as that method's action.
+|===
+
+[source,java]
+----
+OrderClient client = new OrderClient(transport);
+
+OrderDto submitted = client.submit(orderId);              // method-level transition action
+List<String> next = client.availableTransitions(orderId); // e.g. ["ship", "cancel"]
+OrderDto shipped = client.ship(orderId);                  // guarded transition — 409 surfaces as ClientException
+OrderDto cancelled = client.cancel(otherOrderId);         // pure type-level transition
+----
+
+== Relationship sub-resources
+
+For each collection-valued relationship whose sub-resource endpoints the entity enables, the client emits the matching methods under `/\{id}/_relation_`:
+
+[cols="1m,1,3",options="header"]
+|===
+| Method | HTTP | Behaviour
+
+| find_Relation_
+| GET /\{id}/_relation_
+| Takes the id plus `page` (numbered from 1) and `size`, and returns that `ClientPage` of the linked target entity. The server always answers one page — its default size when none is asked for — so a collection larger than a page is read page by page, using the totals on the `ClientPage`.
+
+| count_Relation_
+| GET /\{id}/_relation_/count
+| Returns the linked count.
+
+| has_Relation_
+| HEAD /\{id}/_relation_
+| Returns whether any link exists.
+
+| link_Relation_ / unlink_Relation_
+| PUT / DELETE /\{id}/_relation_/\{targetId}
+| Idempotently links or unlinks a target by id.
+
+| isLinked_Relation_
+| HEAD /\{id}/_relation_/\{targetId}
+| Returns whether a specific link exists.
+|===
+
+=== Creating a child under its parent
+
+A `@ManyToOne` declaring `SUB_RESOURCE` serves `POST /parents/\{parentId}/children`, which takes the child's request
+body and the parent from the path. The child's client offers it as `saveUnder_Relation_`, named after the reference:
+
+[source,java]
+----
+// Crate declares @Relationship(type = MANY_TO_ONE, generate = SUB_RESOURCE) Pallet pallet
+CrateResponse crate = crateClient.saveUnderPallet(palletId, new CrateRequest("CRT-1"));
+----
+
+The method belongs to the child's client because only the child knows its request and response shapes; its path is
+the parent's, so it is called on the parent's path rather than under the child's own. The multiplatform client
+offers the same method.
+
+[#children-editor]
+== Editing the ordered children
+
+A parent whose collection declares `RelationshipFeature.CHILDREN_EDITOR` (see xref:processors:frontend.adoc#editing-ordered-children[Editing the ordered children in place]) gets two more methods per such collection, over the editor endpoints the child's stack generates. They take and return the typed records of the client contract, `ClientChildEditor` (the collection, the inputs of a row and the rows in order), `ClientChildField` and `ClientChildRow` (an optional identifier and the text of each input):
+
+[cols="1m,1,3",options="header"]
+|===
+| Method | HTTP | Behaviour
+
+| read_Collection_Editor
+| GET /\{id}/_collection_-editor
+| Returns the whole editor of the parent.
+
+| replace_Collection_Editor
+| PUT /\{id}/_collection_-editor
+| Sends the list of rows as it is to be -- rows with an identifier are updated, rows without one are created, stored children left out are removed, each stored with its place in the list -- and returns the editor as stored.
+|===
+
+[source,java]
+----
+ShelfClient client = new ShelfClient(transport);
+
+ClientChildEditor editor = client.readBooksEditor(shelfId);
+
+ClientChildRow emma = ClientChildRow.added(Map.of("title", "Emma"));
+ClientChildEditor stored = client.replaceBooksEditor(shelfId, List.of(editor.rows().get(0), emma));
+----
+
+The server decides who may do this: a parent the caller may not read is a `404`, and a caller the child's roles or `@PreAuth(save = ...)` expression do not admit gets a `403`; both surface as a `ClientException` carrying the status, and a refused list stores nothing. The methods go through the same `ClientTransport` as every other call, so the service name, timeouts, middleware and error mapping apply.
+
+== Previews of granted rows
+
+An owned entity whose `@ReadGrant` declares `previewValues` and `previewFields` (see xref:security.adoc#read-grant-preview[Showing a few fields before the grant opens the row]) gets two more client methods: `findAllPreviews()`, returning a list of the generated `\{Entity}Preview` records, and `findPreviewById(id)`, returning one. The preview record carries the identifier and the preview fields only.
+
+== Named projections
+
+For each named projection the entity declares via `@Queryable(projections = {…})`, the client emits a collection method and a by-id method that decode the projection record — a distinct wire type from the entity response — at its dedicated path segments:
+
+[cols="1m,1,3",options="header"]
+|===
+| Method | HTTP | Behaviour
+
+| findAll_Projection_
+| GET /_collectionSegment_
+| Returns a `ClientPage` of the projection record.
+
+| find_Projection_ById
+| GET /\{id}/_byIdSegment_
+| Returns the projection record for the id.
+|===
+
+Every one of these methods is emitted from the same internal model that drives the controllers, so the client never drifts from the server: enabling an action, a transition, a relationship endpoint, or a projection regenerates the corresponding client method in lock-step.
+
+== File attachments
+
+When the entity carries `@StoreFile`, the client gains four file methods that call the generated attachment endpoints, streaming the bytes across the transport both ways so a large attachment never buffers whole in memory:
+
+[cols="1m,1,3",options="header"]
+|===
+| Method | HTTP | Behaviour
+
+| uploadFile
+| POST /\{id}/files
+| Sends a neutral `ClientFile` as the `multipart/form-data` `file` part, returns the created file's id.
+
+| listFiles
+| GET /\{id}/files
+| Returns what is already attached as `StoredFile` rows (`id`, `filename`, `contentType`, `size`). This is how a caller learns the file ids the other two take, and it transfers no content.
+
+| listFilesByOwners
+| GET /files/by-owners?ownerIds=...
+| The same rows for many owners in one request, each labelled with its `ownerId`; at most 500 owners per request, so a list resolves a page of file ids without one request per row.
+
+| downloadFile
+| GET /\{id}/files/\{fileId}
+| Streams a file back as a `ClientFile` the caller reads and closes.
+
+| deleteFile
+| DELETE /\{id}/files/\{fileId}
+| Removes the attachment.
+|===
+
+An entity declaring several attachments gets one set of these methods per attachment. The single
+unnamed attachment keeps the names above; a named one carries its name in each method and its own
+path — `@StoreFile(name = "artwork")` generates `uploadArtworkFile`, `listArtworkFiles`,
+`downloadArtworkFile` and `deleteArtworkFile` under `/\{id}/artwork`. Each behaves exactly as its
+unnamed counterpart: the upload is multipart, the download streams.
+
+Server-computed attachments (see xref:file-storage.adoc#_server_computed_attachments[File
+Attachments — Server-computed attachments]) change the set. An attachment declared `single = true`
+adds `downloadCurrentArtworkFile(id)`, reading its one file without a file id. A derived attachment
+— `@StoreFile(name = "artworkRendition", derivedFrom = "artwork", …)` — gets no upload and no delete
+method, since only the server writes it, and adds `downloadArtworkRenditionVariant(id, variant)`,
+reading one derived file by its name:
+
+[source,java]
+----
+try (ClientFile small = client.downloadArtworkRenditionVariant(trackId, "small.webp")) {
+    thumbnail.write(small.content());
+}
+----
+
+A derived attachment declared `derive = Derive.IN_BACKGROUND` is written after its source's upload is
+answered (see xref:file-storage.adoc#background-derivation[File Attachments — Deriving in the
+background]), so it also gains `artworkBackdropDerivation(id)`, answering where its newest derivation
+stands as a `JobStatus` — `state`, `attempts` and `lastError` — and throwing a `ClientException` with
+status `404` when none is recorded. A caller waiting for the derived files polls it until the state is
+`SUCCEEDED`:
+
+[source,java]
+----
+JobStatus status = client.artworkBackdropDerivation(recordingId);
+
+if (status.state() == JobState.SUCCEEDED) {
+
+    try (ClientFile backdrop
+        = client.downloadArtworkBackdropVariant(recordingId, RecordingClient.ArtworkBackdropVariant.SIZE_640)) {
+        cache.write(backdrop.content());
+    }
+}
+----
+
+`ClientFile` is a vendor-neutral streamed file — a filename, content type, byte stream, and known length — and is `AutoCloseable`, so a downloaded file is read inside a try-with-resources.
+
+[source,java]
+----
+// upload
+try (InputStream source = Files.newInputStream(path)) {
+    UUID fileId = client.uploadFile(dossierId, ClientFile.of("report.pdf", "application/pdf", source, length));
+}
+
+// download
+try (ClientFile file = client.downloadFile(dossierId, fileId)) {
+    file.content().transferTo(outputStream);
+}
+----
+
+See xref:file-storage.adoc[File Attachments (`@StoreFile`)] for the server side, and
+xref:ROOT:multiplatform-client.adoc#_binary_downloads[Multiplatform Client — Binary downloads] for
+the multiplatform peer of `downloadFile`.
+
+== Aggregates
+
+When the entity serves the aggregate endpoint (`@Queryable(aggregate = true)`, or the `AGGREGATE` operation), the client has
+
+[source,java]
+----
+List<Map<String, Object>> rows = companyClient.aggregate(
+    new CompanyAggregateRequest(List.of("count()", "revenue.sum()"), List.of("status")),
+    new CompanyFilterRequest(...));
+----
+
+It takes the generated `CompanyAggregateRequest` record, the same one the server binds, so its projections and group-by fields are checked against the `@Aggregatable` and `@Groupable` allowlists, and the entity's filter record. The projections and group-by fields travel as the repeated `aggregate` and `groupBy` query parameters; each row is a map from the group-by field names and the projection keys (the alias, else `<field>_<function>`, else `count`) to their values. A client generated without a server stack (`@GenerateClient` alone) also gets the record, written by the same rule as the server's. See xref:application:aggregation.adoc[Aggregation] for the grammar and xref:ROOT:multiplatform-client.adoc#_totals_and_groups[Multiplatform Client] for the typed multiplatform peer.
+
+== The vendor-neutral transport
+
+The generated client depends only on the vendor-neutral `ClientTransport` — never on Spring or any HTTP library — so the *same generated client* runs unchanged against different backends:
+
+* **Spring `RestClient` transport** (`RestClientTransport`) — the default in a fullstack monorepo, auto-configured by the framework.
+* **JDK `HttpClient` transport** (`JdkHttpClientTransport`) — has no Spring dependency, for a standalone consumer pointed at a remote backend. It serializes through a pluggable `ClientCodec`, so the consumer supplies whatever JSON stack it already uses.
+
+A consumer may supply its own transport by implementing the single `ClientTransport.send(ClientRequest)` method. Cross-cutting concerns — injecting an authentication token, stamping an API-version header, propagating a trace id — are added through the `ClientMiddleware` chain, which the framework composes around the transport in `@Order` order, so every generated call gets them without touching generated code.
+
+== Page twins with the total (multiplatform client)
+
+`@GenerateClient(service = "…", pages = true)` makes the *multiplatform* (Kotlin) client also emit, beside every list operation, a `<operation>Page` twin that returns the page together with the total number of matching rows. It sends `total=true`, the opt-in that makes the server run its count query, so callers of the plain list operation do not pay for one. The default (`false`) leaves the generated client unchanged. See xref:ROOT:multiplatform-client.adoc#_listing_with_a_total[Multiplatform Client — Listing with a total] and xref:application:filtering.adoc#_total_count_related_row_filters_and_joined_sorts[Filtering — Total count, related-row filters and joined sorts].
+
+== Configuration
+
+`@GenerateClient(service = "…")` names a *logical* service, never a URL. The base URL and timeouts for that service are configured at runtime, so the same generated client targets a different host per environment:
+
+[source,yaml]
+----
+ultima-nexus:
+  client:
+    services:
+      companies:
+        base-url: https://api.internal
+        connect-timeout: 2s
+        read-timeout: 5s
+----
+
+In a fullstack monorepo the framework auto-configures the `RestClient` transport and a Jackson codec over these properties, so injecting the generated `CompanyClient` bean is enough. A standalone consumer constructs the JDK transport directly against its own base-URL map.
+
+[#timeouts]
+=== Timeouts
+
+[cols="1,1,3"]
+|===
+|Property |Default |Applied to
+
+|`connect-timeout`
+|`2s`
+|Every call to the service, and the change-feed stream a live client-bound frontend opens.
+
+|`read-timeout`
+|`30s`
+|Every request/response call to the service. Not applied to the change-feed stream, which stays open for as long as the frontend listens.
+|===
+
+The auto-configured `RestClient` transport builds each configured service's client once, from the same Spring Boot client configuration (`spring.http.clients.*`: client library, SSL bundle, redirects) with only these two timeouts replaced, then applies every `RestClientCustomizer` bean last — so, as for the `@CallHttp` client, an application customizer (an interceptor, a bound `MockRestServiceServer`, another request factory) has the last word; see xref:http-client.adoc#customization[Customization and precedence]. The streaming transport (`JdkHttpClientStreamTransport`, a separate type from the request/response transport so the two never compete for injection) opens each service's feed through a JDK `HttpClient` carrying that service's connect timeout; services with the same connect timeout share one client. Size `read-timeout` from how long a successful call takes.
+
+A standalone consumer of `JdkHttpClientTransport` sets the same two timeouts per service with a `JdkServiceEndpoint`: its `HttpClient` carries the connect timeout, and its `readTimeout` bounds how long a request/response call waits for the response to arrive.
+
+[source,java]
+----
+HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+ClientTransport transport = new JdkHttpClientTransport(Map.of("companies",
+    new JdkServiceEndpoint("https://api.example.com", client, Duration.ofSeconds(5))), codec);
+----
+
+Both JDK transports own the `HttpClient`s their endpoints carry and are `AutoCloseable`. Closing `JdkHttpClientTransport` closes each client once the calls in flight finish; closing `JdkHttpClientStreamTransport` shuts each client down at once, cancelling the change feeds still open, because a feed never completes on its own. The auto-configured stream transport is closed with the application context, so its clients' threads and connections do not outlive it. A standalone consumer closes the transport it created — and does not share one client between a transport it closes and one it keeps using.
+
+=== HTTP version on cleartext and TLS
+
+Both transports send a call to an `http://` base URL over **HTTP/1.1** and keep **HTTP/2** for `https://`, negotiated through ALPN. The JDK `HttpClient` prefers HTTP/2, and on a cleartext connection that means the `Upgrade: h2c` handshake, which RFC 9113 deprecates and which many servers and proxies reject by cancelling the stream.
+
+* The auto-configured `RestClient` transport creates its requests through the request factory Spring Boot configures (`spring.http.clients.*`, so timeouts, SSL bundles and redirects apply). Only when that factory is the JDK client does it route `http://` calls to an HTTP/1.1 copy of it; Apache HttpClient 5, Jetty and Reactor Netty already speak HTTP/1.1 on cleartext and are left as Boot built them. Other `RestClient`s in the application are not affected.
+* `JdkHttpClientTransport`, and `JdkHttpClientStreamTransport` for the change-feed stream a live client-bound frontend opens, set HTTP/1.1 on each `http://` request, so a client from `HttpClient.newHttpClient()` works against any cleartext server without further configuration.
+
+See xref:http-client.adoc#http-version[HTTP Client] for the same behaviour on `@CallHttp`, and the `server.http2.enabled` default in xref:ROOT:configuration.adoc[Configuration] for the server side.
+
+== Repo topologies
+
+The generated client works in both topologies, because it depends only on the neutral transport:
+
+* **Fullstack monorepo** — the client is generated alongside the backend, in the same module. It binds to the running application through the auto-configured `RestClient` transport.
+* **Standalone / multi-repo** — the client jar is consumed by a separate module pointed at a remote backend, wired with the JDK transport (no Spring required).
+
+== Error handling
+
+A non-success response raises a vendor-neutral `ClientException` carrying the HTTP status and — when the response is an RFC 9457 problem document — a decoded `ClientProblemDetail` with the standard `type` / `title` / `status` / `detail` members and the application's machine-readable `code`, the framework's per-field validation `errors`, and every other member (for example a `resumeAt` timestamp) in `extensions()`. `exception.problemCode()` reads the code directly and `exception.retryAfter()` returns the `Retry-After` header as a `Duration` (delay-seconds or HTTP date). A caller inspects a structured error rather than parsing a response body.
+
+[source,java]
+----
+try {
+    CompanyResponse company = client.findById(id);
+} catch (ClientException exception) {
+    if (exception.status() != null && exception.status() == 404) {
+        return Optional.empty();
+    }
+    throw exception;
+}
+----
+
+== See also
+
+* xref:http-client.adoc[Outbound HTTP Client (`@CallHttp`)] — the symmetric outbound-adapter seam.
+* xref:dto-topology.adoc[DTO Topology (`@GenerateDto`)] — the request / response types the client carries.
+* xref:openapi.adoc[OpenAPI Documentation] — an optional, independent output; the client does not depend on it.

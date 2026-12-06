@@ -1,0 +1,98 @@
+= Declared Pages (`@GeneratePage`)
+:description: @GeneratePage declares a page that is not derived from a single entity — a landing page, an about page, or a dashboard composing several entities' list views — rendered on the same neutral, backend-neutral UI model as the entity-derived frontend.
+
+`@GeneratePage` declares a page as the unit of generation, rather than deriving one from an entity. Where xref:frontend.adoc[`@GenerateFrontend`] turns one entity into a list page and a form page, `@GeneratePage` turns a declaration into an arbitrary page: a landing or content page that binds to no entity, a dashboard that composes several entities' list views, or a page that does both. The page renders through the same neutral, vendor-free contracts as the entity-derived path — one declaration, two JVM backends, no hand-written UI.
+
+== When to use it
+
+Use `@GeneratePage` for the pages a per-entity CRUD screen cannot express:
+
+* a *landing page* or *content page* — a home page, an about page, a marketing splash — built from headings, paragraphs, and raw HTML, bound to no entity;
+* a *dashboard* — a single page composing more than one entity's list view (for example a home dashboard showing recent notes and gadgets side by side).
+
+For a page that presents a single entity's CRUD surface, use `@GenerateFrontend` on the entity instead.
+
+== Declaring a page
+
+Apply `@GeneratePage` to a small marker type — an empty record whose only role is to carry the declaration. A pure content page supplies content blocks:
+
+[source,java]
+----
+@GeneratePage(
+    route = "home",
+    title = "Welcome",
+    content = {
+        @GeneratePage.ContentBlock(kind = PageContentKind.HEADING, text = "Welcome to Ultima Nexus"),
+        @GeneratePage.ContentBlock(kind = PageContentKind.PARAGRAPH, text = "Build any JVM application.")
+    })
+public record HomePage() {}
+----
+
+A dashboard names the entities whose list views it embeds:
+
+[source,java]
+----
+@GeneratePage(route = "dashboard", title = "Dashboard", entities = {Note.class, Gadget.class})
+public record Dashboard() {}
+----
+
+A page may combine both — content blocks and embedded entities — in one declaration; the content renders first, then the embedded list views.
+
+== Content blocks
+
+Each `@ContentBlock` names a `PageContentKind` and its text, and each backend renders it for its medium:
+
+[cols="1m,3",options="header"]
+|===
+| Kind | Renders as
+
+| HEADING
+| A section heading (a Vaadin `H2` / an htmx heading element).
+
+| PARAGRAPH
+| A paragraph of plain text.
+
+| HTML
+| A raw HTML block inserted verbatim (a Vaadin `Html` component / an unescaped Thymeleaf block). Use it for markup a heading or paragraph cannot express; keep it to a single root element.
+|===
+
+== Embedded entities
+
+Each class in `entities` must be an entity that carries `@GenerateFrontend` — the dashboard embeds that entity's generated list view. The generated dashboard view injects each embedded entity's data accessor and composes its list view, so the dashboard reuses exactly the same list rendering the entity's own page uses, with no duplicated code.
+
+== Backends
+
+By default a page is generated for every frontend backend on the classpath. Restrict it with `backends`, exactly as for `@GenerateFrontend`:
+
+[source,java]
+----
+@GeneratePage(route = "home", title = "Welcome", backends = {"vaadin"})   // Vaadin only
+----
+
+Both backends render every declared page, content pages and dashboards alike — what differs is how each composes it. Vaadin has a component model, so its view embeds each entity's generated list-view component directly. htmx has none, so its controller injects each embedded entity's data accessor and renders every section's rows into the same response. Composing on the server rather than emitting a page that fetches each section after loading means the dashboard arrives whole instead of filling in one section at a time.
+
+The two renderings differ in one way worth knowing: an htmx dashboard section is a read-only summary that links through to the entity's own list page, rather than repeating that page's per-row create, edit, and delete controls. The entity's page stays the single place a row is changed.
+
+The Vaadin page mounts at its `route`; an htmx page mounts under the `/ui/` prefix (for example `/ui/home`), so its path never collides with an entity's JSON REST API.
+
+== What is generated
+
+[cols="1m,3",options="header"]
+|===
+| Class | Role
+
+| \{Page}View
+| A Vaadin `@Route`-annotated view composing the content blocks and any embedded entity list views. Emitted when the Vaadin backend is selected.
+
+| \{Page}HtmxController
+| A Spring MVC `@Controller` rendering the content blocks — and, for a dashboard, each embedded entity's rows — as a server-side Thymeleaf fragment. Emitted when the htmx backend is selected.
+|===
+
+== Tests
+
+Add `@GenerateTests` to the declaration and the page's rendering is tested on each backend it targets: `\{Page}FrontendRenderFT` navigates to the Vaadin view browserless and asserts the declared title and content, and `\{Page}FrontendFT` requests the htmx route from the running application and asserts the document title, the content blocks and, for a dashboard, one section per embedded entity.
+See xref:test-generation.adoc#_declared_page_tests[Declared page tests].
+
+== See also
+
+* xref:frontend.adoc[Generated Frontend (`@GenerateFrontend`)] — the entity-derived page path and the shared neutral UI model, backends, and theming.

@@ -1,0 +1,515 @@
+= OpenAPI 3.1 Spec Generation (`@ApiMeta` / `@ApiInfo` / `@ApiSecurity`)
+:description: Zero-annotation OpenAPI 3.1 spec at /v3/api-docs with class-level @Tag on every generated controller, full status-code matrix per single-entity operation, security schemes, native Spring API versioning (@ApiMeta(version) stamping @RequestMapping(version) + app-wide @ApiInfo(versioning) strategy), RFC 9745 / 8594 wire-level deprecation headers, and Swagger UI behind one starter.
+:toc:
+:toclevels: 3
+
+Add `starter-spring-api-openapi` to the dependency block and the framework serves a complete OpenAPI 3.1 specification on `/v3/api-docs` and a hosted Swagger UI on `/swagger-ui/index.html`. Every generated `@RestController` carries a class-level `@Tag(name = "<EntitySimpleName>")` so operations group by entity in the UI, every operation declares its full response-code matrix (`200`/`201`/`204`/`400`/`401`/`403`/`404`/`409`/`412`/`415`/`422`/`500` per operation kind) with RFC 9457 `ProblemDetail` bodies on errors, and write operations document the `Idempotency-Key` request header per `draft-ietf-httpapi-idempotency-key-header-08`. Three optional annotations layer on richer metadata: `@ApiInfo` for app-level `info` block + servers + license + contact + the application-wide API-versioning strategy, `@ApiMeta` for per-entity overrides (summary / description / tags / version / deprecation), and `@ApiSecurity` for security schemes. Versioning runs on Spring Framework's native API-versioning support: `@ApiMeta(version = N)` stamps a native `@RequestMapping(version = "N")` on the generated controller, and `@ApiInfo(versioning = …)` selects — once, application-wide — how the version travels on the wire (URL path segment / `X-API-Version` header / media-type parameter / query parameter). Deprecation drives both spec entries (`Deprecation` / `Sunset` / `Link` headers as `@Header` declarations) and the live runtime headers per request via a `HandlerInterceptor`.
+
+== From zero to a live spec in five minutes
+
+. **Pull in the OpenAPI starter** (on top of the CRUD starter you already use):
++
+[source,kotlin,subs="attributes+"]
+----
+// build.gradle.kts
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-base:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-api-openapi:{release-version}")
+}
+----
+
+. **Boot the application.** Springdoc 3.x serves the JSON spec on `/v3/api-docs` and the UI on `/swagger-ui/index.html` immediately. The framework's `OpenApiAutoConfig` registers a `GlobalOpenApiCustomizer` that overlays `ultima-nexus.openapi.*` runtime properties onto whatever `OpenAPI` document Springdoc has resolved (a fresh document at the zero-annotation baseline; the `@OpenAPIDefinition` emitted from `@ApiInfo` when that annotation is present; or an application-supplied `OpenAPI` bean). See <<precedence,Precedence model>>.
+
+. **Browse the UI.** Every generated controller appears under its entity name. Every operation lists the matching status-code matrix. No annotations required on the entity.
+
+That's the zero-annotation baseline. The next three sections describe the three optional annotations that decorate the spec.
+
+== Zero-annotation baseline
+
+Without a single OpenAPI annotation on any entity, the framework emits:
+
+* Spec `info.title = "Ultima Nexus JVM API"` and `info.version = "0.0.0"`, with no contact / license / server / terms-of-service entries. Override at build time via the `@ApiInfo` annotation OR at runtime via `ultima-nexus.openapi.*` properties (the runtime properties always win when set — see <<precedence,Precedence model>>).
+* One class-level `@Tag(name = "<EntitySimpleName>")` per generated controller — operations group cleanly in the UI.
+* Full `@ApiResponses` matrix per single-entity operation kind: GET-by-id → `200/404/500` (+ `304 Not Modified` when the entity carries `@EntityConfig(versioned)` or `(auditable)`, since RFC 7232 conditional GET is then valid); GET-list → `200/500`; POST-create → `201/400/409/415/422/500`; PUT-update → `200/400/404/409/412/415/422/500`; PATCH → `200/400/404/409/412/415/422/500`; DELETE-by-id → `204/404/500`; plus `401/403` automatically on every operation of any `@Secured` entity. Bulk-operation matrices are documented in xref:bulk-operations.adoc[Bulk Operations] but per-method `@ApiResponses` emission for bulk methods is not yet wired into the generator — bulk endpoints currently carry only the default Spring MVC responses.
+* RFC 9457 `ProblemDetail` schema on every 4xx / 5xx response — driven by Spring Framework's built-in `ProblemDetail` class, matched at runtime by the framework's `SpringBaseWebAdapterException` hierarchy.
+* `@Parameter(name=…, description=…)` on every framework-owned path/header parameter (`id`, `body`, `query`, `filter`, `aggregate`, RFC 7232 `If-Match` / `If-None-Match` / `If-Modified-Since` / `If-Unmodified-Since`).
+* `@Schema(description, example)` on every DTO record component in `@GenerateDto(SINGLE)` or `@GenerateDto(SPLIT)` modes, derived from the source record's Javadoc — `@param <name>` body on the enclosing type's Javadoc maps to `description`, the framework-specific `@example.<componentName>` tag maps to `example`. `NONE`-mode entities (which serve the entity directly without a DTO carrier) bypass this enrichment.
+* OpenAPI 3.1-correct nullability **when configured**: springdoc 3.x emits the 3.1 type-array form (`type: ["string", "null"]`) for fields that springdoc recognises as nullable. JSpecify `@Nullable` is NOT recognised out of the box — additional springdoc configuration (a Jackson nullability module + the `springdoc.nullable-request-parameter-enabled` toggle) is required. Until that's configured, generated DTO fields marked with JSpecify `@Nullable` will appear as non-nullable in the spec.
+
+== `@ApiInfo` — app-level metadata
+
+Place `@ApiInfo` on the `@GenerateApplication` container class to populate the spec's `info` block + `servers` list:
+
+[source,java]
+----
+@GenerateApplication
+@ApiInfo(
+    title = "Order Service API",
+    version = "1.4.2",
+    description = "Public-facing order processing.",
+    contact = @ApiInfo.Contact(name = "Platform Team", email = "platform@example.com"),
+    license = @ApiInfo.License(name = "Apache-2.0", url = "https://www.apache.org/licenses/LICENSE-2.0"),
+    servers = { "https://api.example.com", "https://staging.example.com" },
+    termsOfService = "https://example.com/terms",
+    versioning = VersionStrategy.URL,
+    mediaTypeVendor = "example"
+)
+public class OrderApp { /* ... */ }
+----
+
+[cols="1,3,1",options="header"]
+|===
+| Attribute | Purpose | Default
+
+| `title` | Spec `info.title`. | `"Ultima Nexus JVM API"`
+| `version` | Spec `info.version`. | `"0.0.0"`
+| `description` | Spec `info.description`. | `""`
+| `contact` | Nested `@Contact(name, url, email)`. | empty
+| `license` | Nested `@License(name, url)`. | empty
+| `servers` | One `@Server` per URL. | empty
+| `termsOfService` | Spec `info.termsOfService`. | `""`
+| `versioning` | Application-wide API-versioning strategy: `VersionStrategy.URL` (default) / `HEADER` / `MEDIA_TYPE` / `PARAM`. Selects how clients send the version Spring's native resolver reads — see <<versioning,Versioning>>. | `URL`
+| `mediaTypeVendor` | Vendor token for `MEDIA_TYPE` versioning — supplies `<vendor>` in the base media type `application/vnd.<vendor>+json` (the version travels as a `;version=N` media-type parameter). | `"application"`
+|===
+
+Every field is also reachable at runtime via `ultima-nexus.openapi.info.*` properties — see <<precedence,Precedence model>>.
+
+[#precedence]
+=== Precedence model
+
+For every `info.*` field (title, description, version, terms-of-service, contact, license) and for `servers`, the effective value at runtime is resolved in this order:
+
+. **Runtime property** bound from `ultima-nexus.openapi.*` when non-blank — wins. Ops teams pick the final values without rebuilding the application.
+. **`@ApiInfo` annotation** value on the `@GenerateApplication` class at build time — the documented build-time default.
+. **Framework default** — `"Ultima Nexus JVM API"` for `info.title`, `"0.0.0"` for `info.version`, blank for every other field.
+
+The override is implemented as a `GlobalOpenApiCustomizer` registered by `OpenApiAutoConfig`. It runs after Springdoc has built the document from `@OpenAPIDefinition`, so it composes cleanly with `@ApiInfo`, with application-supplied `OpenAPI` beans, and with Springdoc's own `springdoc.spec-properties.*`. Disable the override entirely with `ultima-nexus.openapi.enabled=false`.
+
+== `@ApiMeta` — per-entity overrides
+
+`@ApiMeta` on a `@GenerateStack` entity overrides per-operation metadata, sets the entity's API version, and drives deprecation:
+
+[source,java]
+----
+@GenerateStack
+@ApiMeta(
+    summary = "Manage tags",
+    description = "Free-form labels attached to companies.",
+    tags = { "Tagging" },
+    version = 2,
+    idempotent = true,
+    deprecated = true,
+    deprecatedSince = "2026-06-01",
+    sunsetAt = "2026-12-31",
+    replacedBy = "https://api.example.com/v3/tags",
+    produces = { "application/vnd.api+json", "application/json" }
+)
+public record Tag(@Nullable UUID id, String label) {}
+----
+
+[cols="1,3",options="header"]
+|===
+| Attribute | Effect
+
+| `summary` | Operation `summary` on every generated method.
+| `description` | Operation `description` on every generated method.
+| `tags` | Operation `tags` array (replaces the auto-derived entity simple name).
+| `version` | Integer ≥ 1; default `1`. Stamps a native `@RequestMapping(version = "N")` on the generated controller. The baseline `1` emits no `version` attribute at all (the controller stays un-versioned). The application-wide strategy (`@ApiInfo.versioning`) decides how clients send this version — see <<versioning,Versioning>>.
+| `idempotent` | When `true`, every write operation documents the `Idempotency-Key` request header.
+| `deprecated` | When `true`, every operation carries `deprecated: true` in the spec.
+| `deprecatedSince` | ISO-8601 local date, populates the `Deprecation` response header (RFC 9745).
+| `sunsetAt` | ISO-8601 local date; populates the `Sunset` response header (RFC 8594). Compile error when earlier than `deprecatedSince`.
+| `replacedBy` | URL to the successor version. Emitted as `Link: <\{url}>; rel="successor-version"` (RFC 8288).
+| `produces` | Explicit `produces` media types — emitted at the controller-class level (read-safe; only constrains response content negotiation). Purely an explicit content-type override, independent of versioning.
+| `consumes` | Explicit `consumes` media types — emitted PER-METHOD on every generated write handler (`POST` / `PUT` / `PATCH` / `DELETE`-with-body) as `@PostMapping(consumes={...})` / `@PutMapping(consumes={...})` / etc. Reads are unaffected (the framework deliberately does NOT emit `consumes` at the controller-class level, since Spring MVC would otherwise reject every GET without a matching `Content-Type` as 415). Same precedence as `produces`.
+|===
+
+== `@ApiSecurity` — security schemes
+
+`@ApiSecurity` declares which schemes appear in the spec's `components.securitySchemes` and which scheme attaches to every secured operation:
+
+[source,java]
+----
+@GenerateApplication
+@ApiSecurity(schemes = { Scheme.BEARER_JWT, Scheme.API_KEY_HEADER })
+public class OrderApp { /* ... */ }
+----
+
+The framework emits one `@SecurityScheme` annotation per declared scheme alongside the `@OpenAPIDefinition`:
+
+[cols="1,2,2",options="header"]
+|===
+| Scheme enum | OpenAPI shape | Placeholder values
+
+| `BEARER_JWT` | `type=http`, `scheme=bearer`, `bearerFormat=JWT` | scheme name `bearerAuth`
+| `OAUTH2_CODE` | `type=oauth2`, `flows.authorizationCode`, URLs from the properties below | scheme name `oauth2AuthorizationCode`
+| `OAUTH2_CLIENT_CREDENTIALS` | `type=oauth2`, `flows.clientCredentials`, token URL from the property below | scheme name `oauth2ClientCredentials`
+| `API_KEY_HEADER` | `type=apiKey`, `in=header`, `name=X-API-Key` | scheme name `apiKeyHeader`
+| `API_KEY_QUERY` | `type=apiKey`, `in=query`, `name=api_key` | scheme name `apiKeyQuery`
+| `BASIC` | `type=http`, `scheme=basic` | scheme name `basicAuth`
+|===
+
+The OAuth 2.0 endpoints differ per environment, so the generated scheme reads them when the document is rendered:
+
+[source,properties]
+----
+ultima-nexus.openapi.security.oauth2.authorization-url = https://login.example.org/oauth2/authorize
+ultima-nexus.openapi.security.oauth2.token-url         = https://login.example.org/oauth2/token
+----
+
+Unset, they fall back to `https://example.com/oauth2/authorize` and `https://example.com/oauth2/token`, which render but authorize nothing.
+
+The framework emits a per-operation `@SecurityRequirement(name = "<defaultScheme>")` on every operation of every `@Secured` entity. The `defaultScheme` attribute on `@ApiSecurity` controls which scheme the requirement points at; when omitted, the first scheme in the array is the default.
+
+A `@Secured` entity present in the application **without** any `@ApiSecurity` declaration produces a compile-time warning explaining that the generated spec will reference no security scheme and suggesting `@ApiSecurity(schemes = { Scheme.BEARER_JWT })` (or the appropriate scheme) on the application class.
+
+== Status-code matrix per operation
+
+Every generated operation carries the full matrix. The default mapping ships in `DefaultResponseCodeRegistry` and resolves the logical `problem-detail` token to `org.springframework.http.ProblemDetail`:
+
+[cols="1,3",options="header"]
+|===
+| Operation kind | Statuses emitted
+
+| GET by id | `200` (entity schema), `404` + `500` (ProblemDetail)
+| GET list (bounded) | `200` (paged envelope), `500` (ProblemDetail)
+| GET list (filtered) | `200`, `400`, `500`
+| POST create | `201` (entity schema + `Location` header), `400`, `409`, `415`, `422`, `500`
+| PUT update by id | `200`, `400`, `404`, `409`, `412`, `415`, `422`, `500`
+| PATCH apply by id | `200`, `400`, `404`, `409`, `412`, `415`, `422`, `500`
+| DELETE by id | `204`, `404`, `500`
+| Bulk write | (matrix design documented in xref:bulk-operations.adoc[Bulk Operations]; per-method `@ApiResponses` emission is not yet wired into the generator — bulk endpoints currently carry only Spring MVC defaults)
+| Count | `200`, `500`
+| Aggregate | `200`, `400`, `500`
+|===
+
+* When the entity carries `@Secured`, every operation additionally lists `401` + `403`.
+* When the entity exposes a freshness coordinate (`@EntityConfig(versioned = true)` for `@Version`-driven ETags, OR `@EntityConfig(auditable = true)` for `@LastModifiedDate`-driven `Last-Modified`), the matrix includes `412 Precondition Failed` on every write that participates in optimistic concurrency.
+* When `@ApiMeta(deprecated = true)`, every response carries `Deprecation` / `Sunset` / `Link` `@Header` entries in the spec.
+
+[#versioning]
+== Versioning — URL / HEADER / MEDIA_TYPE / PARAM
+
+Versioning runs entirely on Spring Framework's native API-versioning support. There are two independent inputs:
+
+* *Per entity* — `@ApiMeta(version = N)` stamps a native `@RequestMapping(version = "N")` on that entity's generated controller. The strategy never changes this mapping; every strategy emits the same `version = "N"` attribute. Version `1` is the baseline and emits **no** `version` attribute at all, so the controller matches any requested version and keeps its un-versioned shape.
+* *Per application* — `@ApiInfo(versioning = VersionStrategy.URL | HEADER | MEDIA_TYPE | PARAM)` selects, once for the whole application, how the version travels on the wire. The framework configures Spring's native `ApiVersionStrategy` resolver from that single value; springdoc reads the resolved version for documentation, so no framework-emitted per-operation versioning `@Parameter` is needed.
+
+[cols="1,2,2",options="header"]
+|===
+| Strategy | How the client sends the version | Resolver the framework configures
+
+| `URL` *(default)* | First path segment: `GET /v2/tags` | Spring's native path-segment resolver (`usePathSegment(0)`)
+| `HEADER` | Request header: `X-API-Version: 2` | `configurer.useRequestHeader("X-API-Version")`
+| `PARAM` | Query parameter: `?version=2` | `configurer.useQueryParam("version")`
+| `MEDIA_TYPE` | `Accept` media-type parameter: `Accept: application/vnd.<vendor>+json;version=2` | `configurer.useMediaTypeParameter(MediaType.valueOf("application/vnd.<vendor>+json"), "version")`
+|===
+
+The vendor token for `MEDIA_TYPE` is `@ApiInfo.mediaTypeVendor()` (defaults to `"application"`), supplying `<vendor>` in the base media type `application/vnd.<vendor>+json`. The version is a `;version=N` **parameter** on that media type — it is NOT baked into the subtype.
+
+=== Configuring the resolver
+
+For `@GenerateApplication` applications the framework generates a sibling `ApiVersioningConfiguration` class — a `@Configuration` implementing `WebMvcConfigurer` — next to the generated `@SpringBootApplication`, configuring exactly the strategy declared on `@ApiInfo(versioning = …)`. It is generated only for the `HEADER`, `PARAM`, and `MEDIA_TYPE` strategies; the default `URL` strategy needs no class (the native path-segment resolver and the un-versioned mappings cover it), and nothing is generated when no entity carries `version > 1`.
+
+[source,java]
+----
+@Configuration(proxyBeanMethods = false)
+@Generated("dev.daymor.ultimanexus.jvm.processor.java.spring.application.ApplicationProcessor")
+public final class ApiVersioningConfiguration implements WebMvcConfigurer {
+
+    @Override
+    public void configureApiVersioning(final ApiVersionConfigurer configurer) {
+        configurer
+            .useMediaTypeParameter(
+                MediaType.valueOf("application/vnd.application+json"), "version")
+            .detectSupportedVersions(true);
+    }
+}
+----
+
+Each resolver is chained with `.detectSupportedVersions(true)` so Spring discovers the versions declared across the generated `@RequestMapping(version = …)` mappings.
+
+Plain `@SpringBootApplication` applications (no `@GenerateApplication`) configure the same resolver through the `ultima-nexus.api-versioning.*` properties in `application.properties`, and ops teams can use the same properties to add a resolver to any application without rebuilding. The MEDIA_TYPE strategy with the default `application` vendor:
+
+[source,properties]
+----
+ultima-nexus.api-versioning.use.media-type = application/vnd.application+json
+ultima-nexus.api-versioning.supported = 2
+ultima-nexus.api-versioning.default-version = 2
+ultima-nexus.api-versioning.detect-supported-versions = true
+----
+
+The keys, their defaults and how they combine with Spring's native `spring.mvc.apiversion.*` keys are listed in xref:ROOT:configuration.adoc#api-versioning[API Versioning].
+
+WARNING: `X-API-Version` is a de-facto convention, NOT an IETF standard. URL versioning is the most widely understood option for public APIs; header versioning suits internal APIs.
+
+NOTE: When the application uses the `MEDIA_TYPE` strategy AND an entity declares `version > 1`, every generated read operation (GET / count / aggregate) carries a `@Header(name = "Vary", description = "...", schema = @Schema(type = "string", example = "Accept"))` entry in the spec per RFC 9110 §12.5.5. Downstream caches (CDNs, browser caches, reverse proxies) MUST key on the `Accept` header so a version-2 client is not served a cached version-1 response. The framework emits the spec entry; the runtime `Vary: Accept` response header is set by the framework's `@Cached` cache-control path when the read is cached.
+
+=== Multi-version `GroupedOpenApi` configuration
+
+When the application declares two or more distinct API versions across its entities, the framework generates a sibling `GroupedOpenApiConfig` class beside the `@SpringBootApplication` class:
+
+[source,java]
+----
+@Configuration(proxyBeanMethods = false)
+@ConditionalOnClass(GroupedOpenApi.class)
+public final class GroupedOpenApiConfig {
+
+    @Bean
+    public static GroupedOpenApi openApiGroupV1() {
+        return GroupedOpenApi.builder().group("v1").pathsToMatch("/**").displayName("API v1").build();
+    }
+
+    @Bean
+    public static GroupedOpenApi openApiGroupV2() {
+        return GroupedOpenApi.builder().group("v2").pathsToMatch("/v2/**").displayName("API v2").build();
+    }
+}
+----
+
+Each version's spec is served at `/v3/api-docs/<group>` (for example `/v3/api-docs/v1`, `/v3/api-docs/v2`) — generated clients select per-version. Single-version applications skip the generation; springdoc serves the whole spec under `/v3/api-docs` as before. The `pathsToMatch` expression follows the URL strategy convention: `/**` for version 1, `/v\{N}/**` for 2+, where the `/v\{N}` segment is the first path segment Spring's native path-segment resolver reads the version from — it is not a framework-emitted controller path prefix. HEADER, PARAM, and MEDIA_TYPE strategies share the URL space and the grouped endpoint serves a superset of paths that further negotiate the version at runtime via their respective resolvers.
+
+=== PATCH content-type matrix
+
+When `@EntityConfig(operations.contains(PATCH_BY_ID))` is enabled (the framework default), the generated `patchById` handler accepts three distinct request shapes selected by the `Content-Type` request header:
+
+[cols="2m,1,3",options="header"]
+|===
+| Content-Type | RFC | Shape
+
+| application/json-patch+json | RFC 6902 | Array of `{op, path, value\}` operations applied in order
+| application/merge-patch+json | RFC 7396 | Partial object overlaid on the target; `null` members remove the matching member
+| application/json | — | The framework's typed `<Entity>PatchRequest` record (null members are "leave unchanged")
+|===
+
+The generated method carries a Swagger `@RequestBody` annotation enumerating all three content entries so springdoc serves a faithful schema matrix (without it springdoc derives the body schema from the underlying `byte[]` parameter and clients see `"type": "string", "format": "binary"` — useless). Generated clients can select the shape they prefer; the framework's runtime dispatch in `MvcControllerPatchByIdMultiStrategy` routes to the matching strategy.
+
+== Wire-level RFC 9745 / 8594 / 8288 headers
+
+When `@ApiMeta(deprecated = true, deprecatedSince, sunsetAt, replacedBy)` decorates an entity, the framework emits the runtime-retained `@DeprecatedApi` annotation onto the generated controller class. The `DeprecationHeaderInterceptor` (registered against `/**` by `DeprecationWebMvcConfigurer`) introspects each `HandlerMethod` at request time and writes the three response headers per RFC:
+
+* `Deprecation: @<unix-timestamp>` — sf-date (RFC 9651), computed from `deprecatedSince`. Example: `Deprecation: @1780272000`.
+* `Sunset: EEE, dd MMM yyyy HH:mm:ss GMT` — IMF-fixdate (RFC 8594), computed from `sunsetAt`. Example: `Sunset: Thu, 31 Dec 2026 00:00:00 GMT`.
+* `Link: <\{replacedBy}>; rel="successor-version"` — RFC 8288. Example: `Link: <https://api.example.com/v3/tags>; rel="successor-version"`.
+
+Malformed dates are silently dropped — an advisory header must never break the response. The runtime path is gated by `ultima-nexus.openapi.deprecation.enabled` (defaults to `true`); set to `false` to suppress all three headers without removing the spec-side `@Header` entries.
+
+NOTE: `Deprecation` is sf-date and `Sunset` is IMF-fixdate — two different formats from two different RFCs. The framework emits each correctly; do not assume both are HTTP-date.
+
+=== Per-method deprecation on hand-written controllers
+
+`@DeprecatedApi` is legal on both controller classes (the target the code generator stamps from `@ApiMeta(deprecated = true)`) and individual handler methods. Per-method deprecation is the right shape when a hand-written controller — or a hand-written endpoint sitting alongside framework-generated CRUD — needs to deprecate one operation independently of the rest.
+
+[source,java]
+----
+@RestController
+@RequestMapping("/per-method-deprecation")
+public class PerMethodDeprecationController {
+
+    @DeprecatedApi(
+        deprecatedSince = "2026-06-01",
+        sunsetAt = "2026-12-31",
+        replacedBy = "https://api.example.com/v2/per-method-deprecation/legacy")
+    @Deprecated(since = "2026-06-01", forRemoval = true)
+    @GetMapping("/legacy")
+    public String legacy() { return "legacy"; }
+
+    @GetMapping("/current")
+    public String current() { return "current"; }
+}
+----
+
+*Resolution order*. The interceptor reads the method-level annotation first; when absent it falls back to the class-level annotation. A method-level `@DeprecatedApi` therefore fully overrides any class-level marker for that one request — including the case where the method opts out of class-level deprecation by carrying a no-arg `@DeprecatedApi()` (every field blank → no headers emitted for that method).
+
+*Spec-side flag*. The framework annotation drives runtime headers only. For springdoc to flag the operation as `deprecated: true` in the OpenAPI document, add the standard JDK `@Deprecated` next to `@DeprecatedApi` on the method or class — springdoc reads `java.lang.Deprecated` natively at both targets.
+
+TIP: Framework-generated controllers don't surface a per-method `@ApiMeta` — `@ApiMeta(deprecated = true)` deprecates the entire CRUD surface for that entity. To deprecate one CRUD endpoint independently, hand-roll a single-method controller for that path and put `@DeprecatedApi` + `@Deprecated` on the method.
+
+== Idempotency
+
+`@ApiMeta(idempotent = true)` opts every generated write operation (`POST` / `PUT` / `PATCH` / bulk + `DELETE_ALL_BY_ID`) on the entity's controller into framework-managed `Idempotency-Key` dedup per `draft-ietf-httpapi-idempotency-key-header-08`. Two things happen:
+
+* *Spec side* — every write operation lists `Idempotency-Key` as an optional request header in the OpenAPI document so generated clients send it.
+* *Runtime side* — the generated method carries a runtime-retained `@Idempotent` marker, and the framework's `IdempotencyKeyFilter` performs server-side dedup against the configured `IdempotencyStore`.
+
+*Runtime contract*. When a request arrives with a non-blank `Idempotency-Key` header AND the handler carries `@Idempotent`, the filter scopes the key to the authenticated caller, the method and the path (stored under their SHA-256 digest), so one caller is never answered with another caller's response, and then:
+
+. Buffers the request body and computes a SHA-256 digest.
+. Consults the store. Three outcomes:
+.. *Cache miss* — forwards the request to the handler, then caches the `{status, body, content-type}` on success (status `<400`) under the key. The response carries `Cache-Control: no-store`.
+.. *Cache hit, same body hash* — replays the cached response verbatim. No handler execution. The retry sees the same status and bytes the original got. Adds `Cache-Control: no-store`.
+.. *Cache miss while the first request of the key still runs* — a duplicate that arrives before the first has finished has nothing to replay yet. The filter claims the key on the `IdempotencyStore` before it runs a request; a second claim of the same key is refused until the first is released or lapses, and the refused duplicate is answered `409 Conflict` (an RFC 9457 `application/problem+json` body, `Retry-After: 1`) and runs nothing. That is what `draft-ietf-httpapi-idempotency-key-header` asks of a retry sent while the original is processed: revision -08 of 22 October 2026, an active Internet-Draft of the httpapi working group (expires 25 April 2027, not an RFC), section 2.7: "the resource SHOULD reply with an HTTP 409 status code" (example title "A request is outstanding for this Idempotency-Key"), and `422` when a key is reused with a different payload; both read on datatracker.ietf.org on 2026-11-03. The problem body carries the machine-readable `code` member `idempotency_in_flight` (and `idempotency_key_reused` on the `422` below, `idempotency_capacity_exceeded` on the `503`), which is how the multiplatform sync engine tells this refusal from a version conflict and waits the `Retry-After` without counting an attempt; see xref:ROOT:multiplatform-frontend.adoc#_a_write_is_sent_at_most_once_the_idempotency_key[the idempotency key of the offline queue]. The client retries with the same key and is replayed once the first request has finished. The choice is 409 rather than waiting: no request thread is parked on another request, and the client keeps control of its retry. The claim is released when the request ends, fails or is cancelled, and lapses after the claim timeout if the request died without releasing it.
+.. *Cache hit, different body hash* — the same key was reused with a different request body. The filter returns `422 Unprocessable Content` with an RFC 9457 `application/problem+json` body, per the IETF draft's collision rule.
+
+*Reactive stack*. A reactive entity with `@ApiMeta(idempotent = true)` gets the same contract: the generated `save`, `updateById`, `patchById` and `deleteById` handlers carry the reactive `@Idempotent` marker (`infrastructure.spring.webflux.rest`) and document the `Idempotency-Key` header, and the WebFlux `IdempotencyWebFilter` replays them (and the bulk routes) as above. What is remembered is scoped to the authenticated caller, the method, the path and the key, so a caller is never answered with another caller's response. The store is the `ReactiveIdempotencyStore` bean (in-memory, bounded by `ultima-nexus.idempotency.ttl` and `max-size`; supply your own bean for a shared store). A replay answers the stored status, body, content type, ``ETag` (a reactive `201` carries no `Location`). `Example: Locker of example-spring-reactive, LockerIdempotencyFT`.
+
+*Business actions*. `@Action(idempotent = true)` replays on both stacks under this same contract (caller, method, path, key and body hash; `422` for a key reused with another body). Only an action that saves its result (an instance action, a static factory or a bulk action) is stamped and documented; a void or query action writes nothing and is left alone. On the reactive stack the generated action controller carries the reactive `@Idempotent` marker, and the entity needs no `@ApiMeta(idempotent = true)` for it. Example: `Locker.relabel` of `example-spring-reactive`, `LockerActionIdempotencyFT`.
+
+*Store backends* — one `IdempotencyStore` bean is shared by the single-resource write path and the bulk path (so the chosen backend and TTL apply uniformly), selected by `ultima-nexus.idempotency.store`:
+
+* `ultima-nexus.idempotency.enabled` (default `true`) — master toggle.
+* `ultima-nexus.idempotency.store` (default `in-memory`) — `in-memory` (Caffeine, single-instance only), `redis` (shared, requires Spring Data Redis + a `RedisConnectionFactory`), or `database` (requires Spring JDBC + a `DataSource`; the application provisions the `un_idempotency_keys` table — see `JdbcIdempotencyStore` for the DDL).
+* `ultima-nexus.idempotency.ttl` (default `PT10M`) — entry TTL as an ISO-8601 duration; applies to every built-in backend.
+* `ultima-nexus.idempotency.max-size` (default `10000`) — capacity of the in-memory backend; it also bounds the claims the in-memory backend holds at once (a new key is refused with `503` while that many requests run).
+* `ultima-nexus.idempotency.in-flight-timeout` (default `PT30S`) — how long the claim of a running request holds its key before it lapses (a request that died cannot block its key longer). The claim is made on the store, so it follows the backend: the in-memory store guards one JVM, Redis claims with `SET NX PX`, and the database store inserts a row keyed `claim:<key>` into `un_idempotency_keys` (the primary key makes the insert atomic; lapsed claims are taken over and swept). With `redis` or `database` behind several instances a duplicate that reaches another instance is therefore refused too. A custom `IdempotencyStore` must implement `claim` and `release` with the same atomicity.
+
+*Clustered deployments* — set `ultima-nexus.idempotency.store=redis` (or `database`) so every instance shares one store; no custom bean required. An application may still register its own `@Bean IdempotencyStore` to override the selection entirely — the built-in beans back off via `@ConditionalOnMissingBean`.
+
+TIP: `deleteById` is intentionally NOT marked `@Idempotent`. HTTP `DELETE` on a specific resource is already idempotent at the protocol level (the resource is gone after the first call; retries return `404` which the client already expects), and it carries no body, so dedup adds no value. The same logic applies to GET requests on read operations.
+
+WARNING: The dedup filter reads the full request body upfront to compute the hash. Streaming uploads are buffered into memory; sizing the buffer is the application's responsibility.
+
+[#reactive]
+== The reactive stack (WebFlux)
+
+A WebFlux application takes `starter-spring-api-openapi-reactive` in place of `starter-spring-api-openapi`; the servlet starter brings Spring MVC, which would turn a reactive application into a servlet one.
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-api-openapi-reactive:{release-version}")
+}
+----
+
+The starter pulls `springdoc-openapi-starter-webflux-ui` (the spec on `/v3/api-docs`, Swagger UI on `/swagger-ui/index.html`), the same `OpenApiAutoConfig` (so `ultima-nexus.openapi.*` and `@ApiInfo` work unchanged) and `ReactiveDeprecationAutoConfig`. springdoc 3.x targets Spring Boot 4 and OpenAPI 3.1; the version in use is the one the springdoc FAQ recommends for Boot 4 (https://springdoc.org/faq.html, read 2026-10-31).
+
+The generated reactive controller carries the same OpenAPI as the blocking one, driven by the same declarations:
+
+* the class-level `@Tag` (the entity, or the first `@ApiMeta(tags)`), and every single-entity handler (`GET /\{id}`, the page, `GET /count`, `GET /aggregate`, `POST`, `PUT`, `PATCH`, `DELETE`) carries the status matrix of <<_status_code_matrix_per_operation,Status-code matrix per operation>>, the `@ApiMeta` summary and description, `deprecated: true`, the security requirement of a secured entity and the `consumes` override of a write;
+* `@ApiMeta(version = N)` stamps the native `@RequestMapping(version = "N")` on the class, and `produces` the class-level media types, as on the servlet stack (`configuration-spring-web-flux-path` supplies the versioning strategy);
+* `@ApiMeta(deprecated = true)` stamps the reactive `@DeprecatedApi` marker, and `DeprecationHeaderWebFilter` answers `Deprecation`, `Sunset` and `Link; rel="successor-version"` on every response of the controller, advisory like the servlet interceptor: a malformed date is dropped, never turned into a failed request. The servlet `HandlerInterceptor` is never called by WebFlux, which is why the reactive stack has a filter of its own. `ultima-nexus.openapi.deprecation.enabled=false` switches it off on both stacks.
+
+One difference is deliberate:
+
+* The streaming (`text/event-stream`) read has no response matrix and is left to springdoc.
+
+*No leak of the route inventory.* The specification lists every route, so it is protected like the routes: the generated security chain ends with `anyExchange().authenticated()`, which covers `/v3/api-docs/**`, `/swagger-ui/**` and the webjar resources, and an anonymous caller is answered `401`. Only `ultima-nexus.security.filter-chain.permit-unmatched-exchanges=true` or a `PublicEndpointContribution` opens them, and both are explicit. Actuator routes stay out of the specification (`springdoc.show-actuator` is `false`). Disable the specification or the UI in production with `ultima-nexus.openapi.api-docs-enabled=false` / `ultima-nexus.openapi.ui-enabled=false`. `Reading` of `example-spring-reactive` shows the whole surface; `ReadingOpenApiFT` proves the tag and summary, the `deprecated` flags, the status matrix, the deprecation headers on the wire and the `401` for an anonymous caller.
+
+== Swagger UI access + production hardening
+
+The OpenAPI starter pulls in `springdoc-openapi-starter-webmvc-ui`, which serves Swagger UI at `/swagger-ui/index.html` and the spec JSON at `/v3/api-docs`. Both endpoints are enabled by default — production deployments MUST consciously decide whether to keep them exposed.
+
+Hardening hooks (all native springdoc properties — the framework does not currently ship a higher-level toggle):
+
+* `springdoc.swagger-ui.enabled=false` — disable the UI entirely in production.
+* `springdoc.api-docs.enabled=false` — disable the spec endpoint too (uncommon — internal tooling usually still consumes it).
+* `springdoc.api-docs.path=/internal/api-docs` — relocate behind an internal-only path that your edge layer blocks externally.
+* Register a Spring Security rule on `/swagger-ui/**` and `/v3/api-docs/**` requiring authentication when any `@Secured` entity is present in the application. The framework does NOT do this automatically — your application is responsible for the URL-rule registration.
+
+There is no higher-level `ultima-nexus.openapi.ui.*` toggle wrapping these defaults — set the properties above directly.
+
+== Programmatic spec consumption
+
+The spec is served at `/v3/api-docs` (JSON) and `/v3/api-docs.yaml` (YAML). For tests, parse it with the framework's `OpenApiSpecs` (from the functional-test bundle):
+
+[source,java]
+----
+final String spec = client.get().uri("/v3/api-docs").exchange()
+    .expectStatus().isOk()
+    .expectBody(String.class).returnResult().getResponseBody();
+final OpenAPI openApi = OpenApiSpecs.parse(spec);
+assertThat(openApi.getPaths().get("/tags").getPost().getDeprecated()).isTrue();
+----
+
+`OpenApiSpecs.parse` fails the test with the parser's messages when the document does not parse. It carries the parser itself, and keeps the parser's javax flavour of the OpenAPI model off the test classpath, so an application declares no parser dependency and no exclusions of its own. The annotation example shows the pattern in `OpenApiSpecFT`.
+
+== Runtime properties
+
+[cols="2m,3,1",options="header"]
+|===
+| Property | Purpose | Default
+
+| ultima-nexus.openapi.enabled | Master toggle for the framework's `GlobalOpenApiCustomizer`. When `false`, neither runtime overrides nor framework defaults are applied; the served spec carries only what Springdoc resolved from `@OpenAPIDefinition` / `OpenAPI` beans. | `true`
+| ultima-nexus.openapi.info.title | Spec `info.title`. Wins over `@ApiInfo.title` when non-blank. | `"Ultima Nexus JVM API"` (only when neither this property nor `@ApiInfo.title` is set)
+| ultima-nexus.openapi.info.version | Spec `info.version`. Wins over `@ApiInfo.version` when non-blank. | `"0.0.0"` (only when neither this property nor `@ApiInfo.version` is set)
+| ultima-nexus.openapi.info.description | Spec `info.description`. Wins over `@ApiInfo.description` when non-blank. | `""`
+| ultima-nexus.openapi.info.terms-of-service | Spec `info.termsOfService`. Wins over `@ApiInfo.termsOfService` when non-blank. | `""`
+| ultima-nexus.openapi.info.contact.name | Spec `info.contact.name`. | `""`
+| ultima-nexus.openapi.info.contact.email | Spec `info.contact.email`. | `""`
+| ultima-nexus.openapi.info.contact.url | Spec `info.contact.url`. | `""`
+| ultima-nexus.openapi.info.license.name | Spec `info.license.name`. | `""`
+| ultima-nexus.openapi.info.license.url | Spec `info.license.url`. | `""`
+| ultima-nexus.openapi.servers[N] | Spec `servers[N].url`. When the list is non-empty it replaces the entire `servers` array set via `@ApiInfo.servers`. | empty list
+| ultima-nexus.openapi.deprecation.enabled | Toggle the wire-level `Deprecation` / `Sunset` / `Link` interceptor. | `true`
+| ultima-nexus.idempotency.enabled | Master toggle for the `Idempotency-Key` dedup filter and store (shared by the single-row and bulk paths). | `true`
+| ultima-nexus.idempotency.store | Store backend: `in-memory` (Caffeine), `redis` (Spring Data Redis), or `database` (Spring JDBC). | `in-memory`
+| ultima-nexus.idempotency.ttl | ISO-8601 duration for the store entry TTL; applies to every built-in backend. Ignored when a custom `IdempotencyStore` bean is registered. | `PT10M`
+| ultima-nexus.idempotency.max-size | Store capacity; in-memory backend only. Ignored when a custom `IdempotencyStore` bean is registered. | `10000`
+|===
+
+== GraalVM native-image status
+
+`OpenApiRuntimeHintsRegistrar` is auto-registered via `META-INF/spring/aot.factories`. It registers reflection hints for the Swagger Core model types the framework constructs (`OpenAPI`, `Info`, `Contact`, `License`, `Server`) and the runtime-retained `@DeprecatedApi` annotation (which the `DeprecationHeaderInterceptor` reads via `Class.getAnnotation(...)`).
+
+`IdempotencyRuntimeHintsRegistrar` is auto-registered by the idempotency configuration module. It registers reflection hints for the runtime-retained `@Idempotent` marker (which `IdempotencyKeyFilter` reads via `Method.isAnnotationPresent(...)` for every inbound request).
+
+Springdoc 3.x ships its own runtime hints for the types it constructs; the framework registers only the types it constructs itself.
+
+Generated DTO records and controllers are already targets of Spring's component scanning, so Spring AOT's standard registration covers them without explicit enumeration here. If you observe an empty schema in the native binary for a hand-written DTO that the spec advertises, register reflection hints for it explicitly via your application's own `RuntimeHintsRegistrar`.
+
+CAUTION: springdoc has had GraalVM regressions in patch releases (notably #2312 around `@ParameterObject`). Pin the springdoc 3.x patch version you have verified against and re-verify after upgrades.
+
+== Cross-cutting interactions
+
+[cols="1,3",options="header"]
+|===
+| Other annotation | How it shows up in the spec
+
+| `@Secured` | Adds `401` + `403` responses on every operation; adds `@SecurityRequirement(name = "<defaultScheme>")` per method (when `@ApiSecurity` is present, see xref:security.adoc[Security]).
+| `@EntityConfig(versioned = true)` / `@EntityConfig(auditable = true)` | Adds `412 Precondition Failed` to the write matrix AND `304 Not Modified` to the GET-by-id matrix per RFC 7232 conditional-GET; documents `If-Match` + `If-None-Match` + `If-Modified-Since` + `If-Unmodified-Since` parameters; emits `ETag` + `Last-Modified` response headers on by-id reads (see xref:etags.adoc[Conditional Requests]). `304` is only attached to `FIND_BY_ID` (the only single-resource read with a stable per-resource validator); collection / count / aggregate reads do not carry it.
+| `@Cached` | Emits `Cache-Control: max-age=<ttl>, <scope>` response header on read endpoints (see xref:cache.adoc[Caching]).
+| `@Observed` / `@Logged` | No spec impact — transport-layer concerns.
+| `@Queryable` | Adds distinct operations for `findAll(query)` / `countFiltered(filter)` / `aggregate(filter, agg)` with `@Parameter` entries for the query / filter / aggregate slots.
+| `@Persistence(immutable = true)` | Write operations are not generated, so no write entries appear in the spec.
+| HATEOAS | `EntityModel<T>` / `CollectionModel<T>` / `PagedModel<EntityModel<T>>` schemas surface automatically via springdoc-openapi-hateoas (see xref:hateoas.adoc[HATEOAS]).
+| Bulk operations | Distinct operations per generated bulk method appear in the spec; the per-method `@ApiResponses` matrix (including `207 Multi-Status`) is documented in xref:bulk-operations.adoc[Bulk Operations] but not yet wired by the OpenAPI weave for bulk methods specifically.
+| `@DtoField` schema constraints | DTO-side Bean Validation annotations flow into `@Schema` constraints (`minimum`, `maximum`, `pattern`, `maxLength`) — single source of truth shared between runtime enforcement and spec advertisement (see xref:validation.adoc[Validation]).
+| `@ApiMeta(idempotent = true)` | Documents the `Idempotency-Key` request header on every generated write method AND stamps the runtime-retained `@Idempotent` marker so `IdempotencyKeyFilter` performs dedup against the configured `IdempotencyStore` (default Caffeine — 10 minute TTL). Retries with the same key replay the original response verbatim; key reuse with a different request body returns `422 Unprocessable Content` per the IETF draft.
+| `@ApiInfo(versioning = MEDIA_TYPE)` + `@ApiMeta(version > 1)` | The controller carries the native `@RequestMapping(version = "N")`; clients request the version via `Accept: application/vnd.<vendor>+json;version=N`. Every read response additionally carries a per-operation `@Header(name = "Vary")` spec entry so downstream caches key on `Accept` (RFC 9110 §12.5.5). Without `Vary: Accept` CDNs cache-poison by serving the first version they observe to clients asking for other versions.
+| `@EntityConfig(operations.contains(PATCH_BY_ID))` | The generated `patchById` method carries a three-entry `@RequestBody @Content[]` matrix (`application/json-patch+json` per RFC 6902, `application/merge-patch+json` per RFC 7396, `application/json` for the framework's typed `<Entity>PatchRequest` record). Generated clients see the matrix and pick a content type; without it springdoc would derive the body schema from the underlying `byte[]` and emit `"type": "string", "format": "binary"`.
+| 2+ distinct `@ApiMeta(version = N)` across entities | The framework generates a sibling `GroupedOpenApiConfig` class with one `@Bean GroupedOpenApi` per version, served at `/v3/api-docs/<group>` (`/v1`, `/v2`, …). Single-version applications skip the generation; the whole spec stays under `/v3/api-docs`.
+|===
+
+== Anti-patterns
+
+[cols="2,3",options="header"]
+|===
+| Anti-pattern | Framework response
+
+| `@ApiMeta` on a non-`@GenerateStack` entity | **Compile error** via `ApiMetaValidator`. Silent no-op would be the worse choice.
+| Swagger UI or `/v3/api-docs` exposed in production without consideration | The framework defaults to both being enabled (the springdoc-openapi defaults). Disable explicitly in production via `springdoc.swagger-ui.enabled=false` / `springdoc.api-docs.enabled=false`, OR relocate behind an internal path via `springdoc.api-docs.path`, OR register an authentication rule against `/swagger-ui/**` + `/v3/api-docs/**`. See *Swagger UI access + production hardening* above.
+| Hand-written `@RestController` mixed with generated controllers | The framework owns only what it generates. Hand-written controllers get springdoc default behaviour. No magic spillover; boundary is documented.
+| Validation drift between runtime and spec | **Impossible by design** — schema constraints derive from the same Bean Validation annotations runtime enforces.
+| User adds hand-rolled `@Operation` to a generated method | **User wins**. The processor checks for existing `@Operation` annotations and skips emission when present. Additive-only behaviour.
+| `@ApiMeta(idempotent = true)` on an immutable entity | Trivially no-op — write operations are not generated, so neither the `Idempotency-Key` spec parameter nor the runtime `@Idempotent` marker have any operation to attach to.
+| `@ApiMeta(idempotent = true)` with a multi-instance deployment running the default Caffeine store | The framework's default `CaffeineIdempotencyStore` is per-instance. Clients retrying through a load balancer may hit a different instance and trigger a duplicate execution. Register a `@Bean IdempotencyStore` backed by Redis / Hazelcast / the application database for clustered correctness.
+| Streaming uploads to an idempotent endpoint | The dedup filter buffers the full request body into memory to compute the SHA-256 hash. Size the payload limit at your edge proxy; large streamed uploads should not be marked `@ApiMeta(idempotent = true)` — server-side enforcement is the application's responsibility (e.g. an outer filter that rejects oversized bodies before the framework filter sees them).
+| Relying on `Vary: Accept` from the framework's spec entry | The framework emits the `@Header(name = "Vary")` *spec* entry on versioned reads, and sets the runtime `Vary: Accept` header via the `@Cached` cache-control path when the read is cached. A read that is NOT `@Cached` carries the spec entry but no runtime header — add `@Cached` to those reads (or set the header in your own `WebMvcConfigurer`) so downstream caches stay honest.
+| `@ApiMeta(deprecatedSince = "2026-01-01", sunsetAt = "2025-12-31")` | **Compile error** — `sunsetAt` MUST NOT be earlier than `deprecatedSince` per RFC 8594.
+| `@ApiSecurity` missing when `@Secured` present | Compile **warning** describing that the generated OpenAPI spec will reference no security scheme (so Swagger UI / OpenAPI clients will not see how to authenticate), with a suggestion to add `@ApiSecurity(schemes = { Scheme.BEARER_JWT })` (or the appropriate scheme) on the application class.
+|===
+
+== Hard-won knowledge
+
+* **springdoc 3.x is Spring Boot 4 only.** Pinning 2.x against Spring Boot 4 silently fails at runtime — Swagger UI's static-resource mapping changed. Pin to the 3.0.x line.
+* **OpenAPI 3.1 nullability differs from 3.0.** `nullable: true` is gone — the spec uses `type: ["string", "null"]` (array form). springdoc 3.x emits the array form for what it recognises as nullable, but it does NOT auto-recognise JSpecify `@Nullable` out of the box (it expects Jackson-flavoured nullability). Tests that grep for `nullable:` will pass against 3.0 and silently fail against 3.1 — assert on the type array via `OpenApiSpecs.parse`.
+* **`@Schema(required = true)` is deprecated.** Use `requiredMode = RequiredMode.AUTO` (default) and let springdoc's record-introspection decide.
+* **`@ParameterObject` requires getters.** Records satisfy this via their accessors. Nested record components inside another `@ParameterObject` do NOT expand — flatten first.
+* **`@ParameterObject` + GraalVM**: known regression in springdoc 3.x patches (#2312). Pin a patch version you have verified against.
+* **`Idempotency-Key` IS the IETF draft form**, not the older `X-Idempotency-Key` or `Idempotency-ID`. The framework filter accepts only `Idempotency-Key`. Reverse-proxy normalisation rules that lower-case headers are fine — servlet headers are case-insensitive — but pre-existing clients sending `X-Idempotency-Key` will silently bypass the dedup filter.
+* **`ContentCachingRequestWrapper` is a one-shot tee, NOT a replayer**. It captures into a buffer as the wrapped stream is read, then leaves the wrapped stream empty for the next reader. The framework's `IdempotencyKeyFilter` uses a custom `CachedBodyHttpServletRequest` that reads the body upfront and serves a fresh `ByteArrayInputStream` on every subsequent `getInputStream()` call so Spring MVC's body converters can read the same bytes the filter hashed. This is the standard Servlet-API replay pattern; do not roll your own.
+* **`DELETE_ALL_BY_ID` is the one DELETE kind that accepts a request body** (a `BulkRequest<I>` of IDs). It is therefore stamped with `@Idempotent` when `@ApiMeta(idempotent = true)`. `deleteById` (single resource) is deliberately NOT stamped — HTTP DELETE on a specific resource is naturally idempotent at the protocol level and carries no body, so dedup adds no value.
+* **PATCH `application/json` ≠ Merge Patch**. The framework's typed `<Entity>PatchRequest` accepts `application/json` and treats `null` members as "leave unchanged" — clients wanting "set to null / remove" semantics MUST use `application/merge-patch+json` (RFC 7396). The spec matrix makes this explicit so client code generators pick the right shape per call site.
+* **`Vary: Accept` is a runtime header, not just a spec entry**. Under the `MEDIA_TYPE` strategy the framework emits the `@Header(name = "Vary")` spec entry on versioned reads, and the `@Cached` cache-control path sets the runtime `Vary: Accept` header when the read is cached. A read that is not `@Cached` documents the header in the spec but does not install it at runtime — add `@Cached` (or set it in your own `WebMvcConfigurer`) so the CDN does not cache-poison.
+* **Multi-version `GroupedOpenApi` only fires at 2+ versions.** A single-version application skips the sibling configuration class entirely; the whole spec stays at `/v3/api-docs`. The threshold is hard-coded — there is no benefit to grouping a single version under `/v3/api-docs/v1` only to add a hop for every client.
+* **Spring Data `Page<T>` schema is ugly by default.** The framework emits a framework-owned `PageOf<T>` envelope schema and references it. `PagedModel<EntityModel<T>>` is the cleaner shape when HATEOAS is on.
+* **Asserting against generated spec in FTs**: parse with `OpenApiSpecs.parse` and assert against the parsed `OpenAPI` object model — far more readable than long `jsonPath()` chains.
+* **GraalVM hints for generated DTOs**: Spring AOT's component-scan-driven registration covers them. Hand-written DTOs the spec advertises need explicit hints in your application's own registrar.
+* **`X-API-Version` is NOT an IETF standard.** It is a convention. There is no RFC for an API-version request header. URL versioning is the right default for public APIs; header versioning suits internal APIs.
+* **`Idempotency-Key` is still a DRAFT** (`draft-ietf-httpapi-idempotency-key-header-08`). Mature enough to document; runtime semantics are server-implementation-defined.
+* **RFC 9457 is fully backward-compatible with RFC 7807** — same `application/problem+json` media type. Spring's `ProblemDetail` class implements it; the framework wires it from `SpringBaseWebAdapterException`.
+* **`Deprecation` is sf-date (RFC 9651 — integer seconds since the epoch with the `@` prefix), `Sunset` is IMF-fixdate.** Two different formats from two different RFCs. Emit each correctly.
+* **springdoc reads class-level `@SecurityScheme` annotations** placed anywhere in a scanned `@Configuration` or `@SpringBootApplication`. No special bean needed. The framework emits them alongside `@OpenAPIDefinition` on the generated application class.
+* **`version = 1` (baseline) emits NO `version` attribute on `@RequestMapping`.** The baseline controller stays the un-versioned shape and matches any requested version, so applications that never opt in to versioning keep their original URLs and behaviour. Only `version > 1` stamps an explicit `@RequestMapping(version = "N")`. The default zero-annotation path is unaffected.
+
+Idempotency-Key practice checked 2026-10-31 and again 2026-11-03 (revision -07, November 2025, expired May 2026, still the newest found): the IETF draft `draft-ietf-httpapi-idempotency-key-header` is still a draft (revision -07 is the newest the datatracker snapshots show; no RFC found), which is why the framework documents the header and keeps the replay contract above.

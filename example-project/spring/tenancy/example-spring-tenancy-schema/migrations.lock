@@ -1,0 +1,12 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_branch id uuid not null, code varchar not null, headcount integer not null, PRIMARY KEY (id), UNIQUE (code)
+002 create_ledger id uuid not null, code varchar not null, balance bigint not null, deleted boolean not null, PRIMARY KEY (id), UNIQUE (code)
+003 create_shipment id uuid not null, label varchar not null, branch_id uuid, PRIMARY KEY (id), INDEX idx_shipment_branch_id (branch_id)
+004 create_manifest id uuid not null, reference varchar not null, PRIMARY KEY (id)
+005 create_manifest_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, content_hash varchar, PRIMARY KEY (id), INDEX idx_manifest_file_owner_source (owner_id, source_id)
+006 create_manifest_file_blob content_hash varchar not null, storage_key varchar not null, refs integer not null, PRIMARY KEY (content_hash)
+007 create_invoice id uuid not null, number varchar not null, PRIMARY KEY (id)
+008 create_invoice_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, content_hash varchar, PRIMARY KEY (id), INDEX idx_invoice_file_owner_source (owner_id, source_id)
+009 create_invoice_file_blob content_hash varchar not null, storage_key varchar not null, refs integer not null, PRIMARY KEY (content_hash)
+010 add_foreign_keys fk_shipment_branch_id FOREIGN KEY (branch_id) REFERENCES branch (id) ON DELETE SET NULL

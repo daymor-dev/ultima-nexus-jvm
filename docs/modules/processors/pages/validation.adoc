@@ -1,0 +1,326 @@
+= Request-Body Validation
+:toc: left
+:toclevels: 3
+
+Generated controllers automatically validate incoming JSON request
+bodies against Jakarta Bean Validation constraints declared on the
+source type. The framework propagates every constraint onto the
+generated DTO records, weaves `@Valid` onto the controller's
+`@RequestBody` parameter, and registers a Spring-bean-aware
+`LocalValidatorFactoryBean` so custom validators can declare their
+dependencies through constructor injection.
+
+== How it Works
+
+=== 1. Declare constraints on the source type
+
+Place any `jakarta.validation.constraints` annotation directly on the
+source-type field or record component. Both standard Jakarta
+constraints and **custom annotations meta-annotated with
+`@jakarta.validation.Constraint`** propagate.
+
+[source,java]
+----
+@GenerateStack(operations = {SAVE, FIND_BY_ID, UPDATE_BY_ID})
+@GenerateDto(mode = SINGLE)
+public record Widget(
+        @Nullable UUID id,
+        @NotBlank String name,
+        @Positive Double price) {}
+----
+
+=== 2. Constraints propagate onto generated DTOs
+
+In `SINGLE` and `SPLIT` modes, the generated `WidgetDto` /
+`WidgetSaveRequest` / `WidgetUpdateRequest` records carry the same
+constraints on the same fields. In `NONE` mode (no `@GenerateDto`),
+the constraints sit directly on the entity and `@Valid` validates the
+entity itself.
+
+Custom constraints — any annotation that is itself
+meta-annotated with `@jakarta.validation.Constraint` — propagate
+unchanged, including any `groups()` references. The framework does
+not maintain an allow-list of known constraint annotations; anything
+outside the framework's own annotation packages flows through.
+
+=== 3. The request body is marked for validation
+
+Every `@RequestBody` the generated controller declares with the
+entity's request type is validated. A replacement (`PUT /\{id}`,
+`updateById`) carries `@jakarta.validation.Valid` — or
+`@Validated(\{groups})` when the entity declares
+<<validation-groups,validation groups>> for it. A create (`POST`, `save`, and a
+parent's sub-resource create) carries
+`@Validated({Default.class, RequiredOnCreate.class})` — the entity's own
+groups in place of `Default` when it declares some, and its create-only groups
+after `RequiredOnCreate` — so the
+<<fields-required-on-create,fields a create must carry>> are checked on
+create only. The HATEOAS, security, `@Async` and OpenAPI wrappers of both
+handlers bind the body the same way. Where the controller inherits a
+handler from the framework's MVC or WebFlux interface instead, the
+interface marks its body with Spring's
+`@org.springframework.validation.annotation.Validated` — with the create
+group on `save` — since the body there is a type variable and Spring's
+request-body resolver validates it exactly as it would a `@Valid` one. `PATCH /\{id}` takes a `byte[]`
+body and is validated by the patch payload parser, not by Jakarta Bean
+Validation.
+
+=== 4. The validator bean is auto-configured
+
+`configuration-spring-validation` registers a
+`LocalValidatorFactoryBean` as the application's `Validator` when:
+
+* a `jakarta.validation` implementation is on the classpath
+  (Hibernate Validator is a transitive dependency of the predefined
+  starter);
+* no `Validator` bean is already declared by the application;
+* the runtime toggle `ultima-nexus.validation.enabled` is left at
+  its default (or set to `true`).
+
+The factory bean's `MessageSource` is wired automatically when one is
+available, so `{message.key}` placeholders in constraint messages
+resolve against the application's standard message bundles.
+
+== What Happens on a Constraint Violation
+
+A request body that violates one or more constraints triggers a
+`MethodArgumentNotValidException` and the controller returns
+`400 Bad Request` with a Spring-default `ProblemDetail` body. The
+structured RFC 9457 wire shape — including per-field error
+extensions — is documented separately in
+xref:infrastructure:error-responses.adoc[Error Responses].
+
+[#fields-required-on-create]
+== Fields a create must carry
+
+A field the row cannot be stored without, and that no server-side step fills in, must be supplied when the entity is created. A replacement is not held to it: with a generated request DTO (`SINGLE` or `SPLIT`), a `PUT` that leaves the field out keeps the stored value. The generator marks each such field on the request types with `@NotNull(groups = RequiredOnCreate.class)`, and every create endpoint validates that group on top of the default one. A create missing the field answers `400 Bad Request` with the field named in the problem response's `errors`; the same body on `PUT` is accepted.
+
+A field is required on create when it is:
+
+* non-null — not `@Nullable` — and not a primitive (a primitive always has a value);
+* a scalar, enum, temporal or `UUID` the create request carries;
+* not already constrained with `@NotNull`, `@NotBlank` or `@NotEmpty` — a declared presence constraint applies as declared, on create and replace alike.
+
+The identifier, the version and audit columns, `@Formula` columns, a `@DtoField(readOnly = true)` field, the owner of an `@OwnedBy` entity and a state machine's state field are never marked: the server sets them.
+
+A field only privileged callers may write (`@RestrictedField`, which gates writes by default) is marked like any other when the row needs it. Its request component is optional — a caller without the role cannot supply it — but the create group still holds it, so a create leaving it out answers `400` naming it instead of reaching the database, and a caller holding the role creates the row as usual. A caller without the role therefore cannot create such a record at all; see xref:security.adoc#restricted-fields-every-surface[A restricted field on every write surface].
+
+[source,java]
+----
+@GenerateStack
+public record Company(@Nullable UUID id, String name, @Nullable String website, int headcount) {}
+----
+
+A `POST /companies` without `name` answers `400` naming `name`; `website` is optional and `headcount` is a primitive. With a generated request DTO, a `PUT /companies/\{id}` without `name` keeps the stored name.
+
+The constraint is generated for an entity exposed over REST (blocking or reactive), the transports whose create endpoints validate the group.
+
+`RequiredOnCreate` is an ordinary validation group in `dev.daymor.ultimanexus.jvm.application.contract.writable`, so a rule that must hold on create but not on replace can join it directly — `@Size(min = 3, groups = RequiredOnCreate.class)`.
+
+Relationships, embedded value objects and collections are not marked: whether one is required is a property of the aggregate it points into. A write that reaches the store without a value its column requires — through such a field, or — is refused by the database's own `NOT NULL` constraint, and every transport answers that refusal with a client error rather than a `500`; see xref:infrastructure:error-responses.adoc#store-integrity-violations[Store integrity violations].
+
+The generated functional test of an entity with such a field asserts that a create leaving it out answers `400` naming it. When one of the required fields is write-restricted, that is the field the test leaves out, sent as a caller holding its role — so the `400` it proves is the missing field's, never the restriction's `403`.
+
+[#command-transports]
+== Messages, command-line commands and GraphQL mutations
+
+A REST body is validated by Spring's binding before the use case runs. A message consumer, a command-line command and a GraphQL mutation receive their input outside that binding, so the generated code checks the model each one is about to write instead — with the same outcome as the REST create or replacement it stands for:
+
+* a create that leaves out a field every new record needs (see <<fields-required-on-create,Fields a create must carry>>) is refused, naming each missing field;
+* a create or a replacement that violates a constraint is refused against the same groups REST names — the entity's `validationGroups` (the default group when it declares none), then `RequiredOnCreate` and its `createGroups` for a create, or its `replaceGroups` for a replacement.
+
+The refusal is an `InvalidInputException` whose message lists every offending field, sorted, for example `Invalid input: employeeName: must not be null`. What happens next is the transport's own: a message consumer fails the message (the binder's retry and dead-letter configuration applies; a reactive consumer logs the refusal and skips that message, then consumes the next), a command-line command ends with a non-zero exit code, and a GraphQL mutation answers a `BAD_REQUEST` error. Nothing is written. Every item of a bulk message is checked before any is stored, so one invalid item refuses the whole batch. A patch is the exception to the constraint check, on the blocking and the reactive consumers and on the command line alike: it carries only the fields it changes, so it is checked for the restricted fields it carries and not against the constraints of a whole model, which would refuse a required field the patch leaves out. The checks implement `CommandWriteCheck.checkPatch` for this: the restricted-field check refuses what the principal may not write, the constraint check and the required-on-create check accept a partial model.
+
+A command writes the domain model — the wire shape its events publish — rather than the REST request type. The constraints you declare on the source type travel with it and are validated directly; the requirement the generator derives for a create lives only on the request type, so the generated code carries it as a separate check built from the same fields. On an entity with `@Secured(fieldAccess = true)`, the restricted-field check runs first, so a field the acting principal may not write is refused as such before any constraint is reported.
+
+The constraint check uses the `CommandValidator` the validation auto-configuration registers over the application's `Validator`. An application that configures no validation has none, and its commands are then checked only for the fields a create must carry — just as its REST bodies go unvalidated.
+
+[#bulk-items]
+== Bulk items
+
+Every item of a bulk create (`POST /\{collection}/bulk`) or bulk replace (`PUT /\{collection}/bulk`) is validated exactly like the single-row body it stands for — the default group plus `RequiredOnCreate` for a create, the default group for a replace, the entity's `validationGroups` in place of the default group when it declares them, and its `createGroups` / `replaceGroups` on top (see <<per-operation-groups,Per-operation groups>>) — *before* anything is written. One invalid item refuses the whole request, whatever the bulk strategy, and the `400 Bad Request` names each field by the item's position:
+
+[source,json]
+----
+{
+  "title": "Validation Failed",
+  "status": 400,
+  "detail": "Validation failed for the request body",
+  "errors": [
+    { "field": "items[2].name", "message": "must not be blank", "code": "NotBlank" }
+  ]
+}
+----
+
+The envelope's `items` is a transport-neutral contract that carries no Bean Validation marker, so the bulk auto-configuration registers a controller advice that adds an item validator to the request-body binder of every bulk endpoint; it validates each item with the application's `Validator` under the nested path `items[i]`, so the failure is Spring's standard `MethodArgumentNotValidException` and reads like any other body rejection. Only the servlet stack serves bulk endpoints, so there is no reactive peer.
+
+The generated functional test of an entity with a bulk create and a required field asserts that a batch whose second item leaves the field out answers `400` naming `items[1].<field>` and stores nothing.
+
+== Disabling Validation
+
+Set in `application.properties` (or environment):
+
+[source,properties]
+----
+ultima-nexus.validation.enabled=false
+----
+
+The auto-config backs off entirely. Generated controllers still emit
+`@Valid` markers, but with no `Validator` bean present those markers
+become a no-op. To re-enable on a per-property profile, override the
+property.
+
+== Overriding the Validator
+
+Declare your own `Validator` bean. The auto-config backs off via
+`@ConditionalOnMissingBean(Validator.class)`.
+
+[source,java]
+----
+@Bean
+Validator validator() {
+    final LocalValidatorFactoryBean factory = new LocalValidatorFactoryBean();
+    factory.setProviderClass(HibernateValidator.class);
+    factory.setValidationPropertyMap(Map.of("hibernate.validator.fail_fast", "true"));
+    return factory;
+}
+----
+
+== Custom Constraint Validators with Spring DI
+
+Because the framework registers the validator via
+`LocalValidatorFactoryBean`, custom `ConstraintValidator`
+implementations may declare collaborators through constructor
+injection — no field-injected `@Autowired` needed.
+
+[source,java]
+----
+@Component
+@RequiredArgsConstructor
+public class UniqueEmailValidator implements ConstraintValidator<UniqueEmail, String> {
+
+    private final UserRepository repository;
+
+    @Override
+    public boolean isValid(final String value, final ConstraintValidatorContext context) {
+
+        return value != null && !repository.existsByEmail(value);
+    }
+}
+----
+
+== Behavior under each DTO mode
+
+Validation annotations on the source declaration propagate to every generated DTO record where the field appears. The exact shape depends on the topology.
+
+[cols="1,3"]
+|===
+| DTO mode | Validation behavior
+
+| `NONE`
+| Constraints live on the domain class itself. `@Valid` on the controller fires against the domain directly. Each item of a bulk envelope is validated the same way (see <<bulk-items,Bulk items>>).
+
+| `SINGLE`
+| Constraints copy onto `\{Entity}Dto`. The unified DTO carries every constraint from the domain — read-side and write-side identical. `@Valid` on POST / PUT / PATCH fires against the DTO; the mapper then translates the validated DTO to the domain. Server-only fields (`@DtoField(readOnly = true)`) are excluded from the DTO entirely and cannot be validated.
+
+| `SPLIT` (default)
+| Constraints fan out per record: `\{Entity}Request` carries the write-time constraints (`@NotBlank` on a required field is enforced on create), `\{Entity}Response` carries them for symmetry (and they're inert on read), `\{Entity}PatchRequest` carries them for the PATCH surface (where missing fields are tolerated but present fields are still validated). `@DtoField(target = REQUEST)` lets a constraint target one record exclusively (e.g. a stricter rule on create than on update).
+|===
+
+[#validation-groups]
+== Validation groups
+
+`@GenerateDto(validationGroups = {Default.class, DraftChecks.class})` restricts request-body validation to the listed groups. The groups travel with the request body itself: every generated handler that binds the entity's request type — create (`POST`), replace (`PUT`), filtered update, and a parent's sub-resource create — declares the body as `@Validated({Default.class, DraftChecks.class}) @RequestBody` instead of `@Valid @RequestBody`. Spring's request-body argument resolver reads the groups from that annotation and validates the body against exactly those groups, on both the servlet and the reactive (WebFlux) stack. A failure answers `400 Bad Request` with the same field-level problem detail as an ungrouped body.
+
+[source,java]
+----
+public interface DraftChecks {}   // rules every saved campaign satisfies
+public interface LaunchChecks {}  // rules a campaign satisfies only once it goes live
+
+@GenerateStack
+@GenerateDto(validationGroups = {Default.class, DraftChecks.class})
+public record Campaign(
+    @Nullable UUID id,
+    @NotBlank String name,                                          // Default: enforced
+    @PositiveOrZero(groups = DraftChecks.class) Double budget,      // listed: enforced
+    @Nullable @NotBlank(groups = LaunchChecks.class) String landingPage  // not listed: not enforced
+) {}
+----
+
+A `POST` or `PUT` with a blank name or a negative budget answers `400`; a campaign without a landing page is accepted, because `LaunchChecks` is not listed. Whatever launches the campaign validates it against `LaunchChecks` itself. The generated handler looks like this:
+
+[source,java]
+----
+@Override
+public ResponseEntity<?> save(
+    @Validated({Default.class, DraftChecks.class, RequiredOnCreate.class}) @RequestBody final CampaignRequest body) {
+
+    return MvcControllerSave.super.save(body);
+}
+----
+
+The listed groups apply to every write handler alike; create adds the framework's `RequiredOnCreate` group on top of them.
+
+[#per-operation-groups]
+=== Per-operation groups
+
+A rule that holds on one operation only — the classic `OnCreate` / `OnUpdate` split — goes in a group listed for that operation:
+
+* `createGroups` — added on a create: `POST`, a parent's sub-resource create and the bulk create;
+* `replaceGroups` — added on a full replacement: `PUT /\{id}`, the bulk replace and the filtered-update template.
+
+Both add to `validationGroups` — or to `Default` when `validationGroups` is empty — so the rules of every write keep applying. A create body is validated against the groups of every write, then `RequiredOnCreate`, then `createGroups`; a replacement body against the groups of every write, then `replaceGroups`. A group listed twice is validated once.
+
+[source,java]
+----
+public interface NewCampaignChecks {} // rules a campaign satisfies when it is created
+public interface RevisionChecks {}    // rules a campaign satisfies when it is replaced
+
+@GenerateStack
+@GenerateDto(validationGroups = {Default.class, DraftChecks.class},
+    createGroups = NewCampaignChecks.class, replaceGroups = RevisionChecks.class)
+public record Campaign(
+    @Nullable UUID id,
+    @NotBlank String name,
+    @PositiveOrZero(groups = DraftChecks.class) @Positive(groups = NewCampaignChecks.class) Double budget,
+    @Nullable @NotBlank(groups = LaunchChecks.class) String landingPage,
+    @Nullable @NotBlank(groups = RevisionChecks.class) String revisionNote
+) {}
+----
+
+A `POST` with a zero budget answers `400` naming `budget`; a `PUT` may set it to zero. A `PUT` without a revision note answers `400` naming `revisionNote`; a `POST` needs none. The generated handlers:
+
+[source,java]
+----
+public ResponseEntity<?> save(
+    @Validated({Default.class, DraftChecks.class, RequiredOnCreate.class, NewCampaignChecks.class})
+    @RequestBody final CampaignRequest body) { ... }
+
+public ResponseEntity<?> updateById(@PathVariable("id") final UUID id,
+    @Validated({Default.class, DraftChecks.class, RevisionChecks.class}) @RequestBody final CampaignRequest body,
+    ...) { ... }
+----
+
+A `PATCH` body is partial: it is validated by the patch payload parser against the constraints of the fields it carries, not against any of these groups. None of `validationGroups`, `createGroups` or `replaceGroups` applies to it.
+
+The groups reach every transport that validates a request body with Jakarta Bean Validation — the servlet (Spring MVC) and reactive (WebFlux) REST controllers, including the HATEOAS, security, `@Async`, OpenAPI and sub-resource variants, and the generated gRPC services (a violation answers `INVALID_ARGUMENT` naming the fields). A frontend bound to the application over its typed client submits through those REST endpoints, so it is validated the same way. The transports that validate no request body — messaging, CLI, GraphQL, and a frontend bound directly to the services — apply no group; the store's own constraints still refuse a row it cannot hold (see <<fields-required-on-create>>).
+
+The generated controller re-declares `save` / `updateById` with the concrete request type whenever no other feature (security, HATEOAS, `@Async`, the OpenAPI annotations) already does, so the grouped body is in place even on a controller built over a custom base type.
+
+The servlet controller also carries `@Validated(\{validationGroups})` at class level. That enables Spring's method validation with the same groups for the parameters still marked `@Valid` — the command body of a custom action — so its contents are validated against the groups of every write too. The per-operation groups are not stamped on the class: they travel on each handler's own body parameter. The items of a bulk envelope use the declared groups as well, as described in <<bulk-items,Bulk items>>.
+
+NOTE: Group semantics are Jakarta Bean Validation's: a body validated against `OnCreate` checks only the constraints that name `OnCreate` in their `groups`. Constraints declared without `groups` belong to `jakarta.validation.groups.Default`; list `Default.class` among the `validationGroups` to enforce them as well. The same rule applies on every mode (`NONE`, `SINGLE`, `SPLIT`).
+
+== See Also
+
+* xref:dto-topology.adoc[DTO topology] — how SINGLE / SPLIT / NONE
+  modes shape the generated request types that carry the propagated
+  constraints.
+* xref:infrastructure:error-responses.adoc[Error responses] — the RFC 9457 wire
+  shape of validation failures.
+* xref:security.adoc[Security] — `@Secured` URL-layer authorisation
+  runs in the security filter chain BEFORE body parsing, so `403`
+  precedes `400` (validation) and `422` (invariant).
+* xref:openapi.adoc[OpenAPI 3.1 Spec] — Bean Validation annotations
+  flow into `@Schema` constraints (`minimum`, `maximum`, `pattern`,
+  `maxLength`), keeping the spec and the runtime in lock-step.

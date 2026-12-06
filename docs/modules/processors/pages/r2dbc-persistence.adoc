@@ -1,0 +1,188 @@
+= Reactive R2DBC Persistence (`@PersistR2dbc`)
+:description: The R2DBC output adapter fulfils an entity's persistence ports reactively over Spring Data R2DBC — proving the framework's persistence ports are not only ORM-neutral but execution-model-neutral, returning a vendor-neutral Flow.Publisher rather than a blocking value.
+:toc:
+:toclevels: 3
+
+`@PersistR2dbc` is the reactive, non-blocking peer of `@PersistJpa` and `@PersistJooq`. Where those fulfil the framework's persistence output ports with a blocking value, `@PersistR2dbc` fulfils the *reactive* output ports — each method returns a `java.util.concurrent.Flow.Publisher` rather than a materialised result — backed by Spring Data's `R2dbcEntityTemplate` over a reactive driver. Because the framework's reactive contract is the JDK-native `Flow.Publisher`, the application core never depends on a reactive library: Project Reactor lives only inside the generated adapter.
+
+== Why it exists
+
+Virtual threads already make the blocking stack scale for the great majority of CRUD workloads, so reactive is opt-in, never forced. `@PersistR2dbc` exists for the cases that genuinely benefit from a non-blocking, back-pressured pipeline — high-concurrency I/O and streaming reads — and to prove the framework's persistence ports are neutral about *execution model*, not just about ORM. The read side is the strongest evidence: the same `FilterRequest` and `FindAllQuery` that drive the JPA and jOOQ backends translate to a Spring Data `Criteria` and offset pagination here, with no `Specification`, `Pageable`, or `Mono`-over-JPA anywhere in the core.
+
+== The vendor-neutral reactive contract
+
+The framework's reactive output ports — `ReactiveOutputPortSave`, `ReactiveOutputPortFindById`, `ReactiveOutputPortFindAllFiltered`, `ReactiveOutputPortCountFiltered`, and the rest — all return `java.util.concurrent.Flow.Publisher`, the Reactive Streams contract built into the JDK. They live in `application-port-output-reactive`, a module that depends only on the domain and the neutral contracts, so it *cannot* import Reactor or Spring — the agnosticism is enforced structurally, not by convention.
+
+A reactive `findAll` returns a stream of elements (`Flow.Publisher<M>`), never a materialised `Page<M>`: the total element count is a separate `ReactiveOutputPortCountFiltered.count(...)`. Assembling the two into pagination metadata is the application layer's job, so no page is realised on the event loop.
+
+== Usage
+
+[source,java]
+----
+@GenerateStack
+@PersistR2dbc
+public record Account(@Nullable UUID id, String reference) {}
+----
+
+`@PersistR2dbc` selects the reactive R2DBC output adapter for the entity. The generated `\{Entity}OutputPort` is a `@Repository` that implements the reactive ports over an injected `R2dbcEntityTemplate`.
+
+[NOTE]
+====
+`@PersistR2dbc` is a *reactive* output: it must be paired with a reactive input (and a reactive service), not a blocking `@ExposeRest`. The processor enforces this — an entity that pairs a reactive input with a blocking output (or vice-versa) is flagged at compile time, because mixing the two would block the event loop or waste the reactivity. The matching reactive REST input is `@ExposeReactiveRest`; see xref:reactive.adoc[Reactive Stack] for the full WebFlux + R2DBC vertical and the reactive starter.
+====
+
+== How the generated adapter works
+
+The generated `\{Entity}OutputPort` is thin and deterministic, and every method bridges Reactor to `Flow.Publisher` at the boundary with `ReactorFlow.toFlow(...)` — so Reactor never escapes the adapter, and the statement still joins the transaction the reactive service opened above the port:
+
+* **Reads** — `template.selectOne(Query.query(Criteria.where("id").is(id)), Entity.class)` for `findById`; `template.exists(...)` for `existsById`. Both return a Reactor publisher the adapter wraps as `Flow.Publisher`.
+* **Save** — assigns a UUID when the id is absent, then always `template.insert(entity)`. A create never overwrites: an exists-then-update shape would turn a create naming an existing id into a silent replacement of that row, so a duplicate id is left to the database to refuse as a conflict. Updating an existing row is what `updateById` is for.
+* **Update / delete by id** — `template.update(entityWithId)` and `template.delete(Entity.class).matching(idQuery).all()`.
+* **Filtered find and count** — delegated to the runtime `R2dbcQueryExecutor`, which translates the framework filter to a Spring Data `Criteria` (`RelationalCriteriaFactory`, shared with the blocking Spring Data JDBC backend), applies the ordering as a `Sort`, paginates by offset, and streams the mapped rows as a `Flux` (count as a `Mono`).
+* **Grouped aggregate** — with `@Queryable(aggregate = true)`, delegated to the runtime `R2dbcAggregateExecutor`: Spring Data R2DBC's statement mapper renders the projections and binds the same filter `Criteria` the count uses, and the `GROUP BY` columns are resolved through the mapping metadata, so no request text reaches the statement. An owned entity passes the filter already joined to the caller's owner predicate. See xref:application:aggregation.adoc#_reactive_stack[Aggregation].
+* **Named projections** — `@Queryable(projections = ...)` generates a reactive repository, service and controller per projection, reading through the runtime `R2dbcProjectionReader`: only the projection's columns are selected, and an owned entity's scope is composed into every read. See xref:application:projections.adoc#_reactive_stack_r2dbc[Projections].
+
+The entity is generated as a plain POJO carrying Spring Data R2DBC's `@Table` / `@Id` / `@Column` mapping annotations — but never the JPA `@Entity` mapping or Hibernate-proxy identity methods — so `R2dbcEntityTemplate` maps the table reactively with no ORM involved.
+
+== The filter translation
+
+`R2dbcCriteriaFactory` maps each `FilterCriterion` to the equivalent Spring Data `Criteria`:
+
+* Equality, inequality, the four orderings, set membership (`IN` / `NOT IN`), null tests, `BETWEEN` / `NOT BETWEEN`, and the whole `LIKE` family — plain, negated, and case-insensitive — translate directly.
+* Wildcards belong to the *operator*, not the value: a `CONTAINS` always means `%value%`, so a value carrying its own `%` cannot widen an anchored match.
+* Operators the `Criteria` API genuinely cannot model — collection-cardinality and regular-expression matching — are rejected with a clear, actionable message rather than silently mistranslated. Use a supported scalar comparison instead.
+* A criterion on the row's own columns is rendered as a predicate on the table. A criterion that reaches through a relationship — a leaf of a to-one (`album.title`), of a collection element (`tags.label`) or of an inverse side (`tracks.title`) — is answered in two steps by the generated adapter: the related rows satisfying the rest of the path are looked up first, through the related entity's own output port, and the criterion is replaced by one on the row's own foreign key or identifier (`album_id IN (...)`, or `id IN (...)` among the owners the join table or the child rows point at). The meaning is the one a join gives: an owner matches when a related row satisfies the predicate. Because the lookup is a filtered read of the related entity, the port applies that entity's tenant, row owner and soft-delete restriction, so a filter can never match on, and so never reveal, a value of a row the caller may not read. The path is offered — in the request, the typed client and the GraphQL filter input — only when the related entity is `@Queryable(filterable = true)`. Each lookup is bounded by `RelationshipFilters.MAX_ROWS` (10000 related rows or owners); a predicate matching more is refused as invalid input (`400`) rather than truncated, which would answer a different question. A path matching nothing is the criterion `id IS NULL`, correct under AND and OR. A collection's size, a basic collection and a path into an embeddable have no relational rendering and are left out; a criterion you asked for by name that is left out is reported at compile time as a note.
+* **Full-text search** - a `@Searchable` entity's `MATCHES` filter (`?searchVectorMatches=rocket`) resolves the same `search_vector @@ plainto_tsquery('english', ...)` match as the blocking xref:jdbc-persistence.adoc[Spring Data JDBC] backend, through the statement and term handling both share. The matching ids are folded back into the ordinary query, so every other filter, the sort and the pagination apply on top; a term nothing matches returns no rows and the filtered `/count` counts only the matches. Sorting by the synthetic `_searchRank` key ranks an offset page across the whole match before it is cut, so the best match leads page one. The grouped `/aggregate` does not support `MATCHES` and refuses it with an error instead of aggregating unfiltered rows.
+
+== The schema
+
+Like the jOOQ backend, an R2DBC-mapped POJO does not create its own table — no ORM is managing it. The schema comes from a generated migration (xref:migrations.adoc[`@GenerateMigration`]), run at application start by Flyway or Liquibase, exactly as for the blocking relational backends. R2DBC needs no build-time code generation step, so there is no two-phase compile: the mapping annotations on the generated entity are all `R2dbcEntityTemplate` requires.
+
+== Audit columns
+
+`@EntityConfig(auditable = true)` works on Spring Data R2DBC and maps the same four columns as on JPA: `created_at`, `created_by`, `last_modified_at` and `last_modified_by` (the migration adds them as nullable `timestamptz` and `varchar` columns, as an `ALTER` for a table that already exists). The domain type carries none of them, the entity mapper ignores them, and no request can set one: a request body naming an audit property is refused.
+
+Spring Data R2DBC's own auditing callback decides between "created" and "modified" from whether the entity looks new, which an adapter that assigns the identifier itself defeats, and the conditional writer is a statement that runs no entity callback at all. The generated adapter therefore stamps the entity itself on every write path -- `save`, `updateById`, the compare-and-set `updateByIdIf` and `updateFieldsByIdIf`, and so the bulk operations, the patch flow and the messaging commands that call those ports:
+
+* One mark (`ReactiveAuditStamp.mark()`) is taken per write, on subscription, so a new row records the same instant and author as created and as last modified. The instant is the server clock, truncated to the microsecond a `timestamptz` keeps.
+* The author is the application's `ReactiveAuditorAware<String>` bean, read from the **Reactor context of the subscription that carries the request**: on a reactive chain the authenticated principal is in that context and not in a thread-local, so the mark is part of the write's own chain (`audit.mark().flatMap(mark -> write)`), and `ReactorFlow` keeps the context on both sides of the port. The framework registers one over Spring Security (`SpringSecurityReactiveAuditorAwareAutoConfig` of `configuration-spring-auditing`, bundled with `starter-spring-reactive`, backed off by a bean of your own). A write made outside a request, such as a message consumer's, has no principal in its context and records no author unless the application supplies one there. With several `ReactiveAuditorAware` beans the first stamped write fails rather than choosing one; the auditor is resolved when a write is stamped, so building the adapter cannot fail.
+* The creation properties are `@InsertOnlyProperty`: a rewrite, a patch or a conditional write changes `last_modified_*` and leaves `created_*` as they were, even though the replacement is built from a request that does not carry them. For that reason an auditable entity's `updateById` goes through the conditional writer, like a versioned or soft-deleting one. A write by field name adds the two last-modification properties to the properties it sets.
+* The `Last-Modified` of a read and of a rewrite is the stored `last_modified_at` (the generated controller reads it off the entity it already holds, as it reads the version for the `ETag`); WebFlux answers `304` to an `If-Modified-Since` that is not older than it, and a `PUT` or a `PATCH` naming `If-Unmodified-Since` is refused with `412` when the row was modified after it. Together with `versioned = true` the row also carries an `ETag`.
+
+`Folio` of `example-spring-reactive` is `versioned = true` and `auditable = true`, runs the generated `Last-Modified` and `ETag` suites, and `FolioAuditFT` proves, as two signed-in callers, that the author recorded is the principal in the request's context, the one-mark creation, that a rewrite and a patch by another caller move only the last-modification columns, that the `Last-Modified` header is the stored instant, the `304` decisions, the `412` of a `PUT` and of a `PATCH` naming a stale `If-Unmodified-Since`, and that a request naming an audit property is refused. `R2dbcAuditStampIT` proves the stamping mechanism against a real PostgreSQL.
+
+== Relationships
+
+Spring Data R2DBC provides no relationship mapping of its own — no owned child collection, no
+reference to another aggregate, no join table — because populating an association correctly would
+mean issuing follow-up queries while results are still streaming on one connection. The framework
+therefore maps associations itself, and how far it goes depends on the kind.
+
+=== To-one: supported
+
+A `MANY_TO_ONE` or `ONE_TO_ONE` association works end to end. The generated entity holds the
+related entity in a `@Transient` field, so Spring Data never looks for a column behind it, and maps
+the foreign key beside it as an ordinary column (`albumId` for an `album` reference). The key is
+derived from the reference whenever the entity is built, so the two can never disagree:
+
+* on save and update the key is part of the row, so the reference is written by the same single
+  statement as everything else — there is no follow-up write for a failure to separate from it;
+* on read the adapter collects the keys of every row in the page and loads each referenced table
+  once, with `WHERE id IN (…)`. A page costs one query for the rows plus one per reference, however
+  many rows it holds; a lookup by id goes through the same loader as a page of one.
+
+The key field has only a package-private accessor, so an entity that is serialized straight onto the
+wire does not grow a second copy of the reference.
+
+[source,java]
+----
+@GenerateStack
+@PersistR2dbc
+@ExposeReactiveRest
+public record Quote(@Nullable UUID id, String symbol, BigDecimal price,
+
+    @Relationship(type = RelationshipType.MANY_TO_ONE, generate = {
+        RelationshipFeature.FIND
+    }) @Nullable Instrument instrument) {
+
+}
+----
+
+The migration must carry the column the framework writes — the field name in snake case followed by
+`_id` (`cover_art_id` for `coverArt`), or the name given by `joinColumn`. The generated migration and
+every relational backend take that name from one place, so they agree for multi-word fields too.
+
+NOTE: The entity ends up with two constructors, which is deliberate. A transient property cannot be
+a persistence-constructor argument, so Spring Data is handed a private constructor over the mapped
+columns — the scalars and the foreign keys — marked `@PersistenceCreator`, while the wider one
+covering every field stays package-private for the builder and for a compile-time serializer that
+binds the entity directly.
+
+=== Many-to-many: supported
+
+A join table belongs to neither aggregate, so nothing in the store writes it on any backend. The
+framework's generated link surface composes the three statements itself over the reactive
+`DatabaseClient` — the approach Spring's own guidance gives for R2DBC, which has no join support —
+and the endpoints are the same as on the blocking stack:
+
+[cols="1,3"]
+|===
+| Endpoint | Behaviour
+
+| `PUT /\{id}/\{relation}/\{targetId}`
+| Links, idempotently. The insert carries `ON CONFLICT DO NOTHING`, so a repeated call is `204`
+rather than a primary-key violation — and two concurrent requests cannot race between a read and a
+write.
+
+| `DELETE /\{id}/\{relation}/\{targetId}`
+| Unlinks, idempotently. Removing an absent link is `204`.
+
+| `HEAD /\{id}/\{relation}/\{targetId}`
+| `200` when the link exists, `404` when it does not.
+
+| `GET /\{id}/\{relation}`
+| The linked page, in the same envelope an ordinary paged read returns.
+
+| `GET /\{id}/\{relation}/count`
+| The number of linked targets.
+|===
+
+The read side correlates through the join table: the linked ids are selected first and folded back
+in as an `IN`, because Spring Data's relational `Criteria` has no subquery form. Sorting and
+pagination then apply unchanged, on exactly the same code path as an ordinary find.
+
+The generated migration creates the join table as `<owner>_<target>` with `<owner>_id` and
+`<target>_id` columns.
+
+=== Replacing a collection from ids (`patchable`)
+
+A `@ManyToMany` collection the entity carries when it is written (a create, a replacement, or a `PATCH` of a collection declared `@Relationship(patchable = true)`) is stored by the generated adapter as one more step of the write's own reactive chain: after the row is stored, the owner's rows of the join table are replaced with the carried ids through the `DatabaseClient`, in the transaction of the subscription. A `null` collection means "not supplied" and changes nothing; an empty one clears the membership; a member that does not exist answers `404` and the membership is left as it was. A `patchable` `@OneToMany` is replaced the same way by re-parenting the children: the owner's other children get a `NULL` foreign key (a `NOT NULL` column refuses it and the write fails with nothing stored) and the given ones are pointed at the owner. The reactive stack states no tenant in its statements, so no member is confined by one.
+
+=== One-to-many: supported as a sub-resource
+
+An inverse collection is not stored anywhere — the foreign key lives on the child's row — so it needs
+no join and is served by filtering the child by that column. Declare `SUB_RESOURCE` on the child's
+to-one and the parent gains `GET /\{parents}/\{id}/\{children}`:
+
+[source,java]
+----
+@Relationship(type = RelationshipType.MANY_TO_ONE, generate = {
+    RelationshipFeature.FIND, RelationshipFeature.SUB_RESOURCE
+}) @Nullable Instrument instrument
+----
+
+The parent may still declare the inverse `@ONE_TO_MANY` for the object model; the endpoint comes from
+the owning side, which is where the column is.
+
+== Multi-tenancy
+
+`@TenantScoped` confines a reactive entity's rows to the tenant of the pipeline that runs the statement. Spring Data R2DBC has no tenant support of its own, so under the `ROW_LEVEL` strategy the generated entity maps an insert-only `tenant_id` column marked `@R2dbcTenantColumn`, the migration creates it (and leads every unique constraint with it), and the generated adapter holds a `R2dbcEntityOperations` that `R2dbcTenancy.confine(...)` wrapped around the injected `R2dbcEntityTemplate` before anything reads it. Every fluent `select`, `insert`, `update` and `delete` and every entity-taking operation of that template states the tenant, so the query executor, the aggregate executor, the conditional writer, the soft delete, the projection reader, the link port and the owner eraser need no code of their own, and a helper handed an unconfined template for a tenant-scoped entity refuses it when it is built.
+
+The tenant is read when a statement is subscribed, from the Reactor context of the subscribing pipeline (the tenant filter, a job worker and an inbound message write it there) and, for a pipeline whose context names none, from the tenant bound to the subscribing thread. Nothing reads it while the statement is assembled, because the thread that assembles a reactive statement is rarely the one that runs it. A statement run with no tenant, or a blank one, fails with `TenantRequiredException` (`400`, `tenant_required`): there is no fallback tenant. A reference to a tenant-scoped entity is checked through the same confined template before a write stores it, so another tenant's row reads as a missing one. See xref:multi-tenancy.adoc#_reactive_tenancy[Multi-Tenancy -- Tenancy on the reactive stack].
+
+== See also
+
+* xref:transports.adoc[Transports & Persistence] — the full transport / persistence annotation matrix.
+* xref:jooq-persistence.adoc[jOOQ Persistence] — the blocking, type-safe relational peer.
+* xref:jdbc-persistence.adoc[Spring Data JDBC Persistence] — the blocking twin, reading the same relational mapping.
+* xref:migrations.adoc[Database Migrations] — the schema source the reactive backend reuses.

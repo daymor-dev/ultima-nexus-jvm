@@ -1,0 +1,5 @@
+.Adapter Layer
+* xref:index.adoc[Overview]
+* xref:input-adapters.adoc[Input Adapters]
+* xref:output-adapters.adoc[Output Adapters]
+* xref:serialization.adoc[Serialization]

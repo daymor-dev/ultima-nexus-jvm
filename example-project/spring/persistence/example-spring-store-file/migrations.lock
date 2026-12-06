@@ -1,0 +1,16 @@
+# The version and content of each generated migration script. Commit this file: a build keeps
+# every script recorded here unchanged and puts whatever is new in a script of its own.
+001 create_recording id uuid not null, title varchar(255) not null, PRIMARY KEY (id)
+002 create_recording_audio_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_recording_audio_file_owner_source (owner_id, source_id)
+003 create_recording_artwork_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_recording_artwork_file_owner_source (owner_id, source_id)
+004 create_recording_artwork_current owner_id uuid not null, source_id uuid not null, PRIMARY KEY (owner_id)
+005 create_recording_artwork_rendition_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_recording_artwork_rendition_file_owner_source (owner_id, source_id)
+006 create_recording_artwork_backdrop_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_recording_artwork_backdrop_file_owner_source (owner_id, source_id)
+007 create_dossier id uuid not null, reference varchar(255) not null, PRIMARY KEY (id)
+008 create_dossier_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_dossier_file_owner_source (owner_id, source_id)
+009 alter_recording_audio_file content_hash varchar
+010 create_recording_audio_file_blob content_hash varchar not null, storage_key varchar not null, refs integer not null, PRIMARY KEY (content_hash)
+011 create_episode id uuid not null, title varchar(255) not null, PRIMARY KEY (id)
+012 create_episode_audio_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_episode_audio_file_owner_source (owner_id, source_id)
+013 create_episode_audio_current owner_id uuid not null, source_id uuid not null, PRIMARY KEY (owner_id)
+014 create_episode_stream_file id uuid not null, owner_id uuid not null, source_id uuid not null, storage_key varchar not null, filename varchar not null, content_type varchar not null, size bigint not null, PRIMARY KEY (id), INDEX idx_episode_stream_file_owner_source (owner_id, source_id)

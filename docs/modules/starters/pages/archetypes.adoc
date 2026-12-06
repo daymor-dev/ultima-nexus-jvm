@@ -1,0 +1,116 @@
+= Archetypes
+:description: One-dependency application shapes — classic, performance, and reactive, each as backend or fullstack.
+:toc:
+:toclevels: 3
+
+An archetype is a single dependency that gives you a runnable application shape. Archetypes are indexed on two axes:
+
+* **Stack** — how the application talks HTTP and SQL: `classic` (Spring MVC + JPA/Hibernate), `performance` (throughput- and startup-tuned, type-safe SQL via jOOQ), or `reactive` (non-blocking WebFlux + R2DBC).
+* **Topology** — `backend` (a REST API, no UI) or `fullstack` (the backend plus a generated frontend).
+
+[cols="1,1,1"]
+|===
+| | `backend` | `fullstack`
+
+| **classic**
+| `starter-spring-classic-backend`
+| `starter-spring-classic-fullstack`
+
+| **performance**
+| `starter-spring-performance-backend`
+| `starter-spring-performance-fullstack`
+
+| **reactive**
+| `starter-spring-reactive-backend`
+| `starter-spring-reactive-fullstack`
+|===
+
+Each `fullstack` archetype is exactly its `backend` peer plus the neutral frontend configuration.
+
+== Classic
+
+The traditional stack: Spring MVC, JPA/Hibernate, Jackson, PostgreSQL — with security, multi-tenancy, validation, JPA auditing, JPA batching, and CORS pre-wired.
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-backend:{release-version}")
+}
+----
+
+On top of xref:base-starter.adoc[`starter-spring-base`] and `starter-spring-persistence-jpa` it adds `spring-boot-starter-web`, `spring-boot-starter-data-jpa`, the PostgreSQL driver (runtime), and the framework's CORS, security, security-filter-chain, tenancy, validation, JPA-auditing, and JPA-batching auto-configuration.
+
+== Relational
+
+The classic stack on a relational store that is not JPA: Spring MVC, Jackson, PostgreSQL, with security, multi-tenancy, validation and CORS pre-wired, and no JPA, Hibernate or Spring Data JPA jar on the classpath. Name the store's runtime next to it.
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-relational-backend:{release-version}")
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-persistence-jdbc:{release-version}") // or -jooq
+}
+----
+
+Set `ultimaNexusJvm.archetype=base` and `ultimaNexusJvm.useHibernate=false` in `gradle.properties` so the build adds the persistence-neutral base starter and the processor without Hibernate support. The JDBC and jOOQ persistence examples do, and their build runs `verifyNoJpaOnRuntimeClasspath`, which fails if a JPA jar reaches the runtime classpath.
+
+== Performance
+
+A backend assembled from the fastest option at every layer:
+
+* **Non-blocking HTTP and persistence** — Spring WebFlux over Netty with R2DBC, so a request never occupies a thread while the database answers.
+* **Reflection-free JSON** — DSL-JSON (`starter-spring-serialization-dsljson-reactive`) rather than Jackson. Its encoder and decoder are registered as WebFlux *custom* codecs, which are consulted ahead of the default Jackson ones, so the request and response path runs through DSL-JSON and Jackson stays only as a fallback for types the codecs decline.
+
+Alongside these, security, validation, and CORS are pre-wired.
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-performance-backend:{release-version}")
+}
+----
+
+Entities in a performance application carry `@PersistR2dbc` and `@ExposeReactiveRest` — or simply omit the persistence annotation, since the archetype supplies R2DBC as the default. The DSL-JSON compile-time converters are wired automatically: the application build applies the `feature.dsljson-codegen` convention plugin, which adds the DSL-JSON annotation processor, so the generated entity carries a converter written at compile time instead of being serialised through runtime reflection.
+
+NOTE: Both this archetype and the reactive one persist through R2DBC, which maps no association of
+its own — the framework does it: a to-one is held as a foreign key the adapter writes and reads back,
+a many-to-many through the generated link surface, and an inverse collection as a filtered
+sub-resource. See xref:processors:r2dbc-persistence.adoc#_relationships[Relationships].
+
+Because the stack is non-blocking end to end, it bundles no migration runner: Flyway and Liquibase both apply their scripts over a blocking JDBC `DataSource`, which a reactive application does not have. An application that wants generated migrations adds the Flyway starter and a JDBC driver alongside the reactive one, so the schema is applied at start-up and served over R2DBC.
+
+== Reactive
+
+A fully non-blocking stack: Spring WebFlux, R2DBC, reactive serialization, and the reactive message-driven input runtime — with security, validation, and CORS.
+
+[source,kotlin,subs="attributes+"]
+----
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-reactive-backend:{release-version}")
+}
+----
+
+The reactive archetype builds on `starter-spring-reactive` (a peer of the base starter, not an extension of it — the reactive stack replaces the servlet ports rather than layering on them). Entities use `@ExposeReactiveRest` and `@PersistR2dbc`; see xref:processors:reactive.adoc[Reactive] for the programming model.
+
+== Fullstack Variants
+
+Each fullstack archetype adds `configuration-spring-frontend`, the neutral frontend configuration the generated `@GenerateFrontend` / `@GeneratePage` views bind to.
+
+The Vaadin and htmx rendering backends themselves are wired through the frontend **convention-plugin bundles**, not through module dependencies — Vaadin's `flow-gradle-plugin` requires a single shared plugin classloader across the build. A fullstack application therefore applies the frontend bundle plugin alongside the archetype dependency:
+
+[source,kotlin,subs="attributes+"]
+----
+plugins {
+    id("dev.daymor.ultimanexus.jvm.bundle.frontend.vaadin")
+}
+
+dependencies {
+    implementation("dev.daymor.ultimanexus.jvm:starter-spring-classic-fullstack:{release-version}")
+}
+----
+
+See xref:processors:frontend.adoc[Frontend] for the generated UI model and the Vaadin/htmx choice.
+
+== Adding Capabilities
+
+Archetypes cover the application's shape, not its every feature. Caching, domain events, message-driven input, schema migrations, observability, the OpenAPI/rate-limit API surface, and AI are opt-in xref:capability-starters.adoc[capability starters] you add on top of any archetype. Rate limiting has one starter per web stack: `starter-spring-api-rate-limit` for a servlet application, `starter-spring-api-rate-limit-reactive` for a WebFlux one.

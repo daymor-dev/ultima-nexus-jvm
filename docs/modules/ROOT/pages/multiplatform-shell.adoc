@@ -1,0 +1,199 @@
+= Multiplatform Application Shell
+:description: The application shell of a generated multiplatform client: the composition root, navigation host, bars and tabs, the session gate, the language and appearance menus and the entry point of each platform. Generated once, owned by the application, built from a small runtime.
+
+A generated frontend gives you screens, state holders, destinations and a theme per entity.
+What it leaves out is everything around them: the host that mounts the graphs, the bars, the sign-in gate, the language and appearance menus, and the few lines each platform needs to start the app.
+Every application writes those, and every application writes nearly the same ones.
+The shell is that layer, as a *base capability with overridable pieces*: nothing in it knows what an account screen looks like, what your tabs are or what your brand is.
+
+== What Is Generated, What Is Yours, What Is Runtime
+
+[cols="2,2,3",options="header"]
+|===
+|Piece |Who owns it |Where it lives
+
+|`AppServices` (service name to base URL for every generated client)
+|Generator, rewritten on every build
+|generated source set, next to `OfflineData`
+
+|The composition root `<Name>App.kt`
+|You, scaffolded once and never rewritten (like `AppTheme.kt`)
+|`src/commonMain/kotlin` of the multiplatform module
+
+|Entry points: `DesktopApp.kt`, `WebApp.kt`, `IosApp.kt`, the Android `MainActivity` (the activity the Android plugin's manifest names as the launcher) and, with sign-in, `<Name>Application` and `AuthRedirectActivity`
+|You, scaffolded once
+|`src/jvmMain`, `src/wasmJsMain`, `src/iosMain` of the same module; the Android application module for the Android classes
+
+|`AppShell`, `ShellTab`, `SessionGate`, `GateDecision`, `RedirectUri`, `shellSession`
+|Framework, versioned and tested
+|the `kmp-shell` module
+|===
+
+The split follows the rule the theme and the screens already follow.
+What is derived from the entities (the list of clients, the graphs to mount, the state holders to build) is written when the file does not exist, so the first build compiles and runs; from then on the file is yours, and a later build that finds it stale says so in a compiler note instead of overwriting it.
+What does not depend on your entities (laying out bars, deciding what a session state means, checking a redirect) is runtime code you call and can replace by calling it differently or not at all.
+
+The shell is opt in.
+Without `-Aultimanexus.kmp.shell=<Name>` the processor writes nothing new.
+Every option is checked before it reaches generated source or a path: the name must be a type name of at most 40 characters, the Android root an absolute path, the Android package a package name, the redirect an `https` link or a reverse-domain scheme with a plain path; anything else is a compile error on the first entity, and nothing is written.
+Generated scaffolds are not run through the formatter; the first `spotlessApply` of the module normalises them.
+
+[cols="2,3",options="header"]
+|===
+|Processor option |Meaning
+
+|`ultimanexus.kmp.shell`
+|The application name (`Tickets`). Turns the shell on; the composition root is `TicketsApp`, the window title and the bar title are this name until you change them.
+
+|`ultimanexus.kmp.shell.auth`
+|`true` to gate the app on an `AccountSession` and scaffold the session wiring in the entry points.
+
+|`ultimanexus.kmp.shell.android`
+|Absolute path of the Android application module's `src/main/kotlin`. Without it no Android class is written.
+
+|`ultimanexus.kmp.shell.android.package`
+|The package of the Android classes (the application id).
+
+|`ultimanexus.kmp.shell.desktop`, `.web`, `.ios`
+|Absolute Kotlin source root of the application module of that platform. Without it the entry point is written beside the shared module (`src/jvmMain`, `src/wasmJsMain`, `src/iosMain`). Name it when the platform app is a module of its own: a Kotlin/Wasm executable runs the `main` of its own module, and a desktop app packages its own module.
+
+|`ultimanexus.kmp.shell.platforms`
+|Comma-separated list of `desktop`, `web`, `ios`, `android`: only these entry points are written. Without it, desktop, web and iOS are written, and Android when its root is named. A root for a platform the list leaves out, or `android` with no Android root, is a compile error.
+
+|`ultimanexus.kmp.shell.redirect`
+|With sign-in on Android, the redirect URI registered for the app (`com.example.tickets:/oauth2redirect` or a verified `https` link); it adds the redirect activity. It is validated against a fixed pattern and refused for an application that is not gated.
+|===
+
+For a single-module application the platform source roots (`jvmMain`, `wasmJsMain`, `iosMain`) are the siblings of the scaffold root the Gradle bundle already names with `ultimanexus.kmp.scaffold`, and no more wiring is needed. For an application whose platform apps are modules of their own, name each root with the options above; the entry points then carry the package shared by the entities with screens, and the module's build points its main class at them. An entry point with neither an explicit root nor a `commonMain/kotlin` scaffold root is not written, and a note says so.
+
+The composition root imports `OfflineData` from the package the offline bundle is actually written into, which is the compose package of the packages shared by the entities with an offline repository. It differs from the package of the composition root (the one shared by the entities with screens) when the two groups of entities sit in different packages.
+
+== Extension Points
+
+The composition root is a plain composable you edit.
+The runtime gives it these seams.
+
+Bars::
+`AppShell(topBar, bottomBar, ...)` takes slots.
+The defaults are a top bar with the title, the language menu, the appearance menu and an `actions` slot, and a bottom navigation bar built from `tabs`.
+`bottomBar` replaces the bottom bar; an application that adds pieces above the tabs (a mini player, a banner) composes `ShellTabBar(navController, visible)` beside them instead of writing the item loop again. `barsVisible = { destination -> ... }` hides both on routes that own the whole window, for example a player or an account screen.
+
+Keyboard and screen readers::
+`AppShell` starts with a "Skip to content" link (`ultima-nexus.ui.skip.to.content`, translated in English, French and Japanese), so a keyboard user does not tab through Language, Appearance and Account on every screen (WCAG 2.2 SC 2.4.1, Bypass Blocks).
+It is the first stop of the Tab order, whichever `topBar` is used, and it is drawn only while it has focus and the keyboard is in use (the input mode is keyboard): until then it is a transparent, clipped 1dp node at the top start of the window, still in the semantics tree for a screen reader and inside the window (a node placed outside it is not offered to an accessibility service), and it is never drawn in touch mode. It is always focusable, so the first Tab reaches it on every target: Android changes its input mode only after the key that starts the focus search, so a link that waited for the keyboard mode before taking focus was skipped there; activating it moves focus to the first control of the screen's content (the host is a focus group, so Tab then stays in the content before it reaches the bottom bar).
+It is left out wherever `barsVisible` hides the bars, since there is nothing to skip.
+The default top bar marks its title as a heading.
+Compose Multiplatform has no landmark role (navigation, main) in its semantics on Android, desktop, iOS or the browser, so those two are not stated; a custom `topBar` should mark its own title with `Modifier.semantics { heading() }`.
+An application with a browser test that pins the focus order has the link as its first stop now, revealed by the first Tab.
+
+The screens outside the shell (sign-in, registration, recovery, verification) draw the same chrome, so they get the same link: `SkipLinkFrame(bars = { ... }) { SignInScreen(...) }` from `kmp-frontend`, placed in the `signedOut` slot of `SessionGate`, puts the link first, draws the bars, and makes Enter move focus to the first field.
+`AppShell` uses the same `SkipToContentLink` and `skipTarget`, which are public for a screen that lays out its own chrome.
+Place the link at the top start of the window (`SkipLinkFrame` does), never at the centre or behind a bar's padding: on Android a Tab with nothing focused asks Compose for the window's default focus as a search by position from the top start corner, not by placement order, so the hidden link sits exactly in that corner to be the nearest control.
+The framework never requests initial focus: at a cold start on a device in touch mode nothing is focused, and with a hardware keyboard attached the platform may focus the first control, which is now the skip link (drawn, because the keyboard is in use) instead of the language button.
+
+Compact height::
+In a window lower than 480dp (a phone in landscape, Material 3 compact height) the default top bar slides away as the content scrolls down and returns on the way up (`enterAlwaysScrollBehavior`), and `ShellTabBar` draws the Material 3 short navigation bar with icons only, each named by its tab label for a screen reader, instead of the 80dp bar with labels.
+A navigation rail is not used because the bottom slot is shared with whatever an application puts above the tabs (a mini player).
+A custom `topBar` keeps its own behaviour; windows of 480dp and more are unchanged.
+
+Tabs::
+A tab is `ShellTab(route, label, requiredRole, owns, restoreState, icon)`.
+
+A tab owns the places below it.
+`owns` says which destinations belong to the tab (by default only the type of `route`; `ownsAnyOf(List::class, Detail::class, Form::class)` names a tab's sub-screens).
+The bar keeps the tab highlighted on any destination it owns, and `switchTo(tab)` decides by the same fact: choosing a tab from another place switches to it and lands on its root, and choosing it while one of its own destinations shows pops back to the root (`popBackStack(route, inclusive = false)`) instead of bringing the sub-screen back.
+The decision is `tabActionFor(ownsCurrent, restoreState)`, a pure function with its own tests.
+The scaffold gives each entity tab the entity's list, detail and form as its own.
+
+`restoreState` is off by default.
+A restored stack puts several destinations on the controller at once, and the browser's history records one entry for them, so with `bindToBrowserHistory` the Back button would leave the stack the controller holds (Tracks, Manage, Suggestions would go back to Tracks and not to Manage).
+A tab switch without restore is a plain navigation to the tab's root, one controller entry and one history entry.
+Turn `restoreState` on for a tab with state worth keeping (a scroll position) that has no sub-screens, or when the application is not bound to the browser's history.
+`requiredRole` only decides what is *drawn*; the server authorises every call again, as with `ViewerRoles`.
+The scaffold lists one tab per entity whose screens are generated; add, remove or relabel them in the file.
+
+Branding::
+Colours and shapes stay in `AppTheme`, unchanged.
+The shell adds `title` (text) and `logo` (a composable slot) to the top bar and nothing else, so a brand mark is a lambda, not a framework concept.
+
+Language and appearance::
+The shell wires `LanguageState` over `Translations.catalogue` (the translation pipeline) and `AppearanceState`, restores both before the first frame and provides them above the theme, exactly the order the hand-written example used.
+The menus are the existing `LanguageMenu` and `AppearanceMenu`; both are on the sign-in screen too, so a person who cannot read the current language can change it before there is an account.
+
+== The Session Gate
+
+`SessionGate(session, wait, signedOut) { viewer -> ... }` decides what the window shows from `AccountSession.state`, through `GateDecision.of(state)`:
+
+[cols="2,3",options="header"]
+|===
+|State |Decision
+
+|`Unknown`
+|`Wait`: a neutral placeholder, never the sign-in screen and never the app. Nothing is known yet.
+
+|`SignedOut(reason)`
+|`SignedOut(reason)`: your `signedOut` slot, told why the session ended.
+
+|`SignedIn(claims, ...)`
+|`Content(viewer)`: the app, with `ViewerRoles.signedIn(subject, roles)` built from the claims.
+|===
+
+It fails closed.
+The content slot is composed only for `SignedIn`; any other state, and any state added to the sealed type later, resolves to a screen without data (the `when` is exhaustive and the unit test names every case).
+When the session leaves `SignedIn` the content leaves the composition, so the generated screens and their state holders are released and the offline data is dropped (`forgetLocalData`) before the next person can see it.
+An application whose sign-in has more states than the session's (registration, recovery, code entry, an account screen) keeps its own state machine and gates on that: `SessionGate(state, decide, wait, signedOut) { viewer -> ... }` observes a `StateFlow` of the application's state and maps it with `decide`, and `SessionGate(decision, ...)` takes a decision the application built from several holders. Both compose the content only for `GateDecision.Content`, exactly as the session gate does. `GateDecision.signedInOrOut(viewer)` is the safe way to build the decision: a state that cannot be read as a signed-in viewer is signed out.
+
+There is no ready-made sign-in or account screen: `signedOut` is yours, which is why the framework generates no sign-in or account screen.
+The scaffold fills the slot with a one-line notice so the app compiles and shows the reason; replace it with your sign-in.
+
+Tokens are never part of the shell's state or logs.
+The shell reads `claims` (display data, not verified) for roles and the subject only.
+
+== Platform Entry Points
+
+[cols="1,3",options="header"]
+|===
+|Target |What the scaffolded entry point does
+
+|Desktop (JVM)
+|`main()` with `application { Window }`: OkHttp transport, `platformOfflineStores`, `FilePreferenceStore`, `SkiaImageCodec`, `desktopLanguage()`. Scope is the process-wide Swing-dispatcher scope. The token store is in memory: a desktop JVM has no Keystore equivalent, and a thirty-day token in a plain file is worse than signing in again.
+
+|Browser (wasm)
+|`ComposeViewport(viewportContainerId = "composeApp")`, the Js engine with a same-origin base URL (`/api`), `BrowserPreferenceStore`, history bound to the navigation controller, `browserLanguage()`. The session is a cookie session (`cookieSession = true`): the refresh token is an `HttpOnly` cookie the page cannot read and the in-memory store holds only the access token.
+
+|Android
+|An activity hosting the shared root with `lifecycleScope`, `AndroidImageCodec`, `AndroidPreferenceStore`, and `AndroidFilePicker.registerIn(this)` before it starts. With sign-in: an `Application` holding the process-lifetime session over `AndroidSilentTokenStore`, and a redirect activity that passes the intent data to `AuthTabAuthorizationBrowser.onRedirect` and returns to the main activity. The manifest entries for both are the Android plugin's concern (see below).
+
+|iOS
+|`ComposeUIViewController` as in the hand-written example; the scope is a parameter because its lifetime belongs to the caller. No iOS application exists in the sample, so iOS is the only target here proven by compilation of the scaffold, not by running it.
+|===
+
+== Deep Links and the Federated Redirect
+
+The redirect URI is the one place the shell accepts input from outside the process, so it is validated before it is used.
+`RedirectUri.matches(candidate, registered)` accepts a candidate only when scheme, authority and path equal the registered URI exactly, the length is within a fixed cap, and it carries no user information.
+A private-use scheme must be in reverse-domain form; a claimed `https` link is preferred where the platform can verify it (RFC 8252 section 7), because any app can register a private scheme.
+The Android redirect activity calls the matcher first and ignores anything else, then relays to `AuthTabAuthorizationBrowser.onRedirect`, which repeats the comparison; both must agree.
+Nothing from the URI except what the existing `BrokerFederatedSignIn` redeems (the one-time code, checked against the `state` it created) is trusted.
+
+== The Example
+
+`example-spring-multiplatform` turns the shell on in its `build.gradle.kts` (`ShellArguments`) and `example-spring-multiplatform-app` keeps the scaffolds as its own files: `TicketsApp.kt` (the composition root, edited to start on the ticket list, to wire the team picker and to read the title from the translated `TicketsWord.TITLE`), `DesktopApp.kt`, `WebApp.kt`, `IosApp.kt`, and `MainActivity.kt` in the Android module.
+`OfflineDataTest.shouldRegisterEveryServiceTheModulesClientsCall` proves the generated service table, and the unit tests of `kmp-shell` prove the gate decision, the tab filter, the redirect check and the session wiring.
+The gated variant (`ultimanexus.kmp.shell.auth=true`) is proven at the generator level by `ComposeShellEmitterTest`, which asserts that the content is composed only inside `SessionGate` and that sign-out drops the offline data; no example runs an account server, so its Kotlin is compiled by no example.
+
+== Dependencies and What Is Not Done Here
+
+* `shellSession(..., acceptLanguage = { chosen })` passes the language the person chose to both account clients as `Accept-Language`, so the mails the server sends are written in it.
+* The shell lives in the new `kmp-shell` module (depends on `kmp-frontend` and `kmp-account`). The `ultima-nexus-multiplatform` bundle adds `kmp-client`, `kmp-frontend`, `kmp-store` and `kmp-shell`, so an application declares none of them itself; the Android application plugin registers the generated `Application`, redirect activity and network security config when the shell options are set (see the Gradle plugins documentation).
+* The Android manifest (the application class, the redirect activity and its `intent-filter`, `INTERNET`, cleartext/network security configuration), launcher icons from one SVG and the web page furniture belong to the Gradle plugins repository. The generated Android classes are written to be named from that manifest.
+* Account screens (sign-in form, registration, password change, strength meter) are not generated.
+
+== Current Practice Checked
+
+* Navigation: Navigation Compose is the multiplatform navigation library JetBrains documents for Compose Multiplatform, with type-safe `@Serializable` routes; the shell keeps it (already the base of the generated graphs) instead of introducing a second library. Checked 2026-11-03 (composables.com Compose Multiplatform library listing; the generated graphs already use it).
+* Adaptive layout: `NavigationSuiteScaffold` switches bar and rail by window size class, but, per the Android developer guidance and reports of 2026-11, it does not forward content padding, which clips edge-to-edge content on Android 15. The shell therefore uses `Scaffold` with explicit insets and exposes the bar slots, so an application can adopt the suite scaffold in its own root without the framework taking the clipping risk. Checked 2026-11-03 (developer.android.com adaptive navigation guide; Kotlin Slack thread on `NavigationSuiteScaffold` and edge to edge).
+* Edge to edge: the Android activity calls `enableEdgeToEdge()` before `setContent`, as the platform recommends from Android 15, and the shell's `Scaffold` applies the insets it is handed to the content.
+* Redirects: RFC 8252 (OAuth 2.0 for Native Apps) prefers claimed `https` redirect URIs over private-use schemes and requires exact comparison; iOS 17.4 and later validates an `https` callback like a Universal Link. Checked 2026-11-03 (rfc-editor.org RFC 8252; Parecki, OAuth Security Workshop 2024-04 slides).
+* Bypass blocks: WCAG 2.2 SC 2.4.1 asks for a mechanism to skip repeated blocks; a skip link that becomes visible on focus is the technique W3C documents (G1, G123), and the Compose semantics reference offers `heading()`, `paneTitle` and traversal groups but no landmark role. Checked 2026-11-18 (w3.org WCAG 2.2 understanding 2.4.1; developer.android.com Compose semantics; SemanticsProperties of Compose Multiplatform 1.13.0-beta02).
+* Compact height: the Android adaptive navigation guide has `NavigationSuiteScaffold` draw a navigation bar, not a rail, when the window height is compact, and Material 3 offers `ShortNavigationBar` for that case; the shell follows it with its own 480dp test of the height it is given, so it works the same on Android, desktop and the browser. Checked 2026-11-20 (developer.android.com build-adaptive-navigation; kotlinlang.org Compose Multiplatform `ShortNavigationBar`).
